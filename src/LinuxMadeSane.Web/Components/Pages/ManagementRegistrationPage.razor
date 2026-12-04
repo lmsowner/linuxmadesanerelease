@@ -1,0 +1,31 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+
+@page "/hosts/register-lms"
+@page "/hosts/{HostId:guid}/management"
+@rendermode InteractiveServer
+@inject LmsManagementStore Store
+
+<PageTitle>LMS management connection</PageTitle>
+<div class="page-shell">
+    <UiHeroPanel Title="@(HostId.HasValue ? "Connection settings" : "Use a device registration")" Compact="true" />
+    <section class="surface-card stack-list">
+        @if (HostId is Guid id)
+        {
+            <HostAccountPairing @key="id" HostId="id" ManagementOrigin="@(Store.Get(false, id)?.Registration.Origin)" />
+            <details>
+                <summary>Device registration</summary>
+                <ManagementConnectionForm @key="id" HostId="id" />
+            </details>
+        }
+        else
+        {
+            <ManagementConnectionForm />
+        }
+        <div class="toolbar-row"><UiCommandButton Label="Back to Hosts" Href="/hosts" /></div>
+    </section>
+</div>
+
+@code {
+    [Parameter] public Guid? HostId { get; set; }
+}

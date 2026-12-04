@@ -1,0 +1,51 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+@rendermode InteractiveServer
+@using Microsoft.AspNetCore.Components.Authorization
+@inject InstallationAdministrator Installation
+
+@if (active && !dismissed)
+{
+    <section class="callout" role="status">
+        @if (SecuritySettings)
+        {
+            <h3>Installation Administrator</h3>
+            @if (canRetire)
+            {
+                <form method="post" action="/auth/setup/retire-installation" data-enhance="false">
+                    <AntiforgeryToken />
+                    <UiCheckboxField Name="confirm" Label="Permanently retire the Installation Administrator and revoke its sessions"
+                                     Value="@confirmed" ValueChanged="@((bool value) => confirmed = value)" />
+                    <UiCommandButton Type="submit" Label="Retire Installation Administrator" Disabled="@(!confirmed)" />
+                </form>
+            }
+            else
+            {
+                <p>Sign in with a permanent LMS administrator’s authenticator or passkey to retire this identity.</p>
+            }
+        }
+        else
+        {
+            <p>Installation Administrator is active. Configure a permanent administrator account and retire this installation identity to complete your security setup.</p>
+            <a href="/settings?tab=remote-access-users">Manage LMS accounts</a>
+            <UiCommandButton Label="Dismiss" OnClick="@(() => dismissed = true)" />
+        }
+    </section>
+}
+
+@code {
+    [Parameter] public bool SecuritySettings { get; set; }
+    [CascadingParameter] public Task<AuthenticationState>? AuthenticationStateTask { get; set; }
+    private bool active, dismissed, canRetire, confirmed;
+
+    protected override async Task OnInitializedAsync()
+    {
+        active = await Installation.StatusAsync() != null;
+        if (SecuritySettings && active && AuthenticationStateTask != null)
+        {
+            var principal = (await AuthenticationStateTask).User;
+            canRetire = principal.Identity?.IsAuthenticated == true &&
+                (principal.HasClaim("amr", "otp") || principal.HasClaim("amr", "passkey"));
+        }
+    }
+}

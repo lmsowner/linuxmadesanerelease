@@ -1,0 +1,38 @@
+/* Copyright (c) 2026 LMS Developer. All rights reserved.
+ * Applicable licence and release scope: see LICENSE.md for details. */
+
+.auth-artwork {
+    --poster: url("/images/lms-auth-panel.png");
+    --grid-line: rgba(86, 175, 184, 0.07);
+    --backdrop: #071a23;
+    background-color: var(--backdrop);
+    background-image:
+        linear-gradient(var(--grid-line) 1px, transparent 1px),
+        linear-gradient(90deg, var(--grid-line) 1px, transparent 1px);
+    background-position: center;
+    background-size: 3.25rem 3.25rem;
+    display: grid;
+    min-height: 0;
+    padding: clamp(1rem, 2.5vw, 2.25rem);
+    place-items: center;
+}
+
+html[data-theme-scheme="light"] .auth-artwork {
+    --poster: url("/styles/images/lms-auth-panel-light.webp");
+    --grid-line: rgba(48, 114, 132, 0.055);
+    --backdrop: #edf6f7;
+}
+
+.auth-artwork-poster {
+    aspect-ratio: 371 / 657;
+    background: var(--poster) center / contain no-repeat;
+    border-radius: 0.5rem;
+    box-shadow: 0 0.6rem 1.8rem rgba(10, 43, 53, 0.09);
+    width: min(100%, 22rem, 49vh);
+}
+
+@media (max-width: 800px) {
+    .auth-artwork {
+        display: none;
+    }
+}
