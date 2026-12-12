@@ -1,0 +1,12 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+
+<!DOCTYPE html>
+<html lang="en" data-lms-static-page data-lms-workspace-appearance="@Appearance"><head><meta charset="utf-8" /><meta name="referrer" content="origin" /><title>Opening application | LMS Workspace</title><link rel="stylesheet" href="/styles/theme.css" /><link rel="stylesheet" href="/styles/ui.css" /><script src="/scripts/theme.js"></script></head>
+<body><form id="workspace-handoff" method="@(Grant.Length == 0 ? "get" : "post")" action="@Destination">@if (Grant.Length > 0) { <input type="hidden" name="grant" value="@Grant" /> }<UiButton Type="submit">Open application</UiButton></form>
+<script src="/scripts/consumer-workspace.js"></script></body></html>
+@code {
+    [Parameter] public string? Appearance { get; set; }
+    [Parameter] public string Destination { get; set; } = "";
+    [Parameter] public string Grant { get; set; } = "";
+}

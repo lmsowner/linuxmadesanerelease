@@ -1,0 +1,125 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+
+@using Microsoft.AspNetCore.Components.Authorization
+@inject HostAccountLinks Links
+@inject LmsAccountPairings SavedLinks
+@inject NavigationManager Navigation
+@implements IDisposable
+
+<p>@BrowserDescription</p>
+@if (LmsAccountPairings.Account(principal) == null)
+{
+    <HostActionSignIn ReturnPath="@($"/hosts?details={HostId}")" Label="Choose an LMS account" />
+}
+else
+{
+    <div class="host-account-choice">
+        <UiSelectField TValue="string" Label="Browser sign-in" Compact="true"
+                       Value="@selection" ValueChanged="SelectAsync" Disabled="@saving">
+            <option value="dynamic">@(ManagementOrigin == null ? "Dynamic URL (default)" : "Sign in on destination")</option>
+            @if (selection == "saved")
+            {
+                <option value="saved">Saved LMS account</option>
+            }
+            @foreach (var account in accounts)
+            {
+                <option value="@account.Id">@account.Email</option>
+            }
+        </UiSelectField>
+    </div>
+    @if (message != null) { <p role="status">@message</p> }
+    <details>
+        <summary>Requirements for using an LMS account</summary>
+        <UiCommandButton Label="Enable for my saved SSH user" Disabled="@(saving || loading)" OnClick="EnableAsync" />
+        <p>Save your SSH password or private key in this host’s terminal. On the destination, an administrator enables passwordless sudo for account linking with <code>sudo /usr/local/sbin/linux-made-sane-account-link enable SSH_USER</code>.</p>
+    </details>
+}
+
+@code {
+    [Parameter] public Guid HostId { get; set; }
+    [Parameter] public string? ManagementOrigin { get; set; }
+    private string BrowserDescription => ManagementOrigin != null
+        ? $"Opens {ManagementOrigin}" + (selection == "dynamic" ? " for sign-in." : " using your linked LMS account.")
+        : selection == "dynamic" ? "Opens a temporary URL through the SSH connection." : "Uses your linked LMS account when the published address is available.";
+    [CascadingParameter] private Task<AuthenticationState>? AuthenticationStateTask { get; set; }
+    private readonly CancellationTokenSource lifetime = new();
+    private System.Security.Claims.ClaimsPrincipal? principal;
+    private string selection = "dynamic";
+    private string? message;
+    private bool saving, loading;
+    private int revision;
+    private HostLoginAccount[] accounts = [];
+
+    protected override async Task OnInitializedAsync()
+    {
+        principal = AuthenticationStateTask == null ? null : (await AuthenticationStateTask).User;
+        if (LmsAccountPairings.Account(principal) is not Guid actor) return;
+        if (SavedLinks.Pin(HostId, actor) != null) selection = "saved";
+        loading = true;
+        var initialRevision = revision;
+        message = "Loading LMS accounts…";
+        try
+        {
+            var choices = await RequestAsync(null);
+            accounts = choices.Accounts;
+            if (revision != initialRevision) return;
+            if (selection == "saved" && accounts.Any(a => a.Id == choices.Selected)) selection = choices.Selected!.Value.ToString();
+            message = accounts.Length == 0 ? "No enabled LMS accounts on this server." : null;
+        }
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+        catch (Exception ex) { if (revision == initialRevision) message = ex.Message; }
+        finally { loading = false; }
+    }
+
+    private async Task EnableAsync()
+    {
+        if (saving || loading) return;
+        saving = true;
+        message = "Enabling passwordless account linking…";
+        try
+        {
+            var response = await RequestAsync(null, true);
+            accounts = response.Accounts;
+            if (selection == "saved" && accounts.Any(a => a.Id == response.Selected)) selection = response.Selected!.Value.ToString();
+            message = "Account linking enabled. Choose an LMS account to use it.";
+        }
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+        catch (Exception ex) { message = ex.Message; }
+        finally { saving = false; }
+    }
+
+    private async Task SelectAsync(string value)
+    {
+        if (saving || value == selection || LmsAccountPairings.Account(principal) is not Guid actor) return;
+        revision++;
+        if (value == "dynamic")
+        {
+            SavedLinks.Forget(HostId, actor);
+            selection = value;
+            message = BrowserDescription;
+            return;
+        }
+        if (!Guid.TryParse(value, out var destination) || !accounts.Any(a => a.Id == destination)) return;
+        saving = true;
+        message = "Saving account…";
+        try
+        {
+            await RequestAsync(destination);
+            selection = value;
+            message = $"Connect will open as {accounts.First(a => a.Id == destination).Email}.";
+        }
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+        catch (Exception ex) { message = ex.Message; }
+        finally { saving = false; }
+    }
+
+    private async Task<HostAccountChoices> RequestAsync(Guid? selected, bool enableAccess = false)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(45));
+        return await Links.RunAsync(HostId, principal, new Uri(Navigation.BaseUri).GetLeftPart(UriPartial.Authority), selected, timeout.Token, enableAccess);
+    }
+
+    public void Dispose() { lifetime.Cancel(); lifetime.Dispose(); }
+}

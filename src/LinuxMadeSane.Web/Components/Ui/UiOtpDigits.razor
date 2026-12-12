@@ -1,0 +1,30 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+<lms-otp-digits class="ui-otp-digits" role="group" aria-label="@Label"
+                data-focus-first="@(FocusFirst ? "true" : null)" @attributes="AdditionalAttributes">
+    @for (var digit = 1; digit <= 6; digit++)
+    {
+        <input class="ui-otp-digit" type="text" name="@Name" inputmode="numeric" pattern="[0-9]" maxlength="1"
+               autocomplete="@(digit == 1 ? "one-time-code" : "off")" aria-label="@($"{Label} digit {digit}")"
+               required="@Required" disabled="@Disabled" />
+    }
+    @if (OnComplete.HasDelegate)
+    {
+        <input type="hidden" data-otp-completion @onchange="CompleteAsync" />
+    }
+</lms-otp-digits>
+
+@code {
+    [Parameter, EditorRequired] public string Label { get; set; } = "";
+    [Parameter] public string? Name { get; set; }
+    [Parameter] public bool Required { get; set; }
+    [Parameter] public bool Disabled { get; set; }
+    [Parameter] public bool FocusFirst { get; set; }
+    [Parameter] public EventCallback<string> OnComplete { get; set; }
+    [Parameter(CaptureUnmatchedValues = true)] public IReadOnlyDictionary<string, object>? AdditionalAttributes { get; set; }
+
+    private Task CompleteAsync(ChangeEventArgs args) =>
+        args.Value is string { Length: 6 } code && code.All(char.IsAsciiDigit)
+            ? OnComplete.InvokeAsync(code)
+            : Task.CompletedTask;
+}

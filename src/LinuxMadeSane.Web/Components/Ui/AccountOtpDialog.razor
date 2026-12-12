@@ -1,0 +1,96 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+@using LinuxMadeSane.Application.Services
+@inject AccountOtpRegistration Registration
+
+<UiModal IsOpen="true" Title="@(Created is null ? "Reset authenticator" : "Register authenticator")"
+         Subtitle="@($"{TotpAuthenticator.LocalAccountIssuer} · {Email}")" OnClose="CloseAsync" Class="account-otp-modal">
+    <ChildContent>
+        @if (OtpUri is { } uri)
+        {
+            <div class="otp-registration">
+                <UiQrCode Payload="@uri" AriaLabel="@($"Authenticator QR code for {Email}")" />
+                <div class="otp-registration-fields">
+                    <p>Scan the QR code, then type or paste the six-digit code to verify.</p>
+                    <UiOtpDigits @key="attempt" Label="Authenticator code" FocusFirst="true" Disabled="@busy" OnComplete="VerifyAsync" />
+                    <details><summary>Enter a setup key manually</summary><code>@ManualKey</code></details>
+                </div>
+            </div>
+        }
+        @if (Created?.SshConfigurationWarning is { } warning)
+        {
+            <p class="callout warning">@warning</p>
+        }
+        @if (!string.IsNullOrEmpty(message))
+        {
+            <p class="callout @(failed ? "error" : "")" role="status">@message</p>
+        }
+    </ChildContent>
+</UiModal>
+
+@code {
+    [Parameter, EditorRequired] public Guid UserId { get; set; }
+    [Parameter, EditorRequired] public string Email { get; set; } = "";
+    [Parameter, EditorRequired] public string LoginUrl { get; set; } = "";
+    [Parameter] public SecurityUserProvisioningViewModel? Created { get; set; }
+    [Parameter] public EventCallback OnClose { get; set; }
+    [Parameter] public EventCallback<string> OnVerified { get; set; }
+
+    private AccountOtpRegistration.PendingReset? reset;
+    private string? OtpUri => Created?.OtpUri ?? reset?.OtpUri;
+    private string? ManualKey => Created?.ManualEntryKey ?? (reset is null ? null : TotpAuthenticator.FormatManualEntryKey(reset.Secret));
+    private int attempt;
+    private string? message;
+    private bool busy, failed;
+
+    protected override async Task OnInitializedAsync()
+    {
+        if (Created is not null) return;
+        message = "Preparing the registration QR code…";
+        try
+        {
+            reset = await Registration.BeginResetAsync(UserId);
+            message = null;
+        }
+        catch (InvalidOperationException ex) { failed = true; message = ex.Message; }
+        catch (Exception) { failed = true; message = "LMS could not load this account. Close the dialog and try again."; }
+    }
+
+    private Task CloseAsync() => busy ? Task.CompletedTask : OnClose.InvokeAsync();
+
+    private async Task VerifyAsync(string code)
+    {
+        if (busy || (Created is null && reset is null)) return;
+        busy = true;
+        failed = false;
+        message = "Verifying code…";
+        string result;
+        try
+        {
+            result = $"Authenticator verified for {Email}.";
+            if (reset is not null)
+            {
+                var email = await Registration.ConfirmResetAsync(reset, code, LoginUrl);
+                if (email.Succeeded) result += " Setup email sent.";
+                else if (email.Attempted) result += " Setup email could not be sent.";
+            }
+            else await Registration.VerifyCreatedAccountAsync(UserId, code);
+        }
+        catch (InvalidOperationException ex)
+        {
+            attempt++;
+            failed = true;
+            message = ex.Message;
+            return;
+        }
+        catch (Exception)
+        {
+            attempt++;
+            failed = true;
+            message = "LMS could not complete registration. Check the LMS service and try again.";
+            return;
+        }
+        finally { busy = false; }
+        await OnVerified.InvokeAsync(result);
+    }
+}

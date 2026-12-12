@@ -1,0 +1,206 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+
+@* Copyright (c) 2026 LMS Developer. All rights reserved. *@
+@using LinuxMadeSane.Connect.Protocol.Models
+@using LinuxMadeSane.Infrastructure.Services
+@using LinuxMadeSane.Infrastructure.Persistence
+@using LinuxMadeSane.Core.Models.Vulnerabilities
+@using Microsoft.EntityFrameworkCore
+@using System.Text.Json
+@inject IServiceScopeFactory Scopes
+@implements IDisposable
+
+<section class="surface-subcard defence-panel" aria-label="Network threat protection">
+    <h2>Network threat protection</h2>
+    <div class="toolbar-row">
+        <span class="status-pill neutral">@health</span>
+        <span>@indicatorCount active indicators · <a href="https://github.com/offseq/mirage-feed" target="_blank" rel="noopener noreferrer">OffSeq Mirage</a> · @feedStatus</span>
+        @if (localStatus.Length>0) { <span>@localStatus</span> }
+        @if (feedTime > 0) { <span>Last refresh @Stamp(feedTime)</span> }
+    </div>
+    <details>
+        <summary>Traffic policies and exceptions</summary>
+        <div class="toolbar-row">
+            <UiSwitchField Label="Contribute repeated public SSH attack sources to community intelligence" @bind-Value="community" Compact="true" />
+            <UiSwitchField Label="Use firewall hooks" @bind-Value="attach" Compact="true" />
+            <UiSwitchField Label="Allow this machine’s Portal administrator to change traffic policies" @bind-Value="portal" Compact="true" />
+        </div>
+        <p>Passive monitoring samples current connections. Firewall hooks can observe short-lived attempts and enforce blocks. Blocking requires a trusted management range.</p>
+        <div class="defence-fields defence-filters">
+            @foreach (var direction in directions)
+            {
+                <UiSelectField TValue="string" Label="@direction" Value="@modes[direction]" ValueChanged="@(value => modes[direction] = value)" Compact="true">
+                    <option>Disabled</option><option value="Monitor">Monitor only</option><option value="Block">Block and monitor</option>
+                </UiSelectField>
+            }
+        </div>
+        <div class="defence-fields defence-filters">
+            <UiTextField Label="Excepted IP or CIDR" @bind-Value="range" Compact="true" />
+            <UiTextField Label="Reason" @bind-Value="reason" Compact="true" />
+            <UiNumberField TValue="int" Label="Hours (0 for permanent)" @bind-Value="hours" Compact="true" />
+            <UiCommandButton Label="Add exception" OnClick="Add" HideIcon="true" />
+        </div>
+        @foreach (var item in exceptions)
+        {
+            <div class="toolbar-row"><span>@item.Network · @item.Reason · @(item.Until?.ToLocalTime().ToString("g") ?? "Permanent")</span>
+                <UiCommandButton Label="Remove" OnClick="@(() => exceptions.Remove(item))" HideIcon="true" /></div>
+        }
+        <div class="toolbar-row"><UiCommandButton Label="Apply policies" OnClick="Apply" Disabled="busy" HideIcon="true" Variant="UiButtonVariant.Primary" />
+            <UiCommandButton Label="Disable network protection" OnClick="Disable" Disabled="busy" HideIcon="true" /></div>
+        @if (policyStatus.Length > 0) { <p role="status">@policyStatus</p> }
+    </details>
+    <div class="defence-fields defence-filters">
+        <UiSelectField TValue="int" Label="Time range" @bind-Value="period" Compact="true"><option value="1">Last hour</option><option value="24">24 hours</option><option value="168">7 days</option><option value="720">30 days</option></UiSelectField>
+        <UiSelectField TValue="string" Label="Direction" @bind-Value="directionFilter" Compact="true"><option value="">All directions</option>@foreach(var d in directions){<option>@d</option>}</UiSelectField>
+        <UiSelectField TValue="string" Label="Severity" @bind-Value="severity" Compact="true"><option value="">All severities</option><option>Critical</option><option>High</option><option>Warning</option></UiSelectField>
+        <UiTextField Label="IP, process, container or CVE" @bind-Value="term" Compact="true" />
+        <UiCommandButton Label="Refresh" OnClick="Refresh" Disabled="busy" HideIcon="true" />
+    </div>
+    @if (!string.IsNullOrEmpty(status)) { <p role="status">@status</p> }
+    @if (critical>0) { <p role="status"><strong>Possible compromise</strong> · @critical critical outbound destinations awaiting review.</p> }
+    @if (totals.Length > 0)
+    {
+        <div class="toolbar-row">@foreach (var total in totals) { <span><strong>@total.Direction</strong> · @total.Seen observed · @total.Blocked blocked</span> }</div>
+    }
+    @if (rows.Length > 0)
+    {
+        <div class="table-scroll"><table class="data-table"><thead><tr><th>Last observed</th><th>Direction</th><th>Peer</th><th>Action</th><th>Severity</th><th>Observations</th><th></th></tr></thead>
+        <tbody>@foreach (var row in rows)
+        {
+            <tr><td>@Stamp(row.Last)</td><td>@row.Direction</td><td>@row.Peer</td><td>@row.Action</td><td>@row.Severity</td><td>@row.Hits</td><td><UiCommandButton Label="Details" OnClick="@(() => Inspect(row))" HideIcon="true" /></td></tr>
+            @if (selected == row && detail is {} e)
+            {
+                <tr><td colspan="7"><p>@e.Source port @e.SourcePort → @e.Destination port @e.DestinationPort · @e.Protocol · @e.State</p>
+                    <p>@e.Category · confidence @e.Confidence% · @e.Attribution · first observed @Stamp(row.First)</p>
+                    <p>Process @(e.Executable ?? "unknown") · PID @(e.Pid?.ToString() ?? "unknown") · UID @(e.Uid?.ToString() ?? "unknown") · service @(e.Service ?? "unknown") · container @(e.Container ?? "unknown")</p>
+                    @if(e.Cves.Length>0){<p>@string.Join(", ",e.Cves) · @assessment <a href="/updates?tab=vulnerabilities">Review CVE findings</a></p>}
+                </td></tr>
+            }
+        }</tbody></table></div>
+    }
+</section>
+
+@code {
+    [Parameter] public string? OperatorAddress { get; set; }
+    private static readonly string[] directions = ["Inbound","Outbound","Forwarded"];
+    private readonly Dictionary<string,string> modes = directions.ToDictionary(d=>d,_=>"Monitor");
+    private readonly CancellationTokenSource lifetime = new();
+    private List<ThreatException> exceptions = [];
+    private bool attach, portal, community, busy;
+    private string health="Checking coverage…", feedStatus="",localStatus="",status="",policyStatus="",range="",reason="",directionFilter="",severity="",term="",assessment="";
+    private int period=24,hours,indicatorCount,critical;
+    private long feedTime;
+    public sealed record TrafficTotal(string Direction,long Seen,long Blocked);
+    public sealed record EventRow(long First,long Last,string Direction,string Peer,string Action,string Severity,long Hits,string Detail);
+    private TrafficTotal[] totals=[];
+    private EventRow[] rows=[];
+    private EventRow? selected;
+    private DefenceNetworkEvidence? detail;
+    private static string Stamp(long time)=>DateTimeOffset.FromUnixTimeSeconds(time).ToLocalTime().ToString("g");
+
+    protected override async Task OnInitializedAsync()
+    {
+        try
+        {
+            using var scope=Scopes.CreateScope();
+            var p=await scope.ServiceProvider.GetRequiredService<NetworkThreatProtection>().PolicyAsync(lifetime.Token);
+            attach=p.Attach; portal=p.AllowPortalPolicies; community=p.ShareCommunitySources; modes["Inbound"]=p.Inbound; modes["Outbound"]=p.Outbound; modes["Forwarded"]=p.Forwarded;
+            exceptions=p.Exceptions.ToList();
+            await Refresh();
+        }
+        catch(Exception) when (!lifetime.IsCancellationRequested) { status="Network protection settings could not be read."; }
+    }
+    private void Add()
+    {
+        if(hours is <0 or >87600 || string.IsNullOrWhiteSpace(reason) || string.IsNullOrWhiteSpace(range)){policyStatus="Enter a range, reason and valid duration.";return;}
+        exceptions.Add(new(range.Trim(),reason.Trim(),hours==0 ? null : DateTimeOffset.UtcNow.AddHours(hours)));
+        range=reason=""; hours=0; policyStatus="Apply policies to save your changes.";
+    }
+    private Task Apply()=>Save(false);
+    private Task Disable()=>Save(true);
+    private async Task Save(bool disable)
+    {
+        if(busy)return;
+        busy=true; policyStatus="Applying traffic policies…";
+        try
+        {
+            using var scope=Scopes.CreateScope();
+            var p = new NetworkThreatPolicy(!disable && attach,disable?"Disabled":modes["Inbound"],disable?"Disabled":modes["Outbound"],disable?"Disabled":modes["Forwarded"])
+                { Exceptions=exceptions.ToArray(),AllowPortalPolicies=portal, ShareCommunitySources=community };
+            await scope.ServiceProvider.GetRequiredService<NetworkThreatProtection>().SaveAsync(p,OperatorAddress,lifetime.Token);
+            if(disable){attach=false;foreach(var d in directions)modes[d]="Disabled";}
+            policyStatus=disable?"Network protection disabled.":"Traffic policies applied.";
+        }
+        catch(InvalidOperationException ex){policyStatus=ex.Message;}
+        catch(Exception) when (!lifetime.IsCancellationRequested){policyStatus="Could not confirm the policy change. Refresh and check coverage.";}
+        finally{busy=false;}
+    }
+    private async Task Refresh()
+    {
+        if(busy)return;
+        busy=true; status="Reading network observations…";
+        try
+        {
+            using var scope=Scopes.CreateScope();
+            var db=scope.ServiceProvider.GetRequiredService<LinuxMadeSaneDbContext>();
+            var feed=scope.ServiceProvider.GetRequiredService<NetworkThreatFeed>();
+            localStatus=feed.LocalHealth=="No local provider configured"?"":feed.LocalHealth;feedTime=feed.Snapshot.Success;feedStatus=feed.Snapshot.Health; indicatorCount=feed.Active(DateTimeOffset.UtcNow.ToUnixTimeSeconds()).Select(i=>i.Network).Distinct().Count();
+            var coverage=await db.InfrastructureStates.AsNoTracking().FirstOrDefaultAsync(s=>s.Key=="defence:network:health",lifetime.Token);
+            health=coverage==null?"Awaiting first observation":(JsonSerializer.Deserialize<string>(coverage.Json) + " · " + coverage.UpdatedAtUtc.ToLocalTime().ToString("g"));
+            var cutoff="defence:traffic:"+DateTimeOffset.UtcNow.AddHours(-Math.Clamp(period,1,720)).ToUnixTimeSeconds().ToString("D12");
+            critical=await db.Database.SqlQuery<int>($"""
+                SELECT COUNT(DISTINCT j.value->>'Peer') AS Value FROM infrastructure_state s,json_each(s.Json) j
+                WHERE s.Key BETWEEN {cutoff} AND 'defence:traffic:9' AND j.value->>'Severity'='Critical'
+                AND NOT EXISTS (SELECT 1 FROM infrastructure_state r WHERE r.Key='defence:review:network-outbound-critical:'||(j.value->>'Peer')
+                AND CAST(r.Json AS INTEGER)>=CAST(substr(s.Key,17) AS INTEGER))
+                """).SingleAsync(lifetime.Token);
+            totals=await db.Database.SqlQuery<TrafficTotal>($"""
+                SELECT j.value->>'Direction' AS Direction,SUM(CAST(j.value->>'Count' AS INTEGER)) AS Seen,
+                SUM(CASE WHEN j.value->>'Action'='blocked' THEN CAST(j.value->>'Count' AS INTEGER) ELSE 0 END) AS Blocked
+                FROM infrastructure_state s,json_each(s.Json) j WHERE s.Key BETWEEN {cutoff} AND 'defence:traffic:9' GROUP BY Direction
+                """).ToArrayAsync(lifetime.Token);
+            var search=term.Trim().ToLowerInvariant();
+            rows=await db.Database.SqlQuery<EventRow>($"""
+                SELECT MIN(CAST(substr(s.Key,17) AS INTEGER)) AS First, MAX(CAST(substr(s.Key,17) AS INTEGER)) AS Last,
+                j.value->>'Direction' AS Direction,j.value->>'Peer' AS Peer,j.value->>'Action' AS Action, j.value->>'Severity' AS Severity,
+                SUM(CAST(j.value->>'Count' AS INTEGER)) AS Hits,j.value AS Detail
+                FROM infrastructure_state s,json_each(s.Json) j WHERE s.Key BETWEEN {cutoff} AND 'defence:traffic:9'
+                AND ({directionFilter}='' OR j.value->>'Direction'={directionFilter}) AND ({severity}='' OR j.value->>'Severity'={severity}) AND instr(lower(j.value),{search})>0
+                GROUP BY Direction,Peer,Action,Severity,j.value->>'Source',j.value->>'Destination',j.value->>'DestinationPort',j.value->>'Protocol',
+                j.value->>'Category',j.value->>'Service',j.value->>'Container',j.value->>'Executable'
+                ORDER BY Last DESC,Hits DESC LIMIT 100
+                """).ToArrayAsync(lifetime.Token);
+            selected=null; status=rows.Length==0?"No matching observations in this period.":rows.Length==100?"Showing the 100 most recent matches.":"";
+        }
+        catch(Exception) when (!lifetime.IsCancellationRequested){status="Could not read the network observation history.";}
+        finally{busy=false;}
+    }
+    private async Task Inspect(EventRow row)
+    {
+        selected=row; detail=JsonSerializer.Deserialize<DefenceNetworkEvidence>(row.Detail);
+        if(detail is not {Cves.Length:>0} e) return;
+        assessment="Checking the latest local vulnerability assessment…";
+        using var scope=Scopes.CreateScope();
+        try
+        {
+            var scanner=scope.ServiceProvider.GetRequiredService<IVulnerabilityScanner>();
+            var state=await scanner.GetStatusAsync(lifetime.Token);
+            var report=state.Latest==null ? null : await scanner.GetReportAsync(state.Latest.ScanId,lifetime.Token);
+            var findings=report?.Findings.Where(f=>e.Cves.Contains(f.Id) && f.Assessment==VulnerabilityAssessment.Confirmed).ToArray() ?? [];
+            if(selected!=row)return;
+            assessment=report==null?"No saved host assessment.":findings.Length==0?"No confirmed matching package in the saved assessment.":
+                "Affected at the last scan: "+string.Join(", ",findings.Select(f=>f.Package+" "+f.InstalledVersion).Distinct());
+            if(findings.Length>0 && e.Direction=="Inbound" && report?.Actions?.Usage is {} usage)
+            {
+                var packages=findings.Select(f=>f.Package).ToHashSet();
+                var listeners=usage.Packages.Where(p=>packages.Contains(p.Package) && p.DirectListeners.Any(l=>l.StartsWith(e.Protocol+" ",StringComparison.OrdinalIgnoreCase) && l.EndsWith(":"+e.DestinationPort,StringComparison.Ordinal)))
+                    .Select(p=>p.Package).ToArray();
+                assessment+=listeners.Length>0?" Matching non-loopback listener: "+string.Join(", ",listeners)+".":" No matching non-loopback listener confirmed.";
+            }
+            if(state.Stale)assessment+=" Assessment is stale.";
+        }
+        catch(Exception) when (!lifetime.IsCancellationRequested){assessment="The local CVE assessment is unavailable.";}
+    }
+    public void Dispose(){lifetime.Cancel();lifetime.Dispose();}
+}

@@ -1,0 +1,239 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+
+@page "/home-lab/proxy-servers"
+@rendermode InteractiveServer
+@using System.Net
+@using System.Net.NetworkInformation
+@using System.Text.Json
+@using LinuxMadeSane.Application.Contracts.HomeLab
+@using LinuxMadeSane.Application.Interfaces
+@using LinuxMadeSane.Core.Enums
+@using LinuxMadeSane.Core.Models.HomeLab
+@inject IHomeLabService HomeLab
+@inject IJSRuntime Js
+
+@if (!Embedded) { <PageTitle>Proxy Servers | Linux Made Sane</PageTitle> }
+<div class="page-shell">
+    <UiHeroPanel Embedded="@Embedded" Title="Proxy Servers" Compact="true">
+        <Actions>
+            <UiCommandButton Label="Create proxy" Glyph="UiIconGlyph.Plus" Disabled="@busy" OnClick="New" />
+            <UiCommandButton Label="Refresh" Glyph="UiIconGlyph.Refresh" Disabled="@busy" OnClick="() => Act(Reload)" />
+        </Actions>
+    </UiHeroPanel>
+    @if (!editing && feedback.Length > 0 && focus == null) { <p role="status" class="callout">@feedback</p> }
+    @if (editing)
+    {
+        <UiPanel>
+            <h2>@(editId == null ? "Create proxy" : "Edit proxy")</h2>
+            <fieldset disabled="@busy" class="proxy-fields">
+                <label>Name<input class="ui-control-input" maxlength="100" @bind="name" /></label>
+                <label>Listen on<select class="ui-control-input" value="@address" @onchange="SelectInterface">
+                    @foreach (var n in interfaces) { <option value="@n.Address">@n.Name · @n.Address</option> }
+                </select></label>
+                <label>Internet connection<select class="ui-control-input" @bind="gateway">
+                    @if (gateway == MissingGateway) { <option value="@MissingGateway" disabled>Previous gateway unavailable · choose a connection</option> }
+                    <option value="">Direct internet</option>
+                    @foreach (var g in Gateways) { <option value="@g.Id">@g.DisplayName · @g.HealthState</option> }
+                </select></label>
+                <UiCommandButton Label="Create VPN gateway" Href="/home-lab/apps?tab=apps&amp;configure=vpn-gateway" Glyph="UiIconGlyph.Plus" />
+                <div><UiSwitchField Label="HTTP / HTTPS CONNECT" @bind-Value="http" />
+                    @if (http) { <label>HTTP listener port<input class="ui-control-input port" type="number" min="1024" max="65535" @bind="httpPort" /></label> }
+                </div>
+                <div><UiSwitchField Label="SOCKS5" @bind-Value="socks" />
+                    @if (socks) { <label>SOCKS5 listener port<input class="ui-control-input port" type="number" min="1024" max="65535" @bind="socksPort" /></label> }
+                </div>
+                <div><label>Allowed client IPs or networks<input class="ui-control-input" @bind="sources" placeholder="Comma-separated IPs or CIDRs" /></label>
+                    <label>Add a local network<select class="ui-control-input" @onchange="AddNetwork" @key="sources">
+                        <option value="">Choose a network</option>
+                        @foreach (var n in interfaces.Where(n => !Split(sources).Contains(n.Network))) { <option value="@n.Network">@n.Name · @n.Network</option> }
+                    </select></label>
+                </div>
+                <div><UiSwitchField Label="Require credentials" @bind-Value="auth" />
+                    @if (auth)
+                    {
+                        <label>Username<input class="ui-control-input" autocomplete="off" @bind="username" /></label>
+                        <label>Password<input class="ui-control-input" type="password" autocomplete="new-password" @bind="password" placeholder="@(editId == null ? "At least 16 characters" : "Leave blank to keep password")" /></label>
+                    }
+                </div>
+            </fieldset>
+            <details><summary>Advanced</summary>
+                <UiSwitchField Label="Allow explicit public HTTPS access" Value="@publicAccess" ValueChanged="ChangePublicAccess" Disabled="@busy" />
+                <div class="proxy-fields">
+                    <label>HTTPS proxy certificate hostname<input class="ui-control-input" list="proxy-certificate-hosts" @onfocus="LoadCertificateHosts" @bind="certificate" placeholder="Existing trusted certificate" /></label>
+                    <datalist id="proxy-certificate-hosts">
+                        @foreach (var host in certificateHosts ?? []) { <option value="@host"></option> }
+                    </datalist>
+                    <UiSwitchField Label="Request and renew with Edge Gateway DNS" @bind-Value="requestCertificate" Disabled="@busy" />
+                    <label>Allowed internal destinations<input class="ui-control-input" @bind="destinations" placeholder="Optional IPs or CIDRs" /></label>
+                </div>
+                <p class="meta-text">A certificate encrypts the connection to the HTTP proxy. Use a private network or VPN for plain HTTP and SOCKS5.</p>
+            </details>
+            @if (Gateways.FirstOrDefault(g => g.Id.ToString() == gateway) is {} selectedGateway)
+            {
+                var dependents = machines.Where(i => i.NetworkMode == "container:" + selectedGateway.ContainerName).Select(i => i.DisplayName);
+                <p class="meta-text">Saving recreates @selectedGateway.DisplayName.@if (dependents.Any()) { <span> Brief interruption for @string.Join(", ",dependents).</span> }</p>
+            }
+            <div class="proxy-actions">
+                <UiCommandButton Label="Save proxy" Variant="UiButtonVariant.PrimaryMuted" Glyph="UiIconGlyph.Save" Disabled="@busy" OnClick="Save" />
+                <UiCommandButton Label="Cancel" Glyph="UiIconGlyph.Clear" Disabled="@busy" OnClick="Close" />
+            </div>
+            @if (feedback.Length > 0) { <p role="status" class="callout">@feedback</p> }
+        </UiPanel>
+    }
+    @if (loaded && proxies.Count == 0 && !editing) { <UiPanel>No proxy servers are configured.</UiPanel> }
+    @foreach (var item in proxies)
+    {
+        var settings = configs[item.Id];
+        var route = Gateways.FirstOrDefault(g => item.NetworkMode == "container:" + g.ContainerName);
+        <UiPanel @key="item.Id">
+            <h2>@item.DisplayName</h2>
+            <p>@item.HealthState · @(item.NetworkMode == "bridge" ? "Direct internet" : route == null ? "VPN gateway unavailable" : $"{route.DisplayName} · {route.HealthState}")</p>
+            @if (item.HealthState is HomeLabHealthState.Blocked or HomeLabHealthState.Failed) { <p role="status">@item.HealthDetail</p> }
+            @foreach (var p in settings.Listeners())
+            {
+                var url = Endpoint(settings,p);
+                <div class="proxy-actions"><code>@url</code>
+                    <UiCommandButton Label="Copy" Glyph="UiIconGlyph.Copy" OnClick="() => Copy(item.Id,url)" />
+                </div>
+            }
+            <p class="meta-text">Allowed clients · @string.Join(", ", settings.Sources) &nbsp; Authentication · @(settings.Username.Length > 0 ? settings.Username : "IP allowlist only")</p>
+            @if (observations.TryGetValue(item.Id,out var report))
+            {
+                <p class="meta-text">@(report.ExitIp == null ? "Exit IP awaiting test" : $"Exit {report.ExitIp} · tested {report.TestedAtUtc:u}")
+                    @if (report.ActiveConnections is int active) { <span> · @active established sockets</span> }
+                    @if (report.ClientBytesReceived is long rx) { <span> · @rx bytes received · @report.ClientBytesSent bytes sent</span> }
+                    @if (report.CertificateExpiryUtc is {} expiry) { <span> · Certificate expires @expiry.ToString("yyyy-MM-dd")</span> }
+                </p>
+            }
+            <div class="proxy-actions">
+                <UiCommandButton Label="Test" Glyph="UiIconGlyph.Analyze" Disabled="@busy" OnClick="() => Test(item.Id)" />
+                <UiCommandButton Label="Edit" Glyph="UiIconGlyph.Edit" Disabled="@busy" OnClick="() => Open(item,false)" />
+                <UiCommandButton Label="Clone" Glyph="UiIconGlyph.Copy" Disabled="@busy" OnClick="() => Open(item,true)" />
+                @foreach (var action in Actions)
+                {
+                    <UiCommandButton Label="@action.ToString()" Disabled="@busy" OnClick="() => Lifecycle(item.Id,action)" />
+                }
+                <UiCommandButton Label="Activity" Glyph="UiIconGlyph.ListView" Disabled="@busy" OnClick="() => Activity(item.Id)" />
+                <UiCommandButton Label="Logs" Glyph="UiIconGlyph.TextFile" Disabled="@busy" OnClick="() => Logs(item.Id)" />
+                <UiCommandButton Label="Delete" Glyph="UiIconGlyph.Delete" Disabled="@busy" OnClick="() => ConfirmDelete(item.Id)" />
+            </div>
+            @if (removing == item.Id)
+            {
+                <p>Remove @item.DisplayName and its listeners?</p>
+                <UiCommandButton Label="Remove proxy" Variant="UiButtonVariant.Danger" Disabled="@busy" OnClick="() => Lifecycle(item.Id,HomeLabLifecycleAction.Remove)" />
+                <UiCommandButton Label="Cancel" OnClick="() => removing = null" />
+            }
+            @if (focus == item.Id && feedback.Length > 0) { <p class="callout proxy-result" role="status">@feedback</p> }
+            <details><summary>Connection settings</summary>
+                <p>In Windows or macOS network proxy settings, enter the listener hostname and port. In a browser or application, choose the matching protocol. For SOCKS5, enable proxy DNS.</p>
+                @foreach (var p in settings.Listeners())
+                {
+                    var command = "curl --proxy " + Endpoint(settings,p).Replace("socks5://","socks5h://") +
+                        (settings.Username.Length > 0 ? " --proxy-user 'USERNAME'" : "") + " https://api.ipify.org";
+                    <div class="proxy-actions"><code>@command</code><UiCommandButton Label="Copy command" Glyph="UiIconGlyph.Copy" OnClick="() => Copy(item.Id,command)" /></div>
+                }
+                <p class="meta-text">The LMS test runs on this host. Run the command on your client to check its access. Applications using local DNS or ignoring proxy settings can use another route.</p>
+            </details>
+        </UiPanel>
+    }
+</div>
+@code {
+    [Parameter] public bool Embedded { get; set; }
+    private static readonly HomeLabLifecycleAction[] Actions = [HomeLabLifecycleAction.Start,HomeLabLifecycleAction.Stop,HomeLabLifecycleAction.Restart];
+    private IReadOnlyList<(string Name,string Address,string Network)> interfaces = HomeLabProxySettings.Interfaces();
+    private bool publicAccess, requestCertificate;
+    private IReadOnlyList<HomeLabAppInstallation> machines = [], proxies = [];
+    private IEnumerable<HomeLabAppInstallation> Gateways => machines.Where(i => i.AppId == "vpn-gateway");
+    private readonly Dictionary<Guid,HomeLabProxyObservation> observations = [];
+    private Dictionary<Guid,HomeLabProxySettings> configs = [];
+    private Guid? focus, editId, removing;
+    private const string MissingGateway = "unavailable";
+    private string feedback = "", name = "", address = "", gateway = "", sources = "", username = "", password = "", certificate = "", destinations = "";
+    private bool loaded, editing, busy, http = true, socks, auth;
+    private int httpPort, socksPort;
+    protected override Task OnInitializedAsync() => Act(Reload);
+    private async Task Reload()
+    {
+        var inventory = await HomeLab.GetProxyInstallationsAsync();
+        var items = inventory.Where(i => i.AppId == HomeLabProxySettings.AppId).ToArray();
+        var next = new Dictionary<Guid,HomeLabProxySettings>();
+        foreach (var item in items) next[item.Id] = await HomeLab.GetProxySettingsAsync(item.Id);
+        machines = inventory; proxies = items; configs = next; loaded = true;
+    }
+    private async Task Act(Func<Task> action, Guid? id = null, string progress = "Loading…")
+    {
+        if (busy) return;
+        busy = true; focus = id; feedback = progress;
+        try { await action(); if (feedback == progress) feedback = ""; }
+        catch (Exception ex) { feedback = ex.Message; }
+        finally { busy = false; }
+    }
+    private void New()
+    {
+        Close(); requestCertificate = false; ChangePublicAccess(false); editing = true; name = ""; http = true; socks = auth = false;
+        address = interfaces.FirstOrDefault().Address ?? ""; sources = interfaces.FirstOrDefault().Network ?? "";
+        username = certificate = gateway = destinations = ""; SuggestPorts();
+    }
+    private void SuggestPorts()
+    {
+        var used = IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners().Select(e => e.Port)
+            .Concat(configs.Values.SelectMany(s => s.Listeners().Select(p => p.ContainerPort))).ToHashSet();
+        httpPort = Enumerable.Range(18110,4000).First(p => !used.Contains(p));
+        socksPort = Enumerable.Range(httpPort + 1,4000).First(p => !used.Contains(p));
+    }
+    private void ChangePublicAccess(bool enabled)
+    {
+        publicAccess = enabled;
+        interfaces = HomeLabProxySettings.Interfaces(enabled);
+        if (enabled) { auth = http = true; socks = false; }
+        if (!interfaces.Any(n => n.Address == address)) { address = interfaces.FirstOrDefault().Address ?? ""; sources = ""; }
+    }
+    private void AddNetwork(ChangeEventArgs e)
+    {
+        if (e.Value is string value && interfaces.Any(n => n.Network == value))
+            sources = string.Join(", ",Split(sources).Append(value).Distinct());
+    }
+    private void SelectInterface(ChangeEventArgs e)
+    {
+        address = e.Value?.ToString() ?? ""; sources = interfaces.FirstOrDefault(n => n.Address == address).Network ?? "";
+    }
+    private void Open(HomeLabAppInstallation item,bool clone)
+    {
+        New(); var s = configs[item.Id]; ChangePublicAccess(s.PublicAccess); requestCertificate = s.RequestCertificate; editId = clone ? null : item.Id; name = clone ? item.DisplayName + " copy" : item.DisplayName;
+        address = s.Address; sources = string.Join(", ",s.Sources); destinations = string.Join(", ",s.InternalDestinations);
+        username = s.Username; auth = username.Length > 0; certificate = s.CertificateHost; http = s.HttpPort > 0; socks = s.SocksPort > 0;
+        if (!clone) { if (http) httpPort = s.HttpPort; if (socks) socksPort = s.SocksPort; }
+        gateway = Gateways.FirstOrDefault(g => item.NetworkMode == "container:" + g.ContainerName)?.Id.ToString() ?? "";
+        if (gateway == "" && item.NetworkMode.StartsWith("container:")) gateway = MissingGateway;
+    }
+    private IReadOnlyList<string>? certificateHosts;
+    private async Task LoadCertificateHosts() { certificateHosts ??= await HomeLab.GetProxyCertificateHostsAsync(); }
+    private void Close() { editing = false; editId = removing = focus = null; password = feedback = ""; }
+    private void ConfirmDelete(Guid id) { removing = id; focus = id; feedback = ""; }
+    private static string[] Split(string text) => text.Split([',',' ','\n'],StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+    private Task Save() => Act(async () =>
+    {
+        if (gateway == MissingGateway) throw new InvalidOperationException("Choose the replacement VPN gateway or select Direct internet.");
+        var settings = new HomeLabProxySettings(address,http ? httpPort : 0,socks ? socksPort : 0,Split(sources),Split(destinations),auth ? username.Trim() : "",certificate.Trim(),publicAccess,requestCertificate).Validate();
+        if (auth && settings.Username.Length == 0) throw new InvalidOperationException("Enter a username for proxy authentication.");
+        var config = new Dictionary<string,string> { [HomeLabProxySettings.ConfigurationKey] = JsonSerializer.Serialize(settings),
+            ["network-route"] = gateway == "" ? "Direct (no VPN)" : "VPN Gateway (Gluetun)", ["vpn-gateway"] = gateway };
+        var result = await HomeLab.SaveProxyAsync(editId,new(HomeLabProxySettings.AppId,name,Configuration:config,
+            SecretConfiguration:new Dictionary<string,string>{ ["password"] = password }));
+        if (result.Succeeded) { Close(); await Reload(); }
+        feedback = result.Summary + " " + result.Detail;
+    },progress:"Applying proxy settings…");
+    private Task Lifecycle(Guid id,HomeLabLifecycleAction action) => Act(async () =>
+    {
+        var result = await HomeLab.ExecuteAsync(id,action); removing = null; await Reload();
+        if (action == HomeLabLifecycleAction.Remove && result.Succeeded) focus = null;
+        feedback = result.Summary + " " + result.Detail;
+    },id,"Applying action…");
+    private Task Activity(Guid id) => Act(async () => { observations[id] = await HomeLab.GetProxyObservationAsync(id); },id,"Reading proxy counters…");
+    private Task Test(Guid id) => Act(async () => { feedback = string.Join("\n",await HomeLab.TestProxyAsync(id)); observations[id] = await HomeLab.GetProxyObservationAsync(id); },id,"Testing from the LMS host…");
+    private Task Logs(Guid id) => Act(async () => { var r = await HomeLab.GetLogsAsync(id); feedback = r.Succeeded ? string.IsNullOrWhiteSpace(r.Logs) ? "No proxy errors logged." : r.Logs : r.Error; },id);
+    private Task Copy(Guid id,string value) => Act(async () => { await Js.InvokeVoidAsync("navigator.clipboard.writeText",value); feedback = "Copied."; },id);
+    private static string Endpoint(HomeLabProxySettings s,HomeLabPortManifest p) =>
+        new UriBuilder(p.Name,p.Name == "https" ? s.CertificateHost : s.Address,p.ContainerPort).Uri.GetLeftPart(UriPartial.Authority);
+}

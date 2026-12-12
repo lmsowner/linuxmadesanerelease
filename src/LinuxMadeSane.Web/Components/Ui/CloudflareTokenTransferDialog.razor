@@ -1,0 +1,67 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+
+@implements IDisposable
+@inject CloudflareTokenTransfer Transfer
+
+<UiModal IsOpen="true" Title="Share saved Cloudflare token" OnClose="CloseAsync">
+    <ChildContent>
+        <div class="stack-tight">
+            <UiSelectField TValue="string" Label="Destination LMS server" Compact="true"
+                           Helper="This replaces the destination’s Cloudflare token. Its zones, routes and gateway settings stay as configured."
+                           @bind-Value="selected" @bind-Value:after="ClearMessage" Disabled="@(busy || destinations.Length == 0)">
+                <option value="">Select a registered server</option>
+                @foreach (var host in destinations)
+                {
+                    <option value="@host.Id">@host.Name (@host.Hostname, port @host.Port)</option>
+                }
+            </UiSelectField>
+            <div>
+                <UiCommandButton Label="Share saved token" Glyph="UiIconGlyph.Key" Variant="UiButtonVariant.Primary"
+                                 Disabled="@(busy || Current is null || sent)" OnClick="ShareAsync" />
+            </div>
+            <p role="status" aria-live="polite" class="meta-text">@message</p>
+        </div>
+    </ChildContent>
+    <Footer><UiCommandButton Label="Close" Disabled="@busy" OnClick="CloseAsync" /></Footer>
+</UiModal>
+
+@code {
+    [Parameter] public EventCallback OnClose { get; set; }
+    private readonly CancellationTokenSource lifetime = new();
+    private CloudflareTokenDestination[] destinations = [];
+    private string selected = "", message = "Loading registered LMS servers…";
+    private bool busy, sent;
+    private CloudflareTokenDestination? Current => destinations.FirstOrDefault(h => h.Id.ToString() == selected);
+
+    protected override async Task OnInitializedAsync()
+    {
+        try
+        {
+            destinations = await Transfer.ListAsync(lifetime.Token);
+            message = destinations.Length == 0 ? "No remote LMS servers are registered on this host." : "";
+        }
+        catch (UnauthorizedAccessException) { message = "Sign in as an LMS administrator to share a token."; }
+        catch (Exception) { message = "Could not load registered LMS servers."; }
+    }
+
+    private void ClearMessage() { message = ""; sent = false; }
+    private async Task ShareAsync()
+    {
+        if (busy || sent || Current is not { } host) return;
+        busy = true;
+        message = $"Sending the saved token to {host.Name}…";
+        try
+        {
+            var result = await Transfer.ShareAsync(host, lifetime.Token);
+            message = result.Message;
+            sent = result.Confirmed;
+        }
+        catch (UnauthorizedAccessException) { message = "Administrator access is required."; }
+        catch (Exception) { message = $"Could not confirm the transfer to {host.Name}. Check the saved token, server registration and SSH login."; }
+        finally { busy = false; }
+    }
+
+    private Task CloseAsync() => busy ? Task.CompletedTask : OnClose.InvokeAsync();
+    public void Dispose() { lifetime.Cancel(); lifetime.Dispose(); }
+}

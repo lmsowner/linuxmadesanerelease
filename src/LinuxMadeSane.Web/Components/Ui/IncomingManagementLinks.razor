@@ -1,0 +1,62 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+
+@using Microsoft.AspNetCore.Components.Authorization
+@inject LmsManagementLinks Links
+@inject LmsManagementStore Store
+@inject NavigationManager Navigation
+
+<h3>Trusted LMS instances</h3>
+<p>Approve a management connection for another LMS instance. It can check this server and open its LMS address.</p>
+<UiTextField Label="Connecting instance name" @bind-Value="name" />
+<UiCommandButton Label="Create device registration" Disabled="@busy" OnClick="IssueAsync" />
+@if (registration != null)
+{
+    <label>Paste into Hosts on the connecting instance<input type="password" readonly value="@registration" autocomplete="off" /></label>
+    <UiCommandButton Label="Copy registration" Glyph="UiIconGlyph.Copy" OnClick="CopyAsync" />
+}
+@if (message != null) { <p role="status">@message</p> }
+@foreach (var peer in peers)
+{
+    <div class="toolbar-row" @key="peer.Id"><strong>@peer.Name</strong>
+        <span>@(peer.Verified?.ToLocalTime().ToString("g") ?? "Awaiting verification")</span>
+        <UiCommandButton Label="Revoke" Disabled="@busy" OnClick="@(() => RevokeAsync(peer.Id))" />
+    </div>
+}
+
+@code {
+    [CascadingParameter] private Task<AuthenticationState>? AuthenticationStateTask { get; set; }
+    [Inject] private IJSRuntime JS { get; set; } = null!;
+    private string name = "";
+    private string? registration, message;
+    private bool busy;
+    private ManagementPeerSummary[] peers = [];
+    protected override void OnInitialized() => peers = Store.ListIncoming();
+    private async Task IssueAsync()
+    {
+        busy = true;
+        try
+        {
+            registration = await Links.IssueAsync(new Uri(Navigation.BaseUri).GetLeftPart(UriPartial.Authority), name,
+                AuthenticationStateTask == null ? null : (await AuthenticationStateTask).User, default);
+            peers = Store.ListIncoming();
+            message = "Registration ready. Give it to the administrator of the connecting instance.";
+        }
+        catch (Exception ex) { message = ex.Message; }
+        finally { busy = false; }
+    }
+    private async Task CopyAsync() => message = await JS.InvokeAsync<bool>("lmsClipboard.writeText", registration)
+        ? "Registration copied." : "Select and copy the registration field.";
+    private async Task RevokeAsync(Guid id)
+    {
+        if (!await JS.InvokeAsync<bool>("confirm", "Revoke this device’s management connection?")) return;
+        try
+        {
+            Links.Revoke(true, id, AuthenticationStateTask == null ? null : (await AuthenticationStateTask).User);
+            registration = null;
+            peers = Store.ListIncoming();
+            message = "Management connection revoked.";
+        }
+        catch (Exception ex) { message = ex.Message; }
+    }
+}

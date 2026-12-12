@@ -1,0 +1,129 @@
+/* Copyright (c) 2026 LMS Developer. All rights reserved.
+ * Applicable licence and release scope: see LICENSE.md for details. */
+
+.list-toolbar, .editor-actions {
+    gap: .4rem;
+}
+
+.list-toolbar h2 {
+    margin: 0 .4rem 0 0;
+}
+
+.editor {
+    --label-width: 8.25rem;
+    --column-gap: .75rem;
+    box-sizing: border-box;
+    container-type: inline-size;
+    max-inline-size: 38rem;
+    margin-block: .75rem 1rem;
+    padding: .85rem 1rem;
+    border: 1px solid var(--color-line);
+    border-radius: var(--radius-sm);
+    background: var(--surface-soft-1);
+}
+
+.editor h3 {
+    color: var(--color-text);
+    margin: 0 0 .8rem;
+    font-size: .94rem;
+}
+
+.editor-fields {
+    display: grid;
+    gap: .45rem;
+}
+
+.editor ::deep .ui-field-shell-inline {
+    grid-template-columns: var(--label-width) minmax(0, 1fr);
+    column-gap: var(--column-gap);
+}
+
+.editor ::deep .ui-field-control { min-inline-size: 0; }
+
+.editor ::deep .ui-field-label {
+    font-size: .76rem;
+}
+
+.editor ::deep .ui-field-control > :is(input, textarea, .ui-combobox-shell) {
+    box-sizing: border-box;
+    max-width: 100%;
+}
+
+.editor ::deep .alias-field input { width: min(16rem, 100%); }
+.editor ::deep .source-field .ui-combobox-shell { width: min(20rem, 100%); }
+.editor ::deep input, .editor ::deep select { min-width: 0; }
+.editor ::deep .addresses-field textarea {
+    display: block;
+    min-height: 3.3rem;
+    resize: vertical;
+}
+
+.refresh-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: .35rem .65rem;
+}
+
+.refresh-row ::deep .ui-combobox-shell { width: 8.5rem; }
+.field-note, .rule-note, .list-help p, .refresh-row a {
+    font-size: .76rem;
+    color: var(--color-text-muted);
+}
+.field-note { margin: 0 0 .1rem calc(var(--label-width) + var(--column-gap)); }
+.rule-note, .list-help p { margin: .4rem 0 0; }
+
+.policies {
+    display: grid;
+    grid-template-columns: var(--label-width) minmax(0, 1fr);
+    align-items: end;
+    gap: .35rem var(--column-gap);
+    margin: .75rem 0 .6rem;
+    padding-top: .6rem;
+    border-top: 1px solid var(--color-line);
+}
+
+.rule-label {
+    color: var(--color-text);
+    align-self: center;
+    font-size: .76rem;
+    font-weight: 630;
+}
+.rule-note { grid-column: 2; }
+.directions {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 7.5rem));
+    gap: .45rem;
+}
+
+.editor-actions {
+    margin-top: .7rem;
+    padding-top: .65rem;
+    border-top: 1px solid var(--color-line);
+}
+
+.list-help summary {
+    width: fit-content;
+    font-size: .76rem;
+    color: var(--color-text-muted);
+}
+
+.action-feedback { margin: .4rem 0 0; }
+
+@container (min-width: 25.01rem) {
+    .editor-actions ::deep .delete-action { margin-inline-start: auto; }
+}
+
+@container (max-width: 25rem) {
+    .editor ::deep .ui-field-shell-inline {
+        grid-template-columns: minmax(0, 1fr);
+        row-gap: .18rem;
+    }
+    .field-note { margin-inline-start: 0; }
+    .policies { grid-template-columns: minmax(0, 1fr); }
+    .rule-note { grid-column: 1; }
+}
+
+@container (max-width: 18rem) {
+    .directions { grid-template-columns: repeat(auto-fit, minmax(min(100%, 6.5rem), 1fr)); }
+}
