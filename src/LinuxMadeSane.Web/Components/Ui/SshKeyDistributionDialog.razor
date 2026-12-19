@@ -1,0 +1,118 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+
+@implements IDisposable
+@inject SshKeyDistributionService Distribution
+
+<UiModal IsOpen="true" Title="Deploy to Servers" Subtitle="@KeyLabel" OnClose="CloseAsync">
+    <ChildContent>
+        <p class="meta-text" role="status" aria-live="polite">@message</p>
+        @if (rows.Count > 0)
+        {
+            <UiCheckboxField Label="Select all" Value="@AllSelected" ValueChanged="SelectAll"
+                             Disabled="@(started || !rows.Any(r => r.Host.Logins.Count > 0))" Compact="true" />
+            <div class="deployment-hosts">
+                @foreach (var row in rows)
+                {
+                    <div @key="row.Host.Id" class="deployment-row">
+                        <UiCheckboxField Label="@row.Host.Name" Helper="@row.Host.Hostname" @bind-Value="row.Selected"
+                                         Disabled="@(started || row.Host.Logins.Count == 0)" Compact="true" />
+                        @if (row.Host.Logins.Count > 0)
+                        {
+                            <UiSelectField TValue="string" Label="Linux account" @bind-Value="row.Login" Compact="true" Disabled="@started">
+                                @foreach (var login in row.Host.Logins)
+                                {
+                                    <option value="@(login.ProfileId?.ToString() ?? "host")">@login.Label</option>
+                                }
+                            </UiSelectField>
+                        }
+                        else { <span class="meta-text">Add an SSH login in Hosts or Credentials.</span> }
+                        @if (row.Status.Length > 0) { <span class="deployment-result" role="status">@row.Status</span> }
+                    </div>
+                }
+            </div>
+        }
+    </ChildContent>
+    <Footer>
+        @if (!started)
+        {
+            <UiCommandButton Label="Deploy selected" Glyph="UiIconGlyph.Key" Variant="UiButtonVariant.Primary"
+                             Disabled="@(!rows.Any(r => r.Selected))" OnClick="DeployAsync" />
+        }
+        <UiCommandButton Label="@(busy ? "Stop remaining" : "Close")" OnClick="CloseAsync" />
+    </Footer>
+</UiModal>
+
+@code {
+    [Parameter, EditorRequired] public SshDeploymentSource Source { get; set; } = null!;
+    [Parameter, EditorRequired] public string KeyLabel { get; set; } = "";
+    [Parameter] public EventCallback OnClose { get; set; }
+    private sealed class Row(SshDeploymentHost host)
+    {
+        public SshDeploymentHost Host { get; } = host;
+        public bool Selected { get; set; }
+        public string Login { get; set; } = host.Logins.FirstOrDefault()?.ProfileId?.ToString() ?? "host";
+        public string Status { get; set; } = "";
+    }
+    private readonly CancellationTokenSource lifetime = new();
+    private readonly List<Row> rows = [];
+    private bool started, busy, stop;
+    private string message = "Loading registered servers…";
+    private bool AllSelected => rows.Any(r => r.Host.Logins.Count > 0) && rows.Where(r => r.Host.Logins.Count > 0).All(r => r.Selected);
+    private void SelectAll(bool selected)
+    {
+        foreach (var row in rows) row.Selected = selected && row.Host.Logins.Count > 0;
+    }
+    protected override async Task OnInitializedAsync()
+    {
+        try
+        {
+            rows.AddRange((await Distribution.DestinationsAsync(lifetime.Token)).Select(h => new Row(h)));
+            message = rows.Count == 0 ? "No remote Linux servers are registered in Hosts." : "Choose the servers and Linux accounts that should receive this key.";
+        }
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+        catch (UnauthorizedAccessException) { message = "Administrator access is required."; }
+        catch (Exception) { message = "Could not load registered servers and their saved logins."; }
+    }
+    private async Task DeployAsync()
+    {
+        if (started || busy) return;
+        var selected = rows.Where(r => r.Selected).ToArray();
+        started = busy = true;
+        message = "Checking the selected public key…";
+        foreach (var row in selected) row.Status = "Queued";
+        try
+        {
+            var key = await Distribution.PublicKeyAsync(Source, lifetime.Token);
+            foreach (var row in selected)
+            {
+                if (stop) { row.Status = "Skipped"; continue; }
+                lifetime.Token.ThrowIfCancellationRequested();
+                var login = row.Host.Logins.Single(l => (l.ProfileId?.ToString() ?? "host") == row.Login);
+                message = $"Deploying to {row.Host.Name}…";
+                row.Status = "Connecting…";
+                await InvokeAsync(StateHasChanged);
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+                timeout.CancelAfter(TimeSpan.FromSeconds(45));
+                try { row.Status = await Distribution.InstallAsync(key, row.Host, login, timeout.Token); }
+                catch (OperationCanceledException) when (!lifetime.IsCancellationRequested) { row.Status = "Timed out. Retry to check installation."; }
+                catch (UnauthorizedAccessException) { row.Status = "Access denied."; }
+                catch (Exception ex) when (ex is not OperationCanceledException) { row.Status = "Failed. Check the connection and saved SSH login."; }
+            }
+            var installed = selected.Count(r => r.Status == "Installed");
+            var present = selected.Count(r => r.Status == "Already installed");
+            message = $"{installed} installed · {present} already installed · {selected.Length - installed - present} skipped or unconfirmed";
+        }
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+        catch (Exception) { message = "Could not read the selected public key. Reopen the dialog and check your access."; foreach (var row in selected.Where(r => r.Status == "Queued")) row.Status = "Skipped"; }
+        finally { busy = false; }
+    }
+    private Task CloseAsync()
+    {
+        if (!busy) return OnClose.InvokeAsync();
+        stop = true;
+        message = "Finishing the current server. Remaining servers will be skipped.";
+        return Task.CompletedTask;
+    }
+    public void Dispose() { lifetime.Cancel(); lifetime.Dispose(); }
+}

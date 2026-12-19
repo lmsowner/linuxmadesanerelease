@@ -1,0 +1,127 @@
+// Copyright (c) 2026 LMS Developer. All rights reserved.
+// Applicable licence and release scope: see LICENSE.md for details.
+
+// Copyright (c) 2026 LMS Developer. All rights reserved.
+using System.Buffers.Binary;
+using System.Net;
+using System.Net.Sockets;
+using LinuxMadeSane.Core.Abstractions;
+using LinuxMadeSane.Infrastructure.Persistence;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Caching.Memory;
+using System.Text.Json;
+
+namespace LinuxMadeSane.Infrastructure.Services;
+
+public sealed record NetworkAddressList(string Name, string[] Addresses, string[] Imported, string? Url,
+    DateTimeOffset? ImportedAt, string Inbound, string Outbound, string Forwarded, Guid Revision)
+{
+    public Guid? ScheduleId { get; init; }
+    // Read the original setting until its daily scheduler entry has been installed.
+    public bool RefreshDaily { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public IEnumerable<string> Members => Addresses.Concat(Imported).Distinct();
+    public bool HasRules => Inbound != "Off" || Outbound != "Off" || Forwarded != "Off";
+    public bool Blocks => Inbound == "Block" || Outbound == "Block" || Forwarded == "Block";
+}
+
+public sealed class NetworkAddressLists(LinuxMadeSaneDbContext db, IMemoryCache cache) : INetworkAddressLists
+{
+    internal const string Key = "network:address-lists:v1";
+    private const int MaxRows = 32768;
+    private const int MaxBytes = 4 * 1024 * 1024;
+    private static readonly HttpClient Client = new(new SocketsHttpHandler {
+        AllowAutoRedirect = false, UseProxy = false, UseCookies = false,
+        ConnectCallback = async (context, ct) => {
+            var ips = await Dns.GetHostAddressesAsync(context.DnsEndPoint.Host, ct);
+            if (ips.Length == 0 || ips.Any(ip => !NetworkThreatFeed.PublicHost(ip.ToString())))
+                throw new HttpRequestException("Feed hosts must resolve to public addresses.");
+            var socket = new Socket(SocketType.Stream, ProtocolType.Tcp);
+            try {
+                await socket.ConnectAsync(ips, context.DnsEndPoint.Port, ct);
+                return new NetworkStream(socket, ownsSocket:true);
+            } catch { socket.Dispose(); throw; }
+        }
+    }) { Timeout = TimeSpan.FromSeconds(25) };
+
+    public async Task<NetworkAddressList[]> ReadAsync(CancellationToken ct)
+    {
+        var json = await db.InfrastructureStates.AsNoTracking().Where(r => r.Key == Key).Select(r => r.Json).SingleOrDefaultAsync(ct);
+        return json == null ? [] : JsonSerializer.Deserialize<NetworkAddressList[]>(json) ?? [];
+    }
+    public async Task<string[]> NamesAsync(CancellationToken ct) => (await ReadAsync(ct)).Select(r => r.Name).ToArray();
+
+    public async Task<bool?> ContainsAsync(string name, IPAddress peer, CancellationToken ct)
+    {
+        var revision = await db.InfrastructureStates.AsNoTracking().Where(r=>r.Key==Key).Select(r=>(DateTimeOffset?)r.UpdatedAtUtc).SingleOrDefaultAsync(ct);
+        if (revision == null) return null;
+        var index = await cache.GetOrCreateAsync((Key, revision.Value), async entry => {
+            entry.AbsoluteExpirationRelativeToNow = TimeSpan.FromSeconds(15);
+            return (await ReadAsync(ct)).ToDictionary(l => l.Name, l => BuildIndex(l.Members));
+        });
+        if (index == null || !index.TryGetValue(name, out var nets)) return null;
+        if (peer.IsIPv4MappedToIPv6) peer = peer.MapToIPv4();
+        var address = Number(peer);
+        if (!nets.TryGetValue(peer.AddressFamily,out var indexByPrefix)) return false;
+        return indexByPrefix.Any(group => group.Value.Contains(address >> group.Key));
+    }
+
+    private static UInt128 Number(IPAddress address)
+    {
+        Span<byte> bytes = stackalloc byte[16];
+        address.TryWriteBytes(bytes,out var written);
+        return written == 4 ? BinaryPrimitives.ReadUInt32BigEndian(bytes) : BinaryPrimitives.ReadUInt128BigEndian(bytes);
+    }
+
+    // Cache prefix lookups so a request through Edge Gateway does work proportional
+    // to the number of different prefix lengths, including for large Internet lists.
+    private static Dictionary<AddressFamily, Dictionary<int,HashSet<UInt128>>> BuildIndex(IEnumerable<string> members)
+    {
+        return members.Select(IPNetwork.Parse).GroupBy(n=>n.BaseAddress.AddressFamily).ToDictionary(f=>f.Key,
+            f=>f.GroupBy(n=>(f.Key==AddressFamily.InterNetwork ? 32 : 128)-n.PrefixLength)
+                .ToDictionary(g=>g.Key,g=>g.Select(n=>Number(n.BaseAddress)>>g.Key).ToHashSet()));
+    }
+    internal async Task WriteAsync(NetworkAddressList[] lists, CancellationToken ct)
+    {
+        var json = JsonSerializer.Serialize(lists);
+        await db.Database.ExecuteSqlInterpolatedAsync($"INSERT INTO infrastructure_state (Key,Json,UpdatedAtUtc) VALUES ({Key},{json},{DateTimeOffset.UtcNow}) ON CONFLICT(Key) DO UPDATE SET Json=excluded.Json, UpdatedAtUtc=excluded.UpdatedAtUtc",ct);
+    }
+
+    public static string[] Parse(string text, bool internet)
+    {
+        if (text.Length > MaxBytes) throw new InvalidOperationException("The list exceeds 4 MiB.");
+        var entries = new HashSet<string>(StringComparer.Ordinal);
+        using var reader = new StringReader(text);
+        var number = 0;
+        while (reader.ReadLine() is {} line)
+        {
+            number++;
+            var comment = line.IndexOf('#');
+            var entry = (comment < 0 ? line : line[..comment]).Trim();
+            if (entry.Length == 0) continue;
+            var host = entry.Split('/')[0];
+            if (!IPAddress.TryParse(host,out var ip) || !ip.ToString().Equals(host,StringComparison.OrdinalIgnoreCase) ||
+                ip.IsIPv4MappedToIPv6 || !NetworkThreatProtection.TryRange(entry,out var net) || net.PrefixLength == 0 ||
+                internet && !MirageThreatSource.PublicNetwork(entry,out _,addressList:true))
+                throw new InvalidOperationException($"Invalid or excessively broad network on line {number}.");
+            entries.Add(net.ToString());
+            if (entries.Count > MaxRows) throw new InvalidOperationException("The list exceeds 32,768 unique networks.");
+        }
+        return entries.Order(StringComparer.Ordinal).ToArray();
+    }
+
+    public static async Task<string[]> DownloadAsync(string url, CancellationToken ct)
+    {
+        if (url.Length > 2048 || !Uri.TryCreate(url, UriKind.Absolute,out var uri) || uri.Scheme != "https" ||
+            uri.Port != 443 || uri.UserInfo.Length != 0 || uri.Fragment.Length != 0)
+            throw new InvalidOperationException("Use a public HTTPS blocklist URL on port 443 without embedded credentials.");
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(30));
+        using var result = await Client.GetAsync(uri,HttpCompletionOption.ResponseHeadersRead,deadline.Token);
+        result.EnsureSuccessStatusCode();
+        await result.Content.LoadIntoBufferAsync(MaxBytes,deadline.Token);
+        var entries = Parse(await result.Content.ReadAsStringAsync(deadline.Token),true);
+        if (entries.Length == 0) throw new InvalidOperationException("The provider returned an empty list.");
+        return entries;
+    }
+}

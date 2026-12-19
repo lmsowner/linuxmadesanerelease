@@ -1,0 +1,66 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+
+<div class="session-heading" @onkeydown="HandleKey">
+    @ChildContent
+    <UiIconButton Label="Switch terminal session" Title="Switch terminal session"
+                  Glyph="UiIconGlyph.ListView" Variant="UiButtonVariant.Toolbar"
+                  aria-expanded="@(open ? "true" : "false")" aria-haspopup="menu" OnClick="ToggleAsync" />
+    @if (open)
+    {
+        <div class="session-dismiss" @onclick="Close"></div>
+        <div class="terminal-context-menu session-menu" role="menu" aria-label="Active terminal sessions">
+            @if (notice is not null)
+            {
+                <span class="meta-text" role="status">@notice</span>
+            }
+            @foreach (var live in entries)
+            {
+                var label = $"{live.Host} · {live.Username} · {live.StartedAtUtc.ToLocalTime():HH:mm:ss}" + (live.UsesTmux ? " · tmux" : "");
+                <UiContextMenuButton @key="live.SessionId" Label="@label" Glyph="UiIconGlyph.Terminal"
+                                     Selected="@(live.TabId == Tab.Id)" OnClick="@(() => SelectAsync(live))" />
+            }
+        </div>
+    }
+</div>
+
+@code {
+    [Parameter, EditorRequired] public RenderFragment ChildContent { get; set; } = default!;
+    [Parameter, EditorRequired] public TerminalWorkspaceState Workspace { get; set; } = default!;
+    [Parameter, EditorRequired] public TerminalTabState Tab { get; set; } = default!;
+    [Parameter, EditorRequired] public EventCallback<Guid> Switch { get; set; }
+
+    private bool open;
+    private string? notice;
+    private IReadOnlyList<LiveTerminal> entries = [];
+
+    private void Close() => open = false;
+
+    private void HandleKey(KeyboardEventArgs args)
+    {
+        if (args.Key == "Escape") Close();
+    }
+
+    private async Task ToggleAsync()
+    {
+        open = !open;
+        if (!open) return;
+        notice = "Checking sessions…";
+        entries = [];
+        entries = await Workspace.ListLiveAsync();
+        notice = entries.Count == 0 ? "No active terminal sessions." : null;
+    }
+
+    private async Task SelectAsync(LiveTerminal selection)
+    {
+        if (Tab.Id == selection.TabId) { Close(); return; }
+        entries = await Workspace.ListLiveAsync();
+        if (!entries.Any(live => live.TabId == selection.TabId && live.SessionId == selection.SessionId))
+        {
+            notice = "That session has ended.";
+            return;
+        }
+        Close();
+        await Switch.InvokeAsync(selection.TabId);
+    }
+}

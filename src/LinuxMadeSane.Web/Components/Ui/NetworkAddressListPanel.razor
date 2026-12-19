@@ -1,0 +1,206 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+
+@using LinuxMadeSane.Infrastructure.Services
+@inject IServiceScopeFactory Scopes
+@implements IDisposable
+<section class="surface-subcard defence-panel address-lists">
+    <div class="toolbar-row list-toolbar">
+        <h2>Address lists</h2>
+        <UiCommandButton Label="Add list" OnClick="@(() => Edit(null))" Disabled="busy" HideIcon="true" />
+        <UiCommandButton Label="Recent matches" OnClick="ShowLogAsync" Disabled="busy" HideIcon="true" />
+    </div>
+    @if(!attached && lists.Any(l=>l.HasRules))
+    {
+        <div class="toolbar-row"><span>Traffic rules are paused. Enabling firewall hooks activates the configured rules on this machine.</span>
+            <UiCommandButton Label="Enable traffic rules" OnClick="EnableAsync" Disabled="busy" HideIcon="true"/></div>
+    }
+    @if (!editing && feedback.Length>0){<p role="status">@feedback</p>}
+    @if(editing)
+    {
+        <section class="editor" aria-label="Address list editor">
+            <h3>@(original == null ? "New address list" : $"Edit {original.Name}")</h3>
+            <div class="editor-fields">
+                <UiTextField Label="Alias" aria-label="Alias" Placeholder="e.g. office-networks"
+                             @bind-Value="name" Disabled="@(original != null)" Compact="true" Inline="true" Class="alias-field" />
+                <UiSelectField TValue="string" Label="Blocklist source" aria-label="Blocklist source" Value="@sourceAlias"
+                               ValueChanged="SelectSource" Compact="true" Inline="true" Class="source-field">
+                    <option value="@ManualSource">Manual entries</option>
+                    <option value="">Custom HTTPS URL</option>
+                    <optgroup label="Suggested blocklists">
+                        @foreach (var feed in SuggestedAddressFeed.All) { <option value="@feed.Alias">@feed.Name</option> }
+                    </optgroup>
+                </UiSelectField>
+                @if (sourceAlias == "")
+                {
+                    <UiTextField Label="Feed URL" aria-label="Feed URL" Placeholder="https://…" @bind-Value="url"
+                                 Compact="true" Inline="true" />
+                }
+                @if (SelectedFeed is { } feedInfo)
+                {
+                    <p class="field-note">@feedInfo.Description <a href="@feedInfo.Provider" target="_blank" rel="noopener noreferrer">Provider details</a> · <a href="@feedInfo.Url" target="_blank" rel="noopener noreferrer">Feed URL</a></p>
+                }
+                @if (sourceAlias != ManualSource)
+                {
+                    <div class="refresh-row">
+                        <UiSelectField TValue="string" Label="Scheduled refresh" aria-label="Scheduled refresh" @bind-Value="schedule"
+                                       Compact="true" Inline="true" Disabled="@string.IsNullOrWhiteSpace(url)">
+                            <option value="Manual">Manual only</option><option>Hourly</option><option>Daily</option><option>Weekly</option><option>Monthly</option>
+                        </UiSelectField>
+                        @if (original?.ScheduleId != null) { <a href="/system/scheduling">Scheduled Tasks</a> }
+                    </div>
+                }
+                <UiTextAreaField Label="IP addresses or CIDRs" aria-label="IP addresses or CIDRs"
+                                 Placeholder="One IPv4 or IPv6 address or CIDR per line" Rows="2" @bind-Value="manual"
+                                 Compact="true" Inline="true" Class="addresses-field" />
+            </div>
+            <div class="policies" role="group" aria-label="Traffic rules">
+                <span class="rule-label">Traffic rules</span>
+                <div class="directions">
+                    @foreach (var dir in Directions)
+                    {
+                        <UiSelectField TValue="string" Label="@dir" aria-label="@dir" Value="@modes[dir]" ValueChanged="@(value => modes[dir] = value)" Compact="true">
+                            <option>Off</option><option>Allow</option><option>Block</option><option value="Log">Log only</option>
+                        </UiSelectField>
+                    }
+                </div>
+                @if (!attached && Directions.Any(dir => modes[dir] != "Off"))
+                {
+                    <p class="rule-note">Traffic rules are paused. Save this list, then select <strong>Enable traffic rules</strong> to apply it.</p>
+                }
+            </div>
+            <details class="list-help">
+                <summary>Address list help</summary>
+                <p>Use lowercase letters, numbers, hyphens and underscores for the alias. Imported and manually entered addresses can share a list. Custom feeds must be public HTTPS text files with one address or CIDR per line.</p>
+                <p>Inbound matches the source, outbound matches the destination, and forwarded traffic checks both. Allow exempts a peer from LMS list and threat blocks. Block and Log write rate-limited matches. Edge Gateway assignments work independently.</p>
+                <p>Manage refresh times and results in <a href="/system/scheduling">Scheduled Tasks</a>. For account-based feeds such as <a href="https://www.abuseipdb.com/register" target="_blank" rel="noopener noreferrer">AbuseIPDB</a>, paste addresses from a plain-text export into the address field.</p>
+            </details>
+            <div class="toolbar-row editor-actions">
+                <UiCommandButton Label="Save list" OnClick="@(() => SaveAsync(false))" Disabled="busy" Variant="UiButtonVariant.Primary" HideIcon="true" />
+                <UiCommandButton Label="Cancel" OnClick="Close" Disabled="busy" HideIcon="true" />
+                @if (original?.Url != null)
+                {
+                    <UiCommandButton Label="Refresh from URL" OnClick="@(() => SaveAsync(true))" Disabled="@(busy || string.IsNullOrWhiteSpace(url))" HideIcon="true" />
+                }
+                @if (original != null)
+                {
+                    <UiCommandButton Label="@(confirmDelete ? "Confirm delete" : "Delete list")" OnClick="DeleteAsync" Disabled="busy" Variant="UiButtonVariant.Danger" Class="delete-action" HideIcon="true" />
+                }
+            </div>
+            @if (feedback.Length > 0) { <p class="action-feedback" role="status">@feedback</p> }
+        </section>
+    }
+    @if(lists.Length>0)
+    {
+        <div class="table-scroll"><table class="data-table">
+            <thead><tr><th>Alias</th><th>Networks</th><th>Inbound</th><th>Outbound</th><th>Forwarded</th><th>Last import (UTC)</th><th></th></tr></thead>
+            <tbody>@foreach(var list in lists)
+            {
+                <tr><td><strong>@list.Name</strong></td><td>@list.Members.Count()</td><td>@list.Inbound</td><td>@list.Outbound</td><td>@list.Forwarded</td>
+                <td>@(list.ImportedAt?.UtcDateTime.ToString("yyyy-MM-dd HH:mm") ?? "Manual list") @ScheduleLabel(list)</td>
+                <td><UiCommandButton Label="Edit" OnClick="@(()=>Edit(list))" Disabled="busy" Glyph="UiIconGlyph.Edit"/></td></tr>
+            }</tbody>
+        </table></div>
+    }
+    else if(!editing){<p>Create a named list to reuse addresses in traffic policies and Edge Gateway routes.</p>}
+    @if(matches!=null)
+    {
+        <h3>Recent matches</h3>
+        @if(matches.Length==0){<p>No address list matches recorded in the last 24 hours.</p>}
+        else{<div class="table-scroll"><table class="data-table"><thead><tr><th>UTC</th><th>Alias</th><th>Direction</th><th>Action</th><th>Source</th><th>Destination</th></tr></thead>
+            <tbody>@foreach(var hit in matches){<tr><td>@DateTimeOffset.FromUnixTimeSeconds(hit.Time).UtcDateTime.ToString("MM-dd HH:mm:ss")</td><td>@hit.Alias</td><td>@hit.Direction</td><td>@hit.Action</td><td>@hit.Source</td><td>@hit.Destination · @hit.Protocol @hit.Port</td></tr>}</tbody>
+        </table></div>}
+    }
+</section>
+
+@code {
+    [Parameter] public string? OperatorAddress {get;set;}
+    private static readonly string[] Directions=["Inbound","Outbound","Forwarded"];
+    private readonly CancellationTokenSource lifetime=new();
+    private readonly Dictionary<string,string> modes=new();
+    private NetworkAddressList[] lists=[];
+    private NetworkAddressList? original;
+    private NetworkThreatProtection.ListMatch[]? matches;
+    private string name="", manual="", url="", feedback="";
+    private bool editing, busy, attached, confirmDelete;
+    private const string ManualSource = "manual-entries";
+    private string sourceAlias = "", schedule = "Manual", initialSchedule = "Manual", customUrl = "";
+    private Dictionary<Guid, AddressListSchedules.Entry> tasks = [];
+    private SuggestedAddressFeed? SelectedFeed => SuggestedAddressFeed.All.FirstOrDefault(f => f.Alias == sourceAlias);
+    private AddressListSchedules.Entry? TaskFor(NetworkAddressList? list) =>
+        list?.ScheduleId is Guid id ? tasks.GetValueOrDefault(id) : null;
+    private string ScheduleLabel(NetworkAddressList list) => TaskFor(list) is { } task
+        ? task.Enabled ? $"· {task.Summary}" : "· Paused" : list.RefreshDaily ? "· Daily (migration pending)" : list.Url == null ? "" : "· Manual";
+    private void SelectSource(string alias)
+    {
+        if (sourceAlias.Length == 0) customUrl = url;
+        var previous = sourceAlias;
+        sourceAlias = alias;
+        var feed = SelectedFeed;
+        url = alias == ManualSource ? "" : feed?.Url ?? customUrl;
+        if (original == null && (name.Length == 0 || SuggestedAddressFeed.All.Any(f => f.Alias == previous && name == f.Alias))) name = feed?.Alias ?? "";
+        if (feed != null) schedule = feed.Schedule;
+    }
+    protected override async Task OnInitializedAsync() => await ReloadAsync();
+    private async Task ReloadAsync()
+    {
+        using var scope=Scopes.CreateScope();
+        lists=await scope.ServiceProvider.GetRequiredService<NetworkAddressLists>().ReadAsync(lifetime.Token);
+        if (lists.Any(l => l.ScheduleId.HasValue))
+            tasks = await scope.ServiceProvider.GetRequiredService<AddressListSchedules>().EntriesAsync(lifetime.Token);
+        attached=(await scope.ServiceProvider.GetRequiredService<NetworkThreatProtection>().PolicyAsync(lifetime.Token)).Attach;
+    }
+    private void Edit(NetworkAddressList? entry)
+    {
+        original=entry; editing=true; confirmDelete=false; feedback=""; matches=null;
+        name=entry?.Name ?? ""; url=entry?.Url ?? ""; sourceAlias=url.Length == 0 ? ManualSource : SuggestedAddressFeed.All.FirstOrDefault(f=>f.Url==url)?.Alias ?? "";
+        customUrl=sourceAlias.Length==0 ? url : "";
+        initialSchedule=schedule=TaskFor(entry) is { Enabled:true } task ? task.Mode.ToString() : entry?.RefreshDaily == true ? "Daily" : "Manual";
+        manual=string.Join("\n",entry?.Addresses ?? []);
+        modes["Inbound"]=entry?.Inbound ?? "Off"; modes["Outbound"]=entry?.Outbound ?? "Off"; modes["Forwarded"]=entry?.Forwarded ?? "Off";
+    }
+    private void Close(){editing=false; original=null; feedback="";}
+    private async Task RunAsync(string pending, Func<Task> action)
+    {
+        if(busy)return;
+        busy=true; feedback=pending;
+        try{await action();}
+        catch(Exception ex) when(!lifetime.IsCancellationRequested)
+        {feedback=ex is InvalidOperationException ? ex.Message : ex is HttpRequestException or OperationCanceledException
+            ? "Download failed. Check the public HTTPS URL and try again. The saved list is still in use." : "The operation failed. Check the machine’s firewall and journal.";}
+        finally{busy=false;}
+    }
+    private Task SaveAsync(bool refresh) => RunAsync("Checking addresses and applying changes…",async ()=>{
+        var source=url.Trim(); var imported=original?.Imported ?? []; var at=original?.ImportedAt;
+        if(source.Length==0){imported=[];at=null;}
+        else if(refresh || source!=original?.Url)
+        {imported=await NetworkAddressLists.DownloadAsync(source,lifetime.Token);at=DateTimeOffset.UtcNow;}
+        var candidate=new NetworkAddressList(name.Trim(),NetworkAddressLists.Parse(manual,false),imported,source.Length==0?null:source,
+            at,modes["Inbound"],modes["Outbound"],modes["Forwarded"],Guid.Empty);
+        using var scope=Scopes.CreateScope();
+        await scope.ServiceProvider.GetRequiredService<NetworkThreatProtection>().SaveListAsync(candidate,original?.Revision ?? Guid.Empty,false,OperatorAddress,lifetime.Token,
+            schedule == initialSchedule ? null : schedule);
+        await ReloadAsync(); Close(); feedback=$"Saved {candidate.Name} with {candidate.Members.Count()} networks.";
+    });
+    private async Task DeleteAsync()
+    {
+        if(original==null)return;
+        if(!confirmDelete){confirmDelete=true; feedback="Delete this list and remove its traffic rules?";return;}
+        await RunAsync("Removing the list…",async ()=>{
+            using var scope=Scopes.CreateScope();
+            await scope.ServiceProvider.GetRequiredService<NetworkThreatProtection>().SaveListAsync(original,original.Revision,true,OperatorAddress,lifetime.Token);
+            await ReloadAsync(); Close();feedback="List removed.";
+        });
+    }
+    private Task EnableAsync()=>RunAsync("Checking management access and enabling traffic rules…",async ()=>{
+        using var scope=Scopes.CreateScope();
+        await scope.ServiceProvider.GetRequiredService<NetworkThreatProtection>().EnableHooksAsync(OperatorAddress,lifetime.Token);
+        await ReloadAsync();feedback="Traffic rules enabled.";
+    });
+    private Task ShowLogAsync()=>RunAsync("Reading recent list matches…",async ()=>{
+        using var scope=Scopes.CreateScope();
+        matches=await scope.ServiceProvider.GetRequiredService<NetworkThreatProtection>().ListActivityAsync(lifetime.Token);
+        editing=false;feedback="";
+    });
+    public void Dispose(){lifetime.Cancel();lifetime.Dispose();}
+}

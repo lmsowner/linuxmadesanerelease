@@ -1,0 +1,32 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+
+@* Copyright (c) 2026 LMS Developer. See LICENSE. *@
+@page "/application-workspace"
+@using LinuxMadeSane.Web.Components.Workspace
+@using LinuxMadeSane.Web.NativeWorkspace
+@attribute [ExcludeFromInteractiveRouting]
+
+<PageTitle>Application Workspace | Linux Made Sane</PageTitle>
+<div class="page-shell native-workspace" data-enhance-nav="false">
+    <UiHeroPanel Title="Application Workspace" Compact="true">
+        <Actions>
+            @if (Model.AddHost)
+            {
+                <UiButton Href="/application-workspace?manage" Variant="UiButtonVariant.Secondary">Cancel</UiButton>
+            }
+            else if (Model.Manage)
+            {
+                <CompactUIButton Label="Add Windows host" Glyph="UiIconGlyph.Plus" Href="@("/application-workspace?manage&add")"
+                                 title="Pair a new Windows PC with this Workspace" />
+            }
+        </Actions>
+    </UiHeroPanel>
+    <ApplicationWorkspaceTabs Manage="@Model.Manage" />
+    <ApplicationLauncher Model="@Model" />
+</div>
+
+@code {
+    [CascadingParameter] private HttpContext Context { get; set; } = default!;
+    private LauncherData Model => LinuxMadeSane.Web.NativeWorkspace.Endpoints.Launcher(Context);
+}

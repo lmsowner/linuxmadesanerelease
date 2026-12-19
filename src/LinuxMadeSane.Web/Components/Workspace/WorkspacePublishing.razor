@@ -1,0 +1,238 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+
+@using LinuxMadeSane.Core.Abstractions
+@using LinuxMadeSane.Application.Services
+@using LinuxMadeSane.Infrastructure.Persistence
+@using LinuxMadeSane.Web.Workspace
+@using LinuxMadeSane.Web.Services.RemoteDesktop
+@using Microsoft.EntityFrameworkCore
+@inject IServiceScopeFactory Scopes
+@inject RemoteDesktopConnections Connections
+@inject IConfiguration Configuration
+@inject ILogger<WorkspacePublishing> Log
+
+<section class="surface-card edge-card workspace-publishing inventory-copy">
+<h2 class="inventory-section-heading">Workspace</h2>
+@if (WorkspaceAccess.Origin(Configuration) is { } origin)
+{
+    <CompactUIButton Label="Open Workspace" Href="@(new Uri(origin,"apps").AbsoluteUri)" Target="_blank" Rel="noopener" Glyph="UiIconGlyph.PopOut" />
+}
+else { <p>Configure a dedicated HTTPS hostname with <code>Workspace:Origin</code> to enable the launcher.</p> }
+<p role="status">@message</p>
+@if (ready)
+{
+    <h3>Published resources</h3>
+    <UiSelectField TValue="Guid" Label="Application or desktop" aria-label="Application or desktop"
+                   Value="resourceId" ValueChanged="SelectResourceAsync" Class="resource-picker">
+        <option value="@Guid.Empty">Select a resource</option>
+        @foreach (var r in available) { <option value="@r.Id">@r.Name · @(r.Desktop ? "Desktop" : "Application")</option> }
+    </UiSelectField>
+    @if (resourceId != Guid.Empty)
+    {
+        <div class="workspace-fields">
+        <UiTextField Label="Display name" aria-label="Display name" maxlength="120" @bind-Value="edited.Name" />
+        <UiTextField Label="Category" aria-label="Category" maxlength="80" @bind-Value="edited.Category" />
+        <UiSelectField TValue="string" Label="Icon" aria-label="Icon" @bind-Value="edited.Icon"><option value="">Default</option>@foreach (var icon in Enum.GetValues<UiIconName>()) { <option value="@icon">@icon</option> }</UiSelectField>
+        @if (!edited.Desktop) { <UiCheckboxField Label="Forward verified identity to the application" @bind-Value="edited.ForwardIdentity" /> }
+        <UiTextField Label="Description" aria-label="Description" maxlength="250" @bind-Value="edited.Description" />
+        <UiCheckboxField Label="Available in Workspace" @bind-Value="edited.Enabled" />
+        <UiCheckboxField Label="Allow this resource to be assigned through the registered Portal" @bind-Value="edited.AllowPortal" />
+        <UiCheckboxField Label="Require sign-in within five minutes of launch" @bind-Value="edited.RequireFreshLogin" />
+        <UiCheckboxField Label="Open in a new tab" @bind-Value="edited.OpenNewTab" />
+        <fieldset><legend>Assign access</legend>
+        @foreach (var u in users.Where(u => u.IsEnabled)) { <UiCheckboxField Label="@u.Email" Value="@grants.Contains((u.Id,false))" ValueChanged="v => Set(grants,(u.Id,false),v)" /> }
+        @foreach (var g in groups) { <UiCheckboxField Label="@g.Name" Value="@grants.Contains((g.Id,true))" ValueChanged="v => Set(grants,(g.Id,true),v)" /> }
+        </fieldset>
+        <div class="workspace-actions"><CompactUIButton Label="Save resource" Glyph="UiIconGlyph.Save" Disabled="@busy" OnClick="SaveResourceAsync" />
+        @if (published) { <CompactUIButton Label="Unpublish" Disabled="@busy" OnClick="UnpublishAsync" /> }
+        </div>
+        </div>
+    }
+    <p class="meta-text">For a web application, choose Workspace as its access policy in Services and apply the route. You can also publish a saved desktop that you own.</p>
+    <details><summary>Workspace users</summary>
+        @foreach (var u in users)
+        {
+            <div class="workspace-member"><span>@u.Email</span>
+            <CompactUIButton Label="@(u.IsEnabled ? "Disable access" : "Enable access")" Disabled="@busy" OnClick="() => ToggleAsync(u.Id)" />
+            <CompactUIButton Label="Reset authenticator" Disabled="@busy" OnClick="() => BeginOtp(u.Email,u.Id)" /></div>
+        }
+        <UiTextField Label="Email" aria-label="Email" Type="email" maxlength="254" @bind-Value="email" Class="user-email" />
+        <CompactUIButton Label="Add user" Glyph="UiIconGlyph.Plus" Disabled="@busy" OnClick="() => BeginOtp(email,null)" />
+        @if (pendingSecret != null)
+        {
+            <div><UiQrCode Payload="@TotpAuthenticator.BuildOtpUri(pendingEmail,pendingSecret,"LMS Workspace")" AriaLabel="Workspace authenticator" />
+            <UiOtpDigits @key="attempt" Label="Verify authenticator code" OnComplete="ConfirmOtpAsync" />
+            <CompactUIButton Label="Cancel" OnClick="CancelOtp" /></div>
+        }
+    </details>
+    <details><summary>Workspace groups</summary>
+        <UiSelectField TValue="Guid" Label="Group" aria-label="Group" Value="groupId" ValueChanged="SelectGroupAsync" Class="group-field">
+            <option value="@Guid.Empty">New group</option>
+        @foreach (var g in groups) { <option value="@g.Id">@g.Name</option> }
+        </UiSelectField>
+        <UiTextField Label="Name" aria-label="Name" maxlength="80" @bind-Value="groupName" Class="group-field" />
+        @foreach (var u in users) { <UiCheckboxField Label="@u.Email" Value="@members.Contains(u.Id)" ValueChanged="v => Set(members,u.Id,v)" /> }
+        <CompactUIButton Label="Save group" Glyph="UiIconGlyph.Save" Disabled="@busy" OnClick="SaveGroupAsync" />
+    </details>
+}
+</section>
+
+@code {
+    private SecurityUser[] users = [];
+    private WorkspaceGroup[] groups = [];
+    private WorkspaceResource[] available = [];
+    private WorkspaceResource edited = new();
+    private HashSet<(Guid,bool)> grants = [];
+    private HashSet<Guid> members = [];
+    private Guid resourceId, groupId;
+    private Guid? reset;
+    private string email = "", pendingEmail = "", groupName = "", message = "";
+    private string? pendingSecret;
+    private int attempt;
+    private bool busy, ready, published;
+
+    protected override Task OnInitializedAsync() => RunAsync("", async sp => { await ReloadAsync(sp); ready = true; });
+    private async Task RunAsync(string success, Func<IServiceProvider,Task> work)
+    {
+        if (busy) return;
+        busy = true;
+        message = "Loading…";
+        try
+        {
+            // The existing LMS account boundary must authorise every administrative event.
+            if (await Connections.UserAsync() == Guid.Empty) throw new InvalidOperationException("Sign in with an LMS administrator account to manage Workspace.");
+            await using var scope = Scopes.CreateAsyncScope();
+            await work(scope.ServiceProvider);
+            message = success;
+        }
+        catch (InvalidOperationException ex) { message = ex.Message; }
+        catch (Exception ex) { Log.LogWarning("Workspace operation failed ({Type})",ex.GetType().Name); message = "The change could not be saved. Refresh and check the current settings."; }
+        finally { busy = false; }
+    }
+    private async Task ReloadAsync(IServiceProvider sp)
+    {
+        users = (await sp.GetRequiredKeyedService<ISecurityUserStore>("Workspace").ListAsync()).ToArray();
+        groups = await sp.GetRequiredService<WorkspaceDbContext>().Groups.AsNoTracking().OrderBy(g => g.Name).ToArrayAsync();
+        var apps = (await sp.GetRequiredService<IEdgeGatewayStore>().ListRoutesAsync()).Where(r => r.Enabled && r.AuthMode == EdgeGatewayAuthMode.Workspace)
+            .Select(r => new WorkspaceResource { Id = r.Id, Name = r.DisplayName });
+        var owner = await Connections.UserAsync();
+        var desktops = (await Connections.ListAsync()).Where(c => c.OwnerUserId == owner && !c.Options.ManagedLmsDesktop)
+            .Select(c => new WorkspaceResource { Id = c.Id, Name = c.Name, Desktop = true });
+        available = apps.Concat(desktops).OrderBy(r => r.Name).ToArray();
+    }
+    private Task SelectResourceAsync(Guid id) => RunAsync("", async sp =>
+    {
+        resourceId = id;
+        var db = sp.GetRequiredService<WorkspaceDbContext>();
+        var existing = await db.Resources.AsNoTracking().SingleOrDefaultAsync(r => r.Id == resourceId);
+        published = existing != null;
+        edited = existing ??
+            available.FirstOrDefault(r => r.Id == resourceId) ?? new();
+        grants = (await db.Assignments.AsNoTracking().Where(g => g.ResourceId == resourceId).ToListAsync()).Select(g => (g.SubjectId,g.IsGroup)).ToHashSet();
+    });
+    private static void Set<T>(HashSet<T> set, T value, bool enabled) { if (enabled) set.Add(value); else set.Remove(value); }
+    private Task SaveResourceAsync() => RunAsync("Workspace resource saved.", async sp =>
+    {
+        await ReloadAsync(sp);
+        var selected = available.SingleOrDefault(r => r.Id == resourceId) ?? throw new InvalidOperationException("This resource is unavailable.");
+        if (string.IsNullOrWhiteSpace(edited.Name) || edited.Name.Length > 120 || edited.Category.Length > 80 || edited.Description.Length > 250)
+            throw new InvalidOperationException("Enter a display name and shorter catalogue details.");
+        var db = sp.GetRequiredService<WorkspaceDbContext>();
+        await using var tx = await db.Database.BeginTransactionAsync();
+        var stored = await db.Resources.FindAsync(resourceId);
+        if (stored == null) { stored = new() { Id = resourceId }; db.Add(stored); }
+        stored.Name = edited.Name.Trim(); stored.Description = edited.Description.Trim(); stored.Category = edited.Category.Trim();
+        stored.RequireFreshLogin = edited.RequireFreshLogin; stored.Icon = edited.Icon; stored.ForwardIdentity = edited.ForwardIdentity; stored.AllowPortal = edited.AllowPortal; stored.Desktop = selected.Desktop; stored.Enabled = edited.Enabled; stored.OpenNewTab = edited.OpenNewTab;
+        await db.Assignments.Where(g => g.ResourceId == resourceId).ExecuteDeleteAsync();
+        foreach (var (id,isGroup) in grants)
+        {
+            if (isGroup ? !groups.Any(g => g.Id == id) : !users.Any(u => u.Id == id)) throw new InvalidOperationException("An assignment no longer exists.");
+            db.Add(new WorkspaceAssignment { ResourceId = resourceId, SubjectId = id, IsGroup = isGroup });
+        }
+        await db.SaveChangesAsync(); await tx.CommitAsync();
+        published = true;
+        Log.LogInformation("Administrator {Actor} updated Workspace resource {Resource}",await Connections.UserAsync(),resourceId);
+    });
+    private Task UnpublishAsync() => RunAsync("Resource removed from Workspace.",async sp =>
+    {
+        await ReloadAsync(sp);
+        var selected = available.SingleOrDefault(r => r.Id == resourceId) ?? throw new InvalidOperationException("This resource is unavailable.");
+        var db = sp.GetRequiredService<WorkspaceDbContext>();
+        await using var transaction = await db.Database.BeginTransactionAsync();
+        await db.Set<WorkspaceRemoteLease>().Where(l => l.ResourceId == resourceId).ExecuteDeleteAsync();
+        await db.Set<WorkspaceGrant>().Where(l => l.ResourceId == resourceId).ExecuteDeleteAsync();
+        await db.Resources.Where(r => r.Id == resourceId).ExecuteDeleteAsync();
+        await transaction.CommitAsync();
+        published = false;
+        edited = selected;
+        grants.Clear();
+        Log.LogInformation("Administrator {Actor} removed Workspace resource {Resource}",await Connections.UserAsync(),resourceId);
+    });
+    private void BeginOtp(string address, Guid? id)
+    {
+        CancelOtp();
+        if (!System.Net.Mail.MailAddress.TryCreate(address.Trim(),out var parsed) || parsed.Address != address.Trim() || parsed.Address.Length > 254)
+        { message = "Enter a valid email address."; return; }
+        pendingEmail = parsed.Address; reset = id; pendingSecret = TotpAuthenticator.GenerateSecret(); attempt++;
+        message = "Scan the QR code and enter the six-digit code to activate this authenticator.";
+    }
+    private void CancelOtp() { pendingSecret = null; reset = null; message = ""; }
+    private Task ConfirmOtpAsync(string code) => RunAsync("Authenticator verified.", async sp =>
+    {
+        attempt++;
+        if (pendingSecret == null || !TotpAuthenticator.ValidateCode(pendingSecret,code)) throw new InvalidOperationException("Check the code and try again.");
+        var store = sp.GetRequiredKeyedService<ISecurityUserStore>("Workspace");
+        var existing = await store.FindByEmailAsync(pendingEmail);
+        if (existing?.Id != reset) throw new InvalidOperationException("This Workspace account changed. Select it again.");
+        var now = DateTimeOffset.UtcNow;
+        var account = existing ?? new SecurityUser(Guid.NewGuid(),pendingEmail,"",true,480,RemoteAccessSshAuthenticationMode.Password,"",false,"",now,now,null,null);
+        var secrets = sp.GetRequiredService<ISecretStore>();
+        var reference = await secrets.StoreSecretAsync(pendingSecret,"Workspace authenticator");
+        var db = sp.GetRequiredService<WorkspaceDbContext>();
+        try
+        {
+            await using var tx = await db.Database.BeginTransactionAsync();
+            await store.SaveAsync(account with { OtpSecretReference = reference, UpdatedAtUtc = now });
+            await db.Set<WorkspaceLogin>().Where(l => l.UserId == account.Id).ExecuteDeleteAsync();
+            await tx.CommitAsync();
+        }
+        catch { await secrets.DeleteSecretAsync(reference); throw; }
+        CancelOtp();
+        if (existing != null) await secrets.DeleteSecretAsync(existing.OtpSecretReference);
+        Log.LogInformation("Administrator {Actor} enrolled Workspace authenticator for {User}",await Connections.UserAsync(),account.Id);
+        email = ""; await ReloadAsync(sp);
+    });
+    private Task ToggleAsync(Guid id) => RunAsync("Workspace access updated.",async sp =>
+    {
+        var db = sp.GetRequiredService<WorkspaceDbContext>();
+        var store = sp.GetRequiredKeyedService<ISecurityUserStore>("Workspace");
+        var user = await store.GetAsync(id) ?? throw new InvalidOperationException("Account unavailable.");
+        await using var tx = await db.Database.BeginTransactionAsync();
+        await store.SaveAsync(user with { IsEnabled = !user.IsEnabled, UpdatedAtUtc = DateTimeOffset.UtcNow });
+        await db.Set<WorkspaceLogin>().Where(s => s.UserId == id).ExecuteDeleteAsync();
+        await tx.CommitAsync();
+        Log.LogInformation("Administrator {Actor} changed Workspace account {User} enabled to {Enabled}",await Connections.UserAsync(),id,!user.IsEnabled);
+        await ReloadAsync(sp);
+    });
+    private Task SelectGroupAsync(Guid id) => RunAsync("",async sp =>
+    {
+        groupId = id;
+        groupName = groups.FirstOrDefault(g => g.Id == groupId)?.Name ?? "";
+        members = (await sp.GetRequiredService<WorkspaceDbContext>().Members.Where(m => m.GroupId == groupId).Select(m => m.UserId).ToListAsync()).ToHashSet();
+    });
+    private Task SaveGroupAsync() => RunAsync("Workspace group saved.",async sp =>
+    {
+        var name = groupName.Trim();
+        if (name.Length is 0 or > 80) throw new InvalidOperationException("Enter a group name of up to 80 characters.");
+        var db = sp.GetRequiredService<WorkspaceDbContext>(); await using var tx = await db.Database.BeginTransactionAsync();
+        var group = groupId == Guid.Empty ? new WorkspaceGroup { Id = Guid.NewGuid() } : await db.Groups.FindAsync(groupId) ?? throw new InvalidOperationException("Group unavailable.");
+        if (groupId == Guid.Empty) db.Add(group);
+        group.Name = name;
+        await db.Members.Where(m => m.GroupId == group.Id).ExecuteDeleteAsync();
+        foreach (var id in members) db.Add(new WorkspaceGroupMember { GroupId = group.Id, UserId = id });
+        await db.SaveChangesAsync(); await tx.CommitAsync();
+        groupId = group.Id; Log.LogInformation("Administrator {Actor} updated Workspace group {Group}",await Connections.UserAsync(),group.Id);
+        await ReloadAsync(sp);
+    });
+}

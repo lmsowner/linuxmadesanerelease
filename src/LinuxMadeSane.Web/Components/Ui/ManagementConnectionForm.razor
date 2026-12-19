@@ -1,0 +1,195 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+
+@using Microsoft.AspNetCore.Components.Authorization
+@using LinuxMadeSane.Application.Contracts
+@using LinuxMadeSane.Application.Interfaces
+@using LinuxMadeSane.Core.Abstractions
+@using LinuxMadeSane.Core.Enums
+@using LinuxMadeSane.Core.Models
+@using LinuxMadeSane.Infrastructure.Services
+@inject LmsManagementStore Store
+@inject LmsManagementLinks Links
+@inject IManagedHostStore Hosts
+@inject IManagedHostService HostService
+@inject ManagedHostSshConnectionFactory Ssh
+@inject AccountLinkSsh Bootstrap
+@inject LocalInstanceIdentityService Identity
+@inject PageStatusCache Cache
+@inject IJSRuntime JS
+@inject NavigationManager Navigation
+
+<div class="stack-list">
+    @if (!authenticationChecked)
+    {
+        <p role="status">Checking your sign-in…</p>
+    }
+    else if (active != null && !replacing)
+    {
+        <strong>@active.Registration.Origin</strong>
+        <span>Last verified @active.Verified?.ToLocalTime().ToString("g")</span>
+        <div class="toolbar-row">
+            <UiCommandButton Label="Test connection" Disabled="@busy" OnClick="TestAsync" />
+            @if (canManage)
+            {
+                <UiCommandButton Label="Repair connection" Target="_blank" Rel="noopener noreferrer" Href="@($"/hosts/{HostId}/repair-connection")" />
+                <UiCommandButton Label="Replace using an existing device registration" Disabled="@busy" OnClick="BeginReplacement" />
+                <UiCommandButton Label="Disconnect management" Disabled="@busy" OnClick="DisconnectAsync" />
+            }
+            else { <HostActionSignIn ReturnPath="@ReturnPath" Label="Manage device registration" /> }
+        </div>
+    }
+    else if (!canManage)
+    {
+        <p>Use your personal LMS account to authorise a new management connection@(host == null ? "." : $" to {host.Name}.")</p>
+        <HostActionSignIn ReturnPath="@ReturnPath" Label="Authorise device registration" />
+    }
+    else if (host != null || !HostId.HasValue)
+    {
+        @if (host != null)
+        {
+            <p>Connect to @host.Name using the saved SSH login <strong>@host.Username</strong>.</p>
+            <div class="toolbar-row"><UiCommandButton Label="Connect using saved SSH" Disabled="@busy" OnClick="MigrateAsync" /></div>
+            @if (sshFailed)
+            {
+                <p role="status">@message <a href="@($"/hosts/{host.Id}/edit")">Edit host credentials</a></p>
+            }
+            @if (replacing)
+            {
+                <p>The current registration stays active until the new connection succeeds.</p>
+                <div class="toolbar-row"><UiCommandButton Label="Cancel" Disabled="@busy" OnClick="CancelReplacement" /></div>
+            }
+            <details open="@(sshFailed || replacing)">
+                <summary>Use a device registration instead</summary>
+                @RegistrationFields
+            </details>
+        }
+        else
+        {
+            <UiTextField Label="Host name" @bind-Value="name" />
+            @RegistrationFields
+        }
+    }
+    @if (message != null && !sshFailed) { <p class="callout" role="status">@message</p> }
+</div>
+
+@code {
+    [Parameter] public Guid? HostId { get; set; }
+    private RenderFragment RegistrationFields => @<div class="stack-list">
+        <p>On <strong>@(host?.Name ?? "the destination LMS server")</strong>, open <strong>Networking → LMS Connect</strong>. Under <strong>Trusted LMS instances</strong>, enter <strong>@Environment.MachineName</strong> as the connecting instance, then choose <strong>Create device registration</strong> and <strong>Copy registration</strong>.</p>
+        <UiTextField Label="Device registration" Type="password" Autocomplete="off" @bind-Value="code"
+                     @oninput="@(e => code = e.Value?.ToString() ?? string.Empty)"
+                     Placeholder="Paste the copied registration here" Disabled="@busy" />
+        <div class="toolbar-row"><UiCommandButton Label="Verify and register" Disabled="@(busy || string.IsNullOrWhiteSpace(code))" OnClick="RegisterAsync" /></div>
+    </div>;
+    public bool IsBusy => busy;
+    [CascadingParameter] private Task<AuthenticationState>? AuthenticationStateTask { get; set; }
+    private ManagedHost? host;
+    private ManagementPeer? active;
+    private string name = "", code = "";
+    private string? message;
+    private bool replacing;
+    private void BeginReplacement() { replacing = true; sshFailed = false; message = null; }
+    private void CancelReplacement() { replacing = false; sshFailed = false; message = null; code = ""; }
+    private bool sshFailed;
+    private bool busy, authenticationChecked, canManage;
+    private string ReturnPath => HostId is Guid id ? $"/hosts?details={id}" : "/hosts/register-lms";
+    protected override async Task OnInitializedAsync()
+    {
+        var state = AuthenticationStateTask == null ? null : await AuthenticationStateTask;
+        canManage = LmsAccountPairings.Account(state?.User).HasValue;
+        authenticationChecked = true;
+        host = null;
+        active = null;
+        if (HostId is not Guid id) return;
+        var item = await Hosts.GetAsync(id);
+        if (item?.Kind != ManagedHostKind.LmsHost || ManagedHostCapabilities.Describe(item).IsLocalLmsHost)
+        { message = "Choose a registered remote LMS host."; return; }
+        host = item;
+        active = Store.Get(false, id);
+    }
+    private async Task RunAsync(string progress, Func<System.Security.Claims.ClaimsPrincipal?, Task> action, bool requiresOperator = true, bool usingSsh = false)
+    {
+        if (busy) return;
+        sshFailed = false;
+        busy = true;
+        message = progress;
+        try
+        {
+            var actor = AuthenticationStateTask == null ? null : (await AuthenticationStateTask).User;
+            if (requiresOperator) LmsManagementLinks.RequireOperator(actor);
+            await action(actor);
+            await Cache.InvalidateAsync("hosts");
+        }
+        catch (Exception ex) { message = ex.Message; sshFailed = usingSsh; }
+        finally { busy = false; }
+    }
+    private Task MigrateAsync() => RunAsync("Checking the existing administrator connection…", async actor =>
+    {
+        if (host == null) return;
+        var local = await Identity.GetOrCreateAsync();
+        var credentials = await Ssh.ResolveStoredCredentialsAsync(host);
+        var reply = await Bootstrap.RegisterManagementAsync(host, credentials, System.Text.Json.JsonSerializer.Serialize(
+            new ManagementMigrationRequest(local.DisplayName, local.PublicKeyFingerprint)), default);
+        var reg = System.Text.Json.JsonSerializer.Deserialize<ManagementRegistration>(reply, System.Text.Json.JsonSerializerOptions.Web)
+            ?? throw new InvalidOperationException("Missing destination registration.");
+        if (active != null && reg.Fingerprint != active.Registration.Fingerprint)
+            throw new InvalidOperationException("The destination identity changed. Use its device registration below to confirm the replacement fingerprint.");
+        await Links.EnrolAsync(host.Id, host.Name, reg, actor, default, active?.Registration);
+        replacing = false;
+        active = Store.Get(false, host.Id);
+        message = "Management connection verified. Personal SSH credentials are available for the terminal.";
+    }, usingSsh: true);
+    private Task RegisterAsync() => RunAsync("Verifying the destination identity…", async actor =>
+    {
+        var reg = LmsManagementLinks.Parse(code);
+        if (host == null && (HostId.HasValue || string.IsNullOrWhiteSpace(name)))
+            throw new InvalidOperationException("Enter the host name.");
+        var destination = host;
+        var previous = active?.Registration;
+        if (destination == null)
+        {
+            var hostname = new Uri(reg.Origin).IdnHost;
+            var matches = (await Hosts.ListAsync()).Where(h =>
+                h.Name.Equals(name.Trim(), StringComparison.OrdinalIgnoreCase) ||
+                h.Hostname.Equals(hostname, StringComparison.OrdinalIgnoreCase) ||
+                Store.Get(false, h.Id)?.Registration.Origin.Equals(reg.Origin, StringComparison.OrdinalIgnoreCase) == true)
+                .Take(2).ToArray();
+            if (matches.Length > 1)
+                throw new InvalidOperationException("The name and address identify different hosts. Open the host you want to re-register.");
+            destination = matches.FirstOrDefault();
+            if (destination != null && (destination.Kind != ManagedHostKind.LmsHost || ManagedHostCapabilities.Describe(destination).IsLocalLmsHost))
+                throw new InvalidOperationException("That name or address belongs to a different type of host.");
+            if (destination != null) previous = Store.Get(false, destination.Id)?.Registration;
+        }
+        var displayName = destination?.Name ?? name.Trim();
+        var question = previous == null ? $"Register {displayName} at {reg.Origin}?" : $"Replace the management registration for {displayName} at {previous.Origin} with {reg.Origin}?";
+        if (!await JS.InvokeAsync<bool>("confirm", $"{question} Destination fingerprint: {reg.Fingerprint}"))
+        { message = "Registration cancelled."; return; }
+        var id = destination?.Id ?? Guid.NewGuid();
+        await Links.EnrolAsync(id, displayName, reg, actor, default, previous);
+        replacing = false;
+        if (destination == null)
+        {
+            try { await HostService.SaveHostAsync(new ManagedHostEditor { Id = id, HostKind = ManagedHostKind.LmsHost, Name = name.Trim(), Hostname = new Uri(reg.Origin).IdnHost }); }
+            catch { Links.Revoke(false, id, actor); throw; }
+        }
+        code = "";
+        active = Store.Get(false, id);
+        message = "Management connection verified.";
+        if (host == null) Navigation.NavigateTo($"/hosts?details={id}");
+    });
+    private Task TestAsync() => RunAsync("Checking the management connection…", async actor =>
+    {
+        if (host == null || await Links.ProbeAsync(host.Id, default) == null) throw new InvalidOperationException("Management connection is unavailable.");
+        active = Store.Get(false, host.Id);
+        message = "The destination verified the management connection.";
+    }, requiresOperator: false);
+    private Task DisconnectAsync() => RunAsync("Disconnecting management…", async actor =>
+    {
+        if (host == null || !await JS.InvokeAsync<bool>("confirm", "Return this host to its previous connection method?")) { message = "Management connection kept."; return; }
+        Links.Revoke(false, host.Id, actor);
+        active = null;
+        message = "Previous connection method selected. To retire this registration, revoke it on the destination.";
+    });
+}

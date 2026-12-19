@@ -1,0 +1,33 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+
+@using LinuxMadeSane.Core.Abstractions
+@inject INetworkAddressLists Lists
+@if (names.Length>0)
+{
+    <div class="toolbar-row">
+        <UiSelectField TValue="string" Compact="true" Label="Address list" @bind-Value="selected">
+            @foreach(var name in names){<option value="@name">@name</option>}
+        </UiSelectField>
+        <UiCommandButton Label="Allow list" OnClick="@(()=>Add(false))" HideIcon="true"/>
+        <UiCommandButton Label="Block list" OnClick="@(()=>Add(true))" HideIcon="true"/>
+    </div>
+}
+@code {
+    [Parameter] public string Value {get;set;}="";
+    [Parameter] public EventCallback<string> ValueChanged {get;set;}
+    private string[] names=[];
+    private string selected="";
+    protected override async Task OnInitializedAsync()
+    {
+        names=await Lists.NamesAsync(default);
+        selected=names.FirstOrDefault() ?? "";
+    }
+    private Task Add(bool deny)
+    {
+        var token="@"+selected;
+        var entries=LinuxMadeSane.Application.Services.EdgeGateway.EdgeGatewayRouteValidator.SplitList(Value)
+            .Where(s=>s!=token && s!="!"+token).Append(deny ? "!"+token : token);
+        return ValueChanged.InvokeAsync(string.Join(", ",entries));
+    }
+}

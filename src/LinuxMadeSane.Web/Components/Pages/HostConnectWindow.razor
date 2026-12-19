@@ -1,0 +1,105 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+@page "/hosts/{HostId:guid}/connect"
+@layout PopupLayout
+@using LinuxMadeSane.Core.Abstractions
+@inject IManagedHostStore Hosts
+@inject ISavedCredentialAccessContext Access
+
+<PageTitle>Connect to LMS | Linux Made Sane</PageTitle>
+<main class="connect-shell">
+    <section aria-labelledby="connect-title" class="connect-card">
+        <div class="brand"><span class="mark" aria-hidden="true">L</span>Linux Made Sane</div>
+        <h1 id="connect-title" tabindex="-1">@(name is null ? "Connection unavailable" : $"Connecting to {name}")</h1>
+        @if (name is null)
+        {
+            <p role="alert">Sign in and select an available LMS host from Hosts.</p>
+            <a href="/hosts">Return to Hosts</a>
+        }
+        else
+        {
+            <form method="post" action="@($"/hosts/{HostId:D}/connect/open")" data-lms-connect-form data-pair-url="@($"/hosts/{HostId:D}/connect/pair")">
+                <AntiforgeryToken />
+                <input type="hidden" name="view" value="@(View ?? "overview")" />
+            </form>
+            <div class="destination" data-destination hidden>
+                <span class="destination-icon" aria-hidden="true"><UiGlyphIcon Glyph="UiIconGlyph.Website" /></span>
+                <div><strong>@name</strong><span data-host hidden></span></div>
+            </div>
+            <div class="status" role="status" aria-live="polite">
+                <span class="spinner" aria-hidden="true"></span>
+                <p>Checking the registered address and remote LMS connection.</p>
+            </div>
+            <div data-pair-panel hidden>
+                <div data-login-fields hidden>
+                    <div data-saved-field hidden>
+                        <UiSelectField TValue="string" Label="SSH login" data-profile="true" aria-label="SSH login" />
+                    </div>
+                    <div data-manual-fields>
+                        <UiTextField Label="Linux username" @bind-Value="sshUser" data-ssh-user="true" maxlength="128" Autocomplete="off" aria-label="Linux username" />
+                        <UiSelectField TValue="string" Label="Sign in with" data-method="true" aria-label="Sign in with">
+                            <option value="password">Password</option>
+                            <option value="key">Private key</option>
+                        </UiSelectField>
+                        <div data-password-field>
+                            <UiTextField Label="SSH password" Type="password" @bind-Value="password" data-password="true" maxlength="4096" Autocomplete="off" aria-label="SSH password" />
+                        </div>
+                        <div data-key-fields hidden>
+                            <UiTextAreaField Label="SSH private key" Rows="4" @bind-Value="privateKey" data-key="true" maxlength="65536" autocomplete="off" spellcheck="false" aria-label="SSH private key" />
+                            <UiTextField Label="Key passphrase (if required)" Type="password" @bind-Value="passphrase" data-passphrase="true" maxlength="4096" Autocomplete="off" aria-label="Key passphrase" />
+                        </div>
+                        <p class="meta-text">LMS uses these details only for this pairing.</p>
+                    </div>
+                </div>
+                <div data-account-field hidden>
+                    <UiSelectField TValue="string" Label="@($"Account on {name}")" Value="@string.Empty" data-account="true" aria-label="@($"Account on {name}")" />
+                </div>
+                <div data-signin hidden>
+                    @if (LmsAccountPairings.Account(Context.User) == null || !Context.Request.IsHttps)
+                    {
+                        <HostActionSignIn ReturnPath="@ReturnPath" Label="Sign in" />
+                    }
+                </div>
+                <div class="pair-actions">
+                    <UiCommandButton Label="Pair and connect" Glyph="UiIconGlyph.Key" Variant="UiButtonVariant.Primary" data-save-pair="true" />
+                    <UiCommandButton Label="Load LMS accounts" Glyph="UiIconGlyph.Connect" Variant="UiButtonVariant.Primary" data-use-login="true" />
+                    <UiCommandButton Label="Change SSH login" Glyph="UiIconGlyph.Key" data-change-login="true" />
+                    <UiCommandButton Label="Open relay" Glyph="UiIconGlyph.Connect" data-pair-relay="true" />
+                    <UiCommandButton Label="Check again" Glyph="UiIconGlyph.Refresh" data-check="true" />
+                    <UiCommandButton Label="Back" HideIcon="true" data-back="true" />
+                </div>
+            </div>
+            <div class="connect-actions" data-local-actions hidden>
+                <UiCommandButton Label="@($"Sign in on {Context.Request.Host.Host}")" Glyph="UiIconGlyph.Key"
+                                 Variant="UiButtonVariant.Primary" data-local-signin="true" data-enhance-nav="false"
+                                 Href="@($"/login?returnUrl={Uri.EscapeDataString(ReturnPath)}")" />
+                <UiCommandButton Label="@($"Open {name} directly")" Glyph="UiIconGlyph.Connect" data-local-open="true" />
+                <UiCommandButton Label="Retry connection" Glyph="UiIconGlyph.Refresh" data-local-retry="true" />
+            </div>
+            <div class="connect-actions" data-launch-actions hidden>
+                <UiCommandButton Type="button" Label="Retry connection" Glyph="UiIconGlyph.Refresh" Variant="UiButtonVariant.Primary" data-retry="true" />
+                <UiCommandButton Label="Pair for direct access" Type="button" Glyph="UiIconGlyph.Key" Variant="UiButtonVariant.Primary" data-pair="true" />
+                <UiCommandButton Type="button" Label="Open relay" Glyph="UiIconGlyph.Connect" Variant="UiButtonVariant.Ghost" data-relay="true" />
+            </div>
+        }
+    </section>
+</main>
+
+@code {
+    [Parameter] public Guid HostId { get; set; }
+    [SupplyParameterFromQuery(Name = "view")] public string? View { get; set; }
+    [CascadingParameter] private HttpContext Context { get; set; } = default!;
+    private string? name;
+    private string? sshUser, password, privateKey, passphrase;
+    private string ReturnPath => $"/hosts/{HostId:D}/connect?view={Uri.EscapeDataString(View ?? "overview")}&pair=1";
+
+    protected override async Task OnInitializedAsync()
+    {
+        Context.Response.Headers.CacheControl = "no-store";
+        Context.Response.Headers["Referrer-Policy"] = "strict-origin";
+        var token = Context.RequestAborted;
+        if (await Access.GetAuthenticatedUserIdAsync(token) is not null &&
+            await Hosts.GetAsync(HostId, token) is { Kind: ManagedHostKind.LmsHost } host)
+            name = host.Name;
+    }
+}

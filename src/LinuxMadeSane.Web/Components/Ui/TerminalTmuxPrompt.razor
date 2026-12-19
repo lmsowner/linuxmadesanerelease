@@ -1,0 +1,46 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+
+@if (Tab.TmuxPrompt is { } prompt)
+{
+    <div class="callout info terminal-callout" role="status">
+        <div class="terminal-popup-actions">
+            <span>@prompt.Message</span>
+            @if (prompt.Unavailable)
+            {
+                <UiCommandButton Label="Use SSH once" Glyph="UiIconGlyph.Connect" Disabled="@Tab.IsBusy"
+                                 OnClick="@(() => Choose.InvokeAsync(new TmuxChoice(PlainSsh: true)))" />
+            }
+            else
+            {
+                @if (prompt.Sessions.Count > 0)
+                {
+                    <UiCombobox TValue="Guid" @bind-Value="selected" aria-label="Running tmux sessions">
+                        @foreach (var session in prompt.Sessions)
+                        {
+                            <option value="@session.Id">@session.Program · @ShortPath(session.Directory) · @session.StartedAtUtc.ToLocalTime().ToString("dd MMM HH:mm:ss")</option>
+                        }
+                    </UiCombobox>
+                    <UiCommandButton Label="Resume" Glyph="UiIconGlyph.Connect" Disabled="@Tab.IsBusy"
+                                     OnClick="@(() => Choose.InvokeAsync(new TmuxChoice(selected)))" />
+                }
+                <UiCommandButton Label="Start new" Glyph="UiIconGlyph.Plus" Disabled="@Tab.IsBusy"
+                                 OnClick="@(() => Choose.InvokeAsync(new TmuxChoice()))" />
+            }
+        </div>
+    </div>
+}
+
+@code {
+    [Parameter, EditorRequired] public TerminalTabState Tab { get; set; } = default!;
+    [Parameter, EditorRequired] public EventCallback<TmuxChoice> Choose { get; set; }
+    private Guid selected;
+
+    private static string ShortPath(string path) => path.Length <= 32 ? path : "…" + path[^31..];
+
+    protected override void OnParametersSet()
+    {
+        if (Tab.TmuxPrompt is { Sessions.Count: > 0 } prompt && !prompt.Sessions.Any(item => item.Id == selected))
+            selected = prompt.Sessions[0].Id;
+    }
+}

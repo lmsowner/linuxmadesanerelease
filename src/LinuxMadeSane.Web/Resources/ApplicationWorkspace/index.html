@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Application Workspace</title>
+<style>
+  * {box-sizing:border-box}
+  [hidden] {display:none!important}
+  body {margin:0;height:100dvh;display:flex;flex-direction:column;overflow:hidden;
+    color:var(--color-text,#182534);background:var(--color-panel-strong,#f6f8fb);font:13px system-ui}
+  header,nav,nav div {display:flex;align-items:center;gap:8px}
+  header,nav {padding:6px 10px;flex:none;border-bottom:1px solid var(--color-line,#d5dce3)}
+  header {flex-wrap:wrap}
+  #name {overflow:hidden;white-space:nowrap;text-overflow:ellipsis;flex:1;min-width:70px}
+  button,select {font:inherit;border-radius:7px;background:var(--surface-soft-3,#fff);
+    color:inherit;border:1px solid var(--color-line,#bbc5d3);padding:5px 9px;cursor:pointer}
+  #info {font-size:12px;color:var(--color-text-muted,#586878)}
+  #window-message:empty {display:none}
+  #window-message {padding:6px 12px}
+  nav div {overflow-x:auto;min-width:0;padding:2px}
+  nav button {white-space:nowrap;max-width:16rem;overflow:hidden;text-overflow:ellipsis}
+  nav button[aria-current] {border-color:var(--color-accent,#1265be);font-weight:650;background:var(--color-accent-soft,#dbeaff)}
+  #viewport {flex:1;display:grid;place-items:center;min-height:0;overflow:hidden;background:#202937}
+  main {outline:none;touch-action:none;overflow:hidden;user-select:none}
+  #stage {transform-origin:0 0}
+  canvas {display:block}
+  @media(max-width:540px){header {gap:5px;padding:5px} button,select {font-size:12px;padding:4px} #name{min-width:45px}}
+</style>
+</head>
+<body>
+<header>
+  <strong id="name">Opening application…</strong>
+  <span id="info" role="status">Connecting…</span>
+  <button type="button" id="sound" class="ui-button glass-button glass-button-toolbar" aria-pressed="false" title="Play or mute sound from this application and its child processes" hidden>Sound off</button>
+  <select aria-label="Codec" id="codec">
+    <option value="patched">Patched x264</option><option value="stock">Stock x264</option><option value="png">Guacamole PNG</option>
+  </select>
+  <select id="sizing" aria-label="Window sizing" title="Window sizing">
+    <option value="fit">Fit to window</option>
+    <option value="native" hidden>Resize Windows app</option>
+  </select>
+</header>
+<nav aria-label="Open windows" hidden><div data-open-windows></div></nav>
+<div id="window-message" role="status"></div>
+<div id="viewport"><main tabindex="0" aria-label="Remote application"><div id="stage"><canvas></canvas></div></main></div>
+<script src="guac.js"></script>
+<script src="viewer.js?v=5"></script>
+</body>
+</html>

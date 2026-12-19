@@ -1,0 +1,58 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+
+@using LinuxMadeSane.Application.Interfaces
+@inject ISshAdminService SshAdmin
+
+<UiCommandButton Label="@(loading ? "Reading key activity…" : "Show installed keys and activity")" Disabled="@loading" OnClick="LoadAsync" />
+@if (!string.IsNullOrEmpty(error))
+{
+    <p role="status" class="meta-text">@error</p>
+}
+@if (installed.Count > 0 || usage is not null)
+{
+    <p class="meta-text">Successful public-key logins visible in the latest 2,000 SSH journal entries from the past 30 days. Older or rotated logs and some multi-factor logins may be missing.</p>
+    @foreach (var key in installed)
+    {
+        <div class="stack-tight">
+            <strong>@key.Comment</strong>
+            <code style="overflow-wrap:anywhere">@key.FingerprintSha256</code>
+            @if (usage is null)
+            {
+                <span>Login history unavailable</span>
+            }
+            else if (usage.TryGetValue(key.FingerprintSha256, out var activity))
+            {
+                <span>@activity.Count recorded · Last login @activity.LastSeen.ToString("yyyy-MM-dd HH:mm 'UTC'")</span>
+            }
+            else
+            {
+                <span>No matching login in these logs</span>
+            }
+        </div>
+    }
+    @if (installed.Count == 0) { <p>No installed keys found for @UserName.</p> }
+}
+
+@code {
+    [Parameter, EditorRequired] public string UserName { get; set; } = "";
+    private IReadOnlyList<SshAuthorizedKeyViewModel> installed = [];
+    private IReadOnlyDictionary<string, SshKeyUsage>? usage;
+    private string? error;
+    private bool loading;
+
+    private async Task LoadAsync()
+    {
+        loading = true;
+        installed = [];
+        error = null;
+        usage = null;
+        try
+        {
+            installed = await SshAdmin.ReadInstalledKeysAsync(UserName);
+            usage = await SshAdmin.ReadKeyUsageAsync(UserName);
+        }
+        catch (Exception ex) { error = $"Could not read key activity. {ex.Message}"; }
+        finally { loading = false; }
+    }
+}

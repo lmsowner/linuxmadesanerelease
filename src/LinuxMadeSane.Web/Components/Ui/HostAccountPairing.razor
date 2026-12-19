@@ -1,0 +1,162 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+
+@using Microsoft.AspNetCore.Components.Authorization
+@inject HostAccountLinks Links
+@inject LmsAccountPairings SavedLinks
+@inject NavigationManager Navigation
+@inject IConfiguration Settings
+@implements IDisposable
+
+@if (ManagementOrigin != null)
+{
+    <div class="stack-list">
+        <h3>Browser sign-in</h3>
+        <p>Connect opens <strong>@ManagementOrigin</strong> using this instance’s verified registration. The first time, approve the LMS account to share on the destination.</p>
+        <div class="toolbar-row"><UiCommandButton Label="Connect to LMS" Glyph="UiIconGlyph.Connect" Href="@($"/hosts/{HostId:D}/connect?view=overview")" Target="_blank" Rel="noopener" /></div>
+    </div>
+}
+else
+{
+<div class="stack-list">
+    <h3>Direct access</h3>
+    @if (MachineHost is { } address)
+    {
+        <p>Trusted-network pairing is configured for <strong>@address</strong>. Connect verifies both servers each time you open the dashboard.</p>
+    }
+    else if (selection != "dynamic")
+    {
+        <p>Connect uses your paired account on the verified published address.</p>
+    }
+    else
+    {
+        <p>Pair this host to open its published address. Registering a device for management does not pair your browser sign-in.</p>
+        <p class="meta-text">For personal access, sign in here and select an account on the destination. For trusted-network access, an administrator must approve the two LMS instances.</p>
+    }
+</div>
+@if (LmsAccountPairings.Account(principal) == null)
+{
+    @if (MachineHost == null)
+    {
+        <HostActionSignIn ReturnPath="@($"/hosts/{HostId}/management")" Label="Pair an LMS account" />
+    }
+}
+else
+{
+    <div class="host-account-choice">
+        <UiSelectField TValue="string" Label="Browser sign-in" Compact="true"
+                       Value="@selection" ValueChanged="SelectAsync" Disabled="@saving">
+            <option value="dynamic">Automatic (saved SSH)</option>
+            @if (selection == "saved")
+            {
+                <option value="saved">Saved LMS account</option>
+            }
+            @foreach (var account in accounts)
+            {
+                <option value="@account.Id">@account.Email</option>
+            }
+        </UiSelectField>
+    </div>
+    @if (message != null) { <p role="status">@message</p> }
+    @if (needsLogin)
+    {
+        <UiCommandButton Label="Continue pairing" Glyph="UiIconGlyph.Key" Href="@($"/hosts/{HostId:D}/connect?view=overview&pair=1")" Target="_blank" Rel="noopener" />
+    }
+    <details>
+        <summary>Requirements for using an LMS account</summary>
+        <UiCommandButton Label="Enable for my saved SSH user" Disabled="@(saving || loading)" OnClick="EnableAsync" />
+        <p>Use a Linux login authorised to link accounts on this host. An administrator with a saved SSH login can enable that permission here.</p>
+    </details>
+}
+
+}
+
+@code {
+    [Parameter] public Guid HostId { get; set; }
+    [Parameter] public string? ManagementOrigin { get; set; }
+    private string? MachineHost => PairedMachineAccess.Destination(Settings, HostId, new Uri(Navigation.BaseUri).GetLeftPart(UriPartial.Authority));
+    private string BrowserDescription => selection == "dynamic"
+        ? "Connect will offer the relay if direct sign-in needs pairing."
+        : "Uses your selected LMS account on the verified published address.";
+    [CascadingParameter] private Task<AuthenticationState>? AuthenticationStateTask { get; set; }
+    private readonly CancellationTokenSource lifetime = new();
+    private System.Security.Claims.ClaimsPrincipal? principal;
+    private string selection = "dynamic";
+    private string? message;
+    private bool saving, loading, needsLogin;
+    private int revision;
+    private HostLoginAccount[] accounts = [];
+
+    protected override async Task OnInitializedAsync()
+    {
+        principal = AuthenticationStateTask == null ? null : (await AuthenticationStateTask).User;
+        if (ManagementOrigin != null || LmsAccountPairings.Account(principal) is not Guid actor) return;
+        if (SavedLinks.Pin(HostId, actor) != null) selection = "saved";
+        loading = true;
+        var initialRevision = revision;
+        message = "Loading LMS accounts…";
+        try
+        {
+            var choices = await RequestAsync(null);
+            accounts = choices.Accounts;
+            if (revision != initialRevision) return;
+            if (selection == "saved" && accounts.Any(a => a.Id == choices.Selected)) selection = choices.Selected!.Value.ToString();
+            message = accounts.Length == 0 ? "No enabled LMS accounts on this server." : null;
+        }
+        catch (PersonalSshRequired ex) { if (revision == initialRevision) { needsLogin = true; message = ex.Message; } }
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+        catch (Exception ex) { if (revision == initialRevision) message = ex.Message; }
+        finally { loading = false; }
+    }
+
+    private async Task EnableAsync()
+    {
+        if (saving || loading) return;
+        saving = true;
+        message = "Enabling passwordless account linking…";
+        try
+        {
+            var response = await RequestAsync(null, true);
+            accounts = response.Accounts;
+            if (selection == "saved" && accounts.Any(a => a.Id == response.Selected)) selection = response.Selected!.Value.ToString();
+            message = "Account linking enabled. Choose an LMS account to use it.";
+        }
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+        catch (Exception ex) { message = ex.Message; }
+        finally { saving = false; }
+    }
+
+    private async Task SelectAsync(string value)
+    {
+        if (saving || value == selection || LmsAccountPairings.Account(principal) is not Guid actor) return;
+        revision++;
+        if (value == "dynamic")
+        {
+            SavedLinks.Forget(HostId, actor);
+            selection = value;
+            message = BrowserDescription;
+            return;
+        }
+        if (!Guid.TryParse(value, out var destination) || !accounts.Any(a => a.Id == destination)) return;
+        saving = true;
+        message = "Saving account…";
+        try
+        {
+            await RequestAsync(destination);
+            selection = value;
+            message = $"Connect will open as {accounts.First(a => a.Id == destination).Email}.";
+        }
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+        catch (Exception ex) { message = ex.Message; }
+        finally { saving = false; }
+    }
+
+    private async Task<HostAccountChoices> RequestAsync(Guid? selected, bool enableAccess = false)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(45));
+        return await Links.RunAsync(HostId, principal, new Uri(Navigation.BaseUri).GetLeftPart(UriPartial.Authority), selected, timeout.Token, enableAccess);
+    }
+
+    public void Dispose() { lifetime.Cancel(); lifetime.Dispose(); }
+}
