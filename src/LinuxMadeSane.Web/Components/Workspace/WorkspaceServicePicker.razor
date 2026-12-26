@@ -1,0 +1,136 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+
+@* Copyright (c) 2026 LMS Developer. See LICENSE. *@
+@rendermode InteractiveServer
+@using LinuxMadeSane.Core.Abstractions
+@using LinuxMadeSane.Core.Models.Cloudflare
+@using LinuxMadeSane.Web.NativeWorkspace
+@using LinuxMadeSane.Web.Services.RemoteDesktop
+@inject IServiceScopeFactory Scopes
+@inject IJSRuntime JS
+
+<div class="web-services">
+    <div class="toolbar-row">
+        <UiCommandButton Label="Find service" Glyph="UiIconGlyph.Search" Class="edge-service-find-button"
+                         Disabled="@(!connected)" OnClick="@(() => OpenAsync(false))" />
+        @if (primary is null)
+        {
+            <span class="meta-text">Choose from saved services or scan for new ones.</span>
+        }
+    </div>
+    @if (primary is not null)
+    {
+        @ServiceRow(primary)
+        <input type="hidden" name="source" value="@primary.Key" form="web-publish" />
+        <details data-web-additional>
+            <summary>Additional services for this app (@additional.Count/4)</summary>
+            <p class="meta-text">Add only services this app needs, such as a separate API.</p>
+            @foreach (var item in additional)
+            {
+                <div @key="item" class="web-extra">
+                    @ServiceRow(item)
+                    <input type="hidden" name="@($"also-{item.Key}")" value="true" form="web-publish" />
+                    <UiIconButton Label="@($"Remove {item.Label}")" Glyph="UiIconGlyph.Clear" OnClick="@(() => additional.Remove(item))" />
+                </div>
+            }
+            <UiCommandButton Label="Add service" Glyph="UiIconGlyph.Plus" Disabled="@(additional.Count >= 4)"
+                             OnClick="@(() => OpenAsync(true))" />
+        </details>
+    }
+</div>
+@* Keep the modal above the scrolling, filtered Workspace panels. *@
+<div class="web-service-dialog" popover="manual" @ref="dialog">
+    <HttpServicePicker @ref="picker" OnUse="SelectAsync" Eligible="Eligible" CheckAccess="CheckAccessAsync"
+                       StartScan="ScanAsync" OnClosed="HideAsync" />
+</div>
+
+@code {
+    [Parameter, EditorRequired] public WebPickerAccess Access { get; set; } = default!;
+
+    private ElementReference dialog;
+    private HttpServicePicker? picker;
+    private bool connected, adding;
+    private Selection? primary;
+    private readonly List<Selection> additional = [];
+
+    private sealed class Selection(WebChoice[] options)
+    {
+        public WebChoice[] Options { get; } = options;
+        public string Label => Options[0].Label;
+        public string Key { get; set; } = options[0].Origin.Key;
+    }
+
+    private RenderFragment ServiceRow(Selection item) => @<div class="web-selected">
+        <strong>@item.Label</strong>
+        @if (item.Options.Length > 1)
+        {
+            <UiSelectField TValue="string" @bind-Value="item.Key" aria-label="@($"Address for {item.Label}")" Compact="true">
+                @foreach (var option in item.Options)
+                {
+                    <option value="@option.Origin.Key">@option.Origin.Address</option>
+                }
+            </UiSelectField>
+        }
+        else
+        {
+            <span>@item.Options[0].Origin.Address</span>
+        }
+    </div>;
+
+    protected override void OnAfterRender(bool firstRender)
+    {
+        if (firstRender) { connected = true; StateHasChanged(); }
+    }
+
+    private async Task OpenAsync(bool add)
+    {
+        adding = add;
+        await JS.InvokeVoidAsync("lmsWorkspaceServices.dialog", dialog, true);
+        await picker!.OpenAsync();
+    }
+
+    private Task HideAsync() => JS.InvokeVoidAsync("lmsWorkspaceServices.dialog", dialog, false).AsTask();
+
+    // Recheck the authorized launcher's owner or trusted network and the current browser session.
+    // Discovery and publication still go through the Workspace HTTP authorization and CSRF checks.
+    private async Task<bool> CheckAccessAsync()
+    {
+        if (Access.Expires <= DateTimeOffset.UtcNow) return false;
+        await using var scope = Scopes.CreateAsyncScope();
+        if (Access.Owner == Guid.Empty)
+        {
+            if (!System.Net.IPAddress.TryParse(Access.Address, out var address)) return false;
+            var networks = scope.ServiceProvider.GetRequiredService<ITrustedNetworkAccessService>();
+            if (!Endpoints.AllowsDirectManagement(await networks.EvaluateAsync(address, Access.Host))) return false;
+        }
+        else if (!await RemoteDesktopAuthorizer.ValidViewerAsync(scope.ServiceProvider.GetRequiredService<ISecurityUserStore>(),
+            null, Access.Owner, Access.Revision, Access.Address, Access.Host, CancellationToken.None)) return false;
+        return await JS.InvokeAsync<bool>("lmsWorkspaceServices.allowed");
+    }
+
+    private async Task<bool> ScanAsync(LocalHttpServiceDiscoveryRequest request) =>
+        await JS.InvokeAsync<bool>("lmsWorkspaceServices.scan", request.IncludeLan, request.IncludeTailnet, request.IncludeDocker);
+
+    private IEnumerable<WebChoice> Options(LocalHttpServiceEndpoint endpoint) =>
+        WebOrigin.Choices([endpoint], Access.ReservedPorts)
+            .Where(o => (!adding || primary?.Options.Any(x => x.Origin.Key == o.Origin.Key) != true)
+                && !additional.Any(item => item.Options.Any(x => x.Origin.Key == o.Origin.Key)));
+
+    private bool Eligible(LocalHttpServiceEndpoint endpoint) => Options(endpoint).Any();
+
+    private async Task SelectAsync(LocalHttpServiceEndpoint endpoint)
+    {
+        // Prefer the actual service hostname for TLS and virtual hosts. Retain an explicit IP choice.
+        var options = Options(endpoint).Reverse().ToArray();
+        if (options.Length == 0) return;
+        var selection = new Selection(options);
+        if (adding)
+        {
+            if (additional.Count < 4) additional.Add(selection);
+            return;
+        }
+        primary = selection;
+        await JS.InvokeVoidAsync("lmsWorkspaceServices.select", primary.Label, BrowserProxy.TargetKey(primary.Options[0].Origin));
+    }
+}

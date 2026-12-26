@@ -1,0 +1,24 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+
+@page "/settings"
+@inject NavigationManager Navigation
+@using Microsoft.AspNetCore.WebUtilities
+@using LinuxMadeSane.Web.Services
+
+@code {
+    protected override void OnParametersSet()
+    {
+        var uri = new Uri(Navigation.Uri);
+        var query = QueryHelpers.ParseQuery(uri.Query);
+        var tab = query.GetValueOrDefault("nav-settings-1").FirstOrDefault()
+            ?? query.GetValueOrDefault("tab").FirstOrDefault() ?? "trusted-networks";
+        var destination = PageNavigation.Pages.SelectMany(page => page.Children ?? [])
+            .FirstOrDefault(item => item.Href == "/network/" + tab ||
+                item.Href == "/security?nav-settings-1=" + tab ||
+                item.Href == "/shares/identities?nav-shareidentities-1=" + tab)?.Href ?? "/security";
+        query.Remove("tab");
+        query.Remove("nav-settings-1");
+        Navigation.NavigateTo(QueryHelpers.AddQueryString(destination, query) + uri.Fragment, replace: true);
+    }
+}

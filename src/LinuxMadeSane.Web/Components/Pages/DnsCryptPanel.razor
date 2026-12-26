@@ -1,0 +1,333 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+
+@using LinuxMadeSane.Application.Interfaces
+@inject IDnsCryptService Service
+@inject IJSRuntime Js
+
+<UiPanel>
+    <div class="dnscrypt">
+        <div class="dns-row">
+            <h2>DNSCrypt proxy</h2>
+            <span class="status-pill @(state is { Running: true, ClientPolicyMissing: false } ? "success" : "")">@Status</span>
+            @if (CanAdminister)
+            {
+                <UiCommandButton Label="Refresh" Glyph="UiIconGlyph.Refresh" Disabled="@busy" OnClick="Refresh" />
+            }
+        </div>
+        @if (!CanAdminister)
+        {
+            <p>Administrator access is required to manage DNSCrypt.</p>
+        }
+        else
+        {
+            @if (state is null) { @Message }
+            @if (state is not null)
+            {
+                @if (state.Settings is { } saved)
+                {
+                    <div class="dns-row">
+                        <span class="meta-text">@(saved.Anonymize ? "Anonymized DNSCrypt" : "Direct DNSCrypt") · @(state.Enabled ? "Starts at boot" : "Boot start off")</span>
+                        <UiCommandButton Label="Test DNS" Glyph="UiIconGlyph.Analyze" Disabled="@(busy || !state.Running)" OnClick="Test" />
+                        @if (state.Running || state.Enabled)
+                        {
+                            <UiCommandButton Label="Stop and disable" Glyph="UiIconGlyph.Stop" Disabled="@busy" OnClick="Stop" />
+                        }
+                    </div>
+                }
+                @if (state.ClientPolicyMissing)
+                {
+                    <p class="callout warning" role="alert">DNSCrypt is running without its client restrictions. Apply changes to restore them or stop the proxy now.</p>
+                }
+                @if (location == Feedback.Service) { @Message }
+                <fieldset class="dns-settings" disabled="@busy">
+                    <section class="dns-clients">
+                        <h3 class="section-title-compact">Network access</h3>
+                        <div class="dns-pair">
+                            <UiMultiSelect Label="Listen on" Items="@InterfaceOptions" Value="@string.Join(", ", clients.Addresses)"
+                                           ValueChanged="SelectInterfaces" Placeholder="Choose LAN, Tailscale or loopback" />
+                            <UiNumberField TValue="int?" Label="DNS port" aria-label="DNS port" min="53" max="65535" @bind-Value="port" />
+                        </div>
+                        @if (port != 53)
+                        {
+                            <div class="dns-row">
+                                <span class="meta-text">Most devices and routers need port 53.</span>
+                                <UiCommandButton Label="Use port 53" Glyph="UiIconGlyph.Connection" OnClick="() => port = 53" />
+                            </div>
+                        }
+                        @if (clients.Addresses.Length == 0 || clients.Addresses.Any(ip => ip != DnsCryptSettings.Local))
+                        {
+                            <UiProxyClientNetworks Selection="@clients" />
+                        }
+                        @if (clients.Addresses.Length == 0)
+                        {
+                            <p class="meta-text">Select your LAN or Tailscale address above. LMS fills in the client networks and shows which DNS address to use on each device.</p>
+                        }
+                        else
+                        {
+                            <div class="dns-addresses">
+                                <div class="dns-address-title">
+                                    <h3 class="section-title-compact">DNS server addresses</h3>
+                                    <span class="meta-text">@(LiveAddresses ? "Listening" : "Pending changes")</span>
+                                </div>
+                                @foreach (var ip in clients.Addresses)
+                                {
+                                    var local = ip == DnsCryptSettings.Local;
+                                    <div class="dns-address">
+                                        <span>@(local ? "This host only" : clients.Interfaces.FirstOrDefault(i => i.Address == ip).Name ?? "Unavailable")</span>
+                                        <code>@ip</code>
+                                        <UiIconButton Label="@($"Copy DNS address {ip}")" Glyph="UiIconGlyph.Copy" OnClick="() => Copy(ip)" Disabled="@busy" />
+                                    </div>
+                                }
+                                @if (location == Feedback.Addresses) { @Message }
+                            </div>
+                        }
+                        @if (clients.Addresses.Any(ip => ip != DnsCryptSettings.Local))
+                        {
+                            <p class="meta-text">@(port == 53 ? "Set each device’s DNS server to the LMS address on its network. Use your router’s DHCP settings to cover the whole LAN." : "Use a DNS client that accepts a custom port. Enter the LMS address and the port separately.")</p>
+                        }
+                        else if (clients.Addresses.Length > 0)
+                        {
+                            <p class="meta-text">Only this machine can use loopback. Select your LAN or Tailscale address above to connect other devices.</p>
+                        }
+                        <details>
+                            <summary>Connect devices to LMS</summary>
+                            <ol>
+                                <li>Select the LAN or Tailscale interface, use port 53 and review the allowed networks. For just one device, enter its client IP. Start the proxy and select <strong>Test DNS</strong>.</li>
+                                <li><strong>LAN</strong> · Copy the LMS LAN address into your device’s DNS settings or set it as the DNS server in your router’s DHCP settings. Renew the client lease. Reserve the LMS address so it stays the same.</li>
+                                <li><strong>Tailscale</strong> · In the Tailscale admin console open <strong>DNS → Nameservers</strong>. Add the LMS Tailscale address as a custom nameserver. For all queries, enable <strong>Override DNS servers</strong> and accept Tailscale DNS settings on your devices.</li>
+                                <li>Allow TCP and UDP on the DNS port in your firewall and tailnet policy for those clients. LMS uses nftables to restrict its own DNS listeners. Keep the port closed to the internet.</li>
+                                <li>Check from another device with <code>@TestCommand</code>. Restore the previous DNS settings before stopping the proxy.</li>
+                            </ol>
+                            <p class="meta-text">Devices send ordinary DNS to LMS. Tailscale encrypts the tailnet connection. DNSCrypt encrypts the upstream lookup. Keep private domains on your internal DNS and check applications that override device DNS.</p>
+                        </details>
+                    </section>
+                    <section class="dns-providers">
+                        <div class="dns-row">
+                            <h3 class="section-title-compact">Resolvers and relays</h3>
+                            @if (!state.Installed || providers.Count > 0)
+                            {
+                                <UiCommandButton Label="@(state.Installed ? "Refresh lists" : "Load public lists")" Glyph="UiIconGlyph.Refresh" Disabled="@busy" OnClick="LoadProviders" />
+                            }
+                            else if (providerError is not null)
+                            {
+                                <UiCommandButton Label="Retry lists" Glyph="UiIconGlyph.Refresh" Disabled="@busy" OnClick="() => providerError = null" />
+                            }
+                        </div>
+                        @if (location == Feedback.Lists) { @Message }
+                        @if (state.Installed && providers.Count == 0)
+                        {
+                            @if (providerError is null)
+                            {
+                                <UiPageLoader Message="Loading resolvers and relays…" OnLoad="ReadProviders" />
+                            }
+                            else
+                            {
+                                <p role="status" class="callout warning">@providerError</p>
+                            }
+                        }
+                        <UiSelectField TValue="string" Label="Connection" @bind-Value="mode">
+                            <option value="direct">Direct DNSCrypt</option>
+                            <option value="relay">Anonymized DNSCrypt</option>
+                        </UiSelectField>
+                        <p class="meta-text">@(ViaRelay ? "A relay separates your address from the query. Pick different operators for each hop or leave both lists on automatic." : "LMS chooses an encrypted resolver automatically unless you select specific providers.")</p>
+                        @if (providers.Count > 0)
+                        {
+                            @if (ViaRelay)
+                            {
+                                <TabControl>
+                                    <ChildContent>
+                                        <TabPage Title="Resolvers" Value="resolvers">
+                                            <ChildContent><div class="provider-tab"><DnsCryptProviderPicker Providers="@Eligible" @bind-Value="resolvers" /></div></ChildContent>
+                                        </TabPage>
+                                        <TabPage Title="Public relays" Value="relays">
+                                            <ChildContent><div class="provider-tab"><DnsCryptProviderPicker Relay="true" Providers="@Eligible" @bind-Value="relays" /></div></ChildContent>
+                                        </TabPage>
+                                    </ChildContent>
+                                </TabControl>
+                            }
+                            else
+                            {
+                                <DnsCryptProviderPicker Providers="@Eligible" @bind-Value="resolvers" />
+                            }
+                        }
+                        else if (state.Installed)
+                        {
+                            @if (resolvers.Length > 0)
+                            {
+                                <p class="meta-text"><strong>Selected resolvers</strong> · @resolvers</p>
+                            }
+                            @if (ViaRelay && relays.Length > 0)
+                            {
+                                <p class="meta-text"><strong>Selected relays</strong> · @relays</p>
+                            }
+                        }
+                        else
+                        {
+                            <p class="meta-text">Load public lists to choose providers. This installs a verified copy of dnscrypt-proxy and leaves it stopped.</p>
+                        }
+                        <details>
+                            <summary>Resolver filters and cache</summary>
+                            <div class="dns-flags">
+                                <UiSwitchField Label="Require no logging" @bind-Value="noLog" />
+                                <UiSwitchField Label="Require no filtering" @bind-Value="noFilter" />
+                                <UiSwitchField Label="Require DNSSEC" @bind-Value="dnsSec" />
+                                <UiSwitchField Label="Include IPv6 providers" @bind-Value="ipv6" />
+                                <UiSwitchField Label="Cache DNS answers" @bind-Value="cache" />
+                            </div>
+                            <p class="meta-text">Filters use provider claims. Enable IPv6 providers only with IPv6 internet access. Bootstrap DNS for the lists may use plain DNS.</p>
+                        </details>
+                    </section>
+                </fieldset>
+                <div class="dns-row">
+                    <UiCommandButton Label="@(state.Running ? "Apply changes" : state.Installed ? "Save and start" : "Install and start")" Glyph="UiIconGlyph.Save" Variant="UiButtonVariant.PrimaryMuted" Disabled="@busy" OnClick="Apply" />
+                    @if (state.Installed && !state.Running && !state.Enabled)
+                    {
+                        @if (removing)
+                        {
+                            <span>Delete the LMS proxy, settings and cached lists?</span>
+                            <UiCommandButton Label="Remove DNSCrypt" Glyph="UiIconGlyph.Delete" Disabled="@busy" OnClick="Remove" />
+                            <UiCommandButton Label="Cancel" Disabled="@busy" OnClick="() => removing = false" />
+                        }
+                        else
+                        {
+                            <UiCommandButton Label="Uninstall" Glyph="UiIconGlyph.Delete" Disabled="@busy" OnClick="() => removing = true" />
+                        }
+                    }
+                    @if (!state.Running) { <span class="meta-text">Starting also enables the proxy at boot.</span> }
+                </div>
+            }
+            @if (location == Feedback.Actions) { @Message }
+        }
+    </div>
+</UiPanel>
+
+@code {
+    [Parameter] public bool CanAdminister { get; set; }
+    private DnsCryptStatus? state;
+    private readonly ProxyClientSelection clients = new();
+    private IReadOnlyList<UiIdentityTokenPickerItem> InterfaceOptions =>
+        [.. clients.Devices, new(DnsCryptSettings.Local, "Loopback · 127.0.0.1")];
+    private bool LiveAddresses => state is { Running: true, Settings: { } saved } && saved.Port == port &&
+        saved.Addresses.ToHashSet().SetEquals(clients.Addresses);
+    private string TestCommand
+    {
+        get
+        {
+            var ip = clients.Addresses.FirstOrDefault(i => i != DnsCryptSettings.Local);
+            if (ip == null) return "nslookup example.org <LMS-IP>";
+            return port == 53 ? $"nslookup example.org {ip}" : $"dig @{ip} -p {port} example.org";
+        }
+    }
+    private void SelectInterfaces(string value)
+    {
+        clients.Select(ProxyClientSelection.Split(value));
+        if (location == Feedback.Addresses) message = "";
+    }
+    private IReadOnlyList<DnsCryptProvider> providers = [];
+    private string? providerError;
+    private bool busy, error, removing, dnsSec, ipv6, noLog, noFilter, cache;
+    private int? port;
+    private string mode = "direct", message = "", resolvers = "", relays = "";
+    private string Status => state switch
+    {
+        null => "Unknown",
+        { ClientPolicyMissing: true } => "Check client access",
+        { Running: true } => "Running",
+        { Installed: true } => "Stopped",
+        _ => "Not installed"
+    };
+    private bool ViaRelay => mode == "relay";
+    private static string[] Names(string value) => value.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+    private DnsCryptSettings Draft => new(port ?? 0, ViaRelay, dnsSec, noLog, noFilter, ipv6, cache, Names(resolvers), ViaRelay ? Names(relays) : [],
+        clients.Addresses, clients.Clients, clients.Match);
+    private enum Feedback { Service, Lists, Actions, Addresses }
+    private Feedback location;
+    private RenderFragment Message => @<text>
+        @if (message.Length > 0)
+        {
+            <p role="status" class="callout @(error ? "warning" : busy ? "info" : "success")">@message</p>
+        }
+    </text>;
+    private IEnumerable<DnsCryptProvider> Eligible
+    {
+        get
+        {
+            var filter = Draft;
+            return providers.Where(p => p.Eligible(filter));
+        }
+    }
+    protected override Task OnInitializedAsync() => CanAdminister ? Refresh() : Task.CompletedTask;
+
+    private void Reset()
+    {
+        if (state?.Installed != true) providers = [];
+        providerError = null;
+        var saved = state?.Settings ?? new DnsCryptSettings(Port: 53, ListenAddresses: []);
+        clients.LoadInterfaces();
+        clients.Restore(saved.Addresses, saved.AllowedClients ?? [], saved.MatchClientNetworks);
+        port = saved.Port;
+        mode = saved.Anonymize ? "relay" : "direct";
+        dnsSec = saved.DnsSec;
+        ipv6 = saved.IPv6;
+        noLog = saved.NoLog;
+        noFilter = saved.NoFilter;
+        cache = saved.Cache;
+        resolvers = string.Join(", ", saved.Resolvers ?? []);
+        relays = string.Join(", ", saved.Relays ?? []);
+        removing = false;
+    }
+
+    private Task Refresh() => Act("Checking DNSCrypt…", async () => { state = await Service.StatusAsync(); Reset(); }, "");
+    private async Task ReadProviders()
+    {
+        try
+        {
+            var loaded = await Service.ReadProvidersAsync();
+            if (state?.Installed == true) providers = loaded;
+        }
+        catch (Exception ex)
+        {
+            providerError = ex is InvalidOperationException or UnauthorizedAccessException
+                ? ex.Message : "Could not load the public DNSCrypt lists. Try again.";
+        }
+    }
+
+    private Task LoadProviders() => Act("Loading and verifying public lists…",
+        async () => providers = await Service.LoadProvidersAsync(), "", update: true, at: Feedback.Lists);
+    private Task Apply() => Act("Checking settings and starting DNSCrypt…", () => Service.ApplyAsync(Draft),
+        "DNSCrypt is running. Use Test DNS to check the saved listener.", update: true, reset: true, at: Feedback.Actions);
+    private Task Test() => Act("Resolving example.org through the saved listener…", Service.TestAsync, "DNSCrypt returned an address for example.org.");
+    private Task Stop() => Act("Stopping DNSCrypt…", Service.StopAsync, "DNSCrypt stopped. Boot start is off.", update: true);
+    private Task Remove() => Act("Removing LMS DNSCrypt…", async () => { await Service.RemoveAsync(); providers = []; },
+        "LMS DNSCrypt removed.", update: true, reset: true, at: Feedback.Actions);
+    private Task Copy(string ip) => Act("Copying…", () => Js.InvokeVoidAsync("navigator.clipboard.writeText", ip).AsTask(),
+        "DNS address copied.", at: Feedback.Addresses);
+
+    private async Task Act(string progress, Func<Task> action, string success, bool update = false, bool reset = false, Feedback at = Feedback.Service)
+    {
+        if (!CanAdminister || busy) return;
+        busy = true;
+        location = at;
+        error = false;
+        message = progress;
+        try
+        {
+            await action();
+            if (update) state = await Service.StatusAsync();
+            if (reset) Reset();
+            message = success;
+        }
+        catch (Exception ex)
+        {
+            error = true;
+            message = ex is InvalidOperationException or UnauthorizedAccessException ? ex.Message : "Could not complete the DNSCrypt operation. Refresh and try again.";
+            if (update)
+            {
+                try { state = await Service.StatusAsync(); }
+                catch { state = null; }
+            }
+        }
+        finally { busy = false; }
+    }
+}

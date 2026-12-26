@@ -1,0 +1,24 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+
+@* Copyright (c) 2026 LMS Developer. See LICENSE. *@
+@rendermode InteractiveServer
+@inject NavigationManager Navigation
+
+<TabControl Class="page-tab-control" ActiveValue="@(Web ? "web" : Manage ? "manage" : "apps")"
+            ActiveValueChanged="SelectTab" RouteManaged="true" RenderActivePageContent="false">
+    <TabPage Value="apps" Title="Applications" />
+    <TabPage Value="manage" Title="Manage hosts" />
+    <TabPage Value="web" Title="Web apps" />
+</TabControl>
+
+@code {
+    [Parameter] public bool Manage { get; set; }
+    [Parameter] public bool Web { get; set; }
+
+    private void SelectTab(string? tab)
+    {
+        if ((tab == "manage") != Manage || (tab == "web") != Web)
+            Navigation.NavigateTo("/application-workspace" + (tab switch { "manage" => "?manage", "web" => "?web", _ => "" }), forceLoad: true);
+    }
+}

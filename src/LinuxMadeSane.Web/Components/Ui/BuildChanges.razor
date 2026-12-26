@@ -1,0 +1,38 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+
+@* Copyright (c) 2026 LMS Developer. All rights reserved. *@
+@if (builds.Length > 0)
+{
+    <section class="surface-card release-changes">
+        <h2>What’s new</h2>
+        @foreach (var build in builds)
+        {
+            <details open="@(build == builds[0])">
+                <summary>@build.Version</summary>
+                <ul>
+                    @foreach (var note in build.Notes) { <li>@note</li> }
+                </ul>
+            </details>
+        }
+    </section>
+}
+@code {
+    private sealed record Changes(string Version, string[] Notes);
+    private static readonly Changes[] builds = ReadChanges();
+
+    private static Changes[] ReadChanges()
+    {
+        try
+        {
+            return File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "CHANGELOG.md"))
+                .ReplaceLineEndings("\n").Split("\n## ").Skip(1).Take(10).Select(block =>
+                {
+                    var lines = block.Split('\n');
+                    return new Changes(lines[0].Trim(), lines.Where(s => s.StartsWith("- ", StringComparison.Ordinal))
+                        .Select(s => s[2..]).ToArray());
+                }).ToArray();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return []; }
+    }
+}

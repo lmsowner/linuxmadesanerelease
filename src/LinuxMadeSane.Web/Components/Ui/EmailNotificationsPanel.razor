@@ -1,0 +1,200 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+@using LinuxMadeSane.Infrastructure.Services.Notifications
+@inject NotificationService Notifications
+@inject HostBranding Branding
+
+@if (report is null)
+{
+    <p class="callout" role="status">@(message ?? "Loading notification settings…")</p>
+}
+else
+{
+    <div class="notifications">
+        <section class="surface-subcard settings">
+            <div class="section-heading">
+                <h2>Email notifications</h2>
+                <UiSwitchField Label="Enabled" @bind-Value="editor.Enabled" Disabled="@(busy || !report.Verified && !editor.Enabled)" />
+            </div>
+            @if (!report.Verified)
+            {
+                <p class="callout warning">Notifications are paused. Enable Messaging and send a successful test in Email delivery.</p>
+            }
+            <UiTextField Label="Recipient or distribution list" Type="email" Placeholder="alerts@example.com" @bind-Value="editor.Recipient" Disabled="@busy" />
+            <div class="schedule">
+                <UiSelectField Label="Summary" TValue="ReportFrequency" @bind-Value="editor.Frequency" Disabled="@busy">
+                    <option value="Daily">Daily</option>
+                    <option value="Weekly">Weekly · Monday</option>
+                    <option value="Monthly">Monthly · 1st</option>
+                </UiSelectField>
+                <UiSelectField Label="@($"Time ({TimeZoneInfo.Local.Id})")" TValue="int" @bind-Value="editor.Hour" Disabled="@busy">
+                    @for (var hour = 0; hour < 24; hour++)
+                    {
+                        <option value="@hour">@($"{hour:00}:00")</option>
+                    }
+                </UiSelectField>
+                <UiNumberField Label="Alerts per 24h" TValue="int" min="1" max="6" @bind-Value="editor.AlertLimit" Disabled="@busy" />
+            </div>
+            <div class="rule-list">
+                @foreach (var kind in Enum.GetValues<Activity>())
+                {
+                    <div class="rule">
+                        <span>@NotificationSettings.Label(kind)</span>
+                        <UiSelectField TValue="MailRule" Compact="true" Value="@editor.Rules[kind]" ValueChanged="@((MailRule rule) => editor.Rules[kind] = rule)" aria-label="@NotificationSettings.Label(kind)" Disabled="@busy">
+                            <option value="Off">Off</option>
+                            <option value="Summary">Summary</option>
+                            <option value="Alert">Alert + summary</option>
+                        </UiSelectField>
+                    </div>
+                }
+            </div>
+            <p class="meta-text">Alerts are grouped at the next minute check, then at most once an hour. Repeats and overflow go into the summary. Empty summaries are skipped.</p>
+            @if (wasEnabled && (!editor.Enabled || originalRecipient != editor.Recipient.Trim()))
+            {
+                <p class="callout warning">Disabling or changing recipient clears pending mail and notification history.</p>
+            }
+            <div class="toolbar-row">
+                <UiCommandButton Label="Save notifications" Glyph="UiIconGlyph.Save" OnClick="SaveAsync" Disabled="@(busy || editor.Enabled && !report.Verified)" />
+                <span role="status" class="@(failed ? "callout warning" : "meta-text")">@message</span>
+            </div>
+        </section>
+        <section class="surface-subcard activity">
+            <div class="section-heading">
+                <h2>Server activity</h2>
+                <UiPill Tone="@(!wasEnabled ? UiPillTone.Neutral : report.Verified ? UiPillTone.Success : UiPillTone.Warning)">@(wasEnabled ? report.Verified ? "Monitoring" : "Paused" : "Off")</UiPill>
+            </div>
+            <div class="toolbar-row">
+                <UiSelectField TValue="int" Value="@days" ValueChanged="ChangeDaysAsync" aria-label="Activity period" Disabled="busy">
+                    <option value="1">Today</option>
+                    <option value="7">Last 7 days</option>
+                    <option value="30">Last 30 days</option>
+                </UiSelectField>
+                <UiCommandButton Label="Refresh" Glyph="UiIconGlyph.Refresh" OnClick="RefreshAsync" Disabled="busy" />
+                <UiCommandButton Label="Preview email" Glyph="UiIconGlyph.Send" OnClick="ShowPreview" Disabled="busy" />
+                <span role="status">@summaryMessage</span>
+            </div>
+            @if (report.Warning.Length > 0) { <p class="callout warning">@report.Warning</p> }
+            <div class="metrics">
+                <div><span>Activity</span><strong>@report.Rows.Sum(r => r.Count)</strong></div>
+                <div><span>In next summary</span><strong>@report.Pending</strong></div>
+                <div><span>Alerts attempted · 24h</span><strong>@report.AlertAttempts</strong></div>
+            </div>
+            @if (report.NextDigestUtc.HasValue && report.Verified)
+            {
+                <p>Next scheduled summary · @Local(report.NextDigestUtc.Value)</p>
+            }
+            @if (report.Status.Length > 0) { <p class="meta-text">@report.Status</p> }
+            @if (report.LastMailUtc.HasValue) { <p class="meta-text">Last sent · @Local(report.LastMailUtc.Value)</p> }
+            @if (report.ScanTimeUtc is { } scan)
+            {
+                <p>Scan @Local(scan) · @report.Critical critical or known-exploited · @report.High high</p>
+            }
+            else if (wasEnabled && (report.Settings.Rules[Activity.Critical] != MailRule.Off || report.Settings.Rules[Activity.High] != MailRule.Off))
+            {
+                <p class="meta-text">Waiting for scan results. Manage scans in Updates → Package Updates → Vulnerabilities.</p>
+            }
+            @if (report.Rows.Count == 0)
+            {
+                <p class="meta-text">@(wasEnabled ? "No recorded activity for this period." : "Choose a recipient and enable notifications to start collecting activity.")</p>
+            }
+            @foreach (var row in report.Rows)
+            {
+                <div class="event">
+                    <div><strong>@row.Name</strong> · @row.Count <small>@Local(row.LastUtc)</small></div>
+                    <span class="meta-text">@row.Examples</span>
+                </div>
+            }
+            <details>
+                <summary>What gets counted?</summary>
+                <p>Each minute LMS checks systemd services, host restarts, reboot requests, root disk space and the latest completed vulnerability scan. Short-lived changes between checks can be missed.</p>
+                <p>Disk warnings start below 10% free and clear at 15%. Existing failures and CVEs enter the first summary. Later scans count new or escalated CVEs once per ID. Findings can be potential exposures. Review the report under Package Updates.</p>
+                <p>Only selected activity is recorded. Summary totals include alerts already sent. Per-service watchdog emails are separate.</p>
+            </details>
+        </section>
+    </div>
+}
+
+@if (preview is not null)
+{
+    <UiModal IsOpen="true" Title="Email preview" Subtitle="@preview.Subject" OnClose="@(() => preview = null)">
+        @((MarkupString)preview.Html)
+    </UiModal>
+}
+
+@code {
+    private NotificationEmail? preview;
+
+    private void ShowPreview()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var title = days == 1 ? "Daily summary" : days == 7 ? "Weekly summary" : "Monthly summary";
+        var rows = report!.Rows;
+        if (rows.Count == 0)
+        {
+            title = "Example · " + title;
+            rows = [new(Activity.Failure, 1, now.AddMinutes(-30), "example.service"),
+                    new(Activity.Recovered, 1, now.AddMinutes(-28), "example.service")];
+        }
+        preview = NotificationEmail.Compose(Branding.Current, Environment.MachineName, title, rows, now);
+    }
+
+    private NotificationOverview? report;
+    private NotificationSettings editor = new();
+    private string? message, summaryMessage;
+    private string originalRecipient = "";
+    private bool busy, failed, wasEnabled;
+    private Guid revision;
+    private int days = 7;
+
+    protected override async Task OnInitializedAsync()
+    {
+        try { LoadEditor(await Notifications.ReadAsync(days)); }
+        catch { message = "Could not load notification settings. Reopen Messaging to retry."; }
+    }
+
+    private static string Local(DateTimeOffset time) => time.LocalDateTime.ToString("dd MMM yyyy HH:mm");
+
+    private void LoadEditor(NotificationOverview loaded)
+    {
+        report = loaded;
+        editor = loaded.Settings;
+        revision = loaded.Revision;
+        originalRecipient = editor.Recipient;
+        wasEnabled = editor.Enabled;
+    }
+
+    private async Task SaveAsync()
+    {
+        if (busy) return;
+        busy = true;
+        failed = false;
+        message = "Saving…";
+        try
+        {
+            await Notifications.SaveAsync(editor, revision);
+            LoadEditor(await Notifications.ReadAsync(days));
+            message = wasEnabled ? "Saved. Monitoring starts at the next minute check." : "Notifications are off.";
+        }
+        catch (ArgumentException ex) { failed = true; message = ex.Message; }
+        catch { failed = true; message = "Could not verify the save. Reopen Messaging to check."; }
+        finally { busy = false; }
+    }
+
+    private Task RefreshAsync() => ChangeDaysAsync(days);
+    private async Task ChangeDaysAsync(int period)
+    {
+        if (busy) return;
+        busy = true;
+        summaryMessage = "Loading…";
+        try
+        {
+            var loaded = await Notifications.ReadAsync(period);
+            if (loaded.Revision != revision) LoadEditor(loaded);
+            else report = loaded;
+            days = period;
+            summaryMessage = null;
+        }
+        catch { summaryMessage = "Could not refresh activity."; }
+        finally { busy = false; }
+    }
+}

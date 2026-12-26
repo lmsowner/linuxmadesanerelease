@@ -1,0 +1,198 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+
+@implements IDisposable
+@inject NavigationManager TabNavigation
+@using Microsoft.AspNetCore.WebUtilities
+
+<CascadingValue Value="this" IsFixed="true">
+    @ChildContent
+</CascadingValue>
+
+<div class="tab-control @Class" data-navigation-tabs="@NavigationKey" aria-busy="@(pendingNavigation is not null ? "true" : "false")">
+    <div class="tab-control-bar">
+        <div class="tab-list" role="tablist">
+            @if (LeadingHeaderActions is not null)
+            {
+                <div class="tab-leading-actions">
+                    @LeadingHeaderActions
+                </div>
+            }
+
+            @foreach (var tabPage in pages)
+            {
+                var isActive = IsActive(tabPage);
+
+                <button class="tab-trigger @(isActive ? "active" : string.Empty)"
+                        type="button"
+                        id="@tabPage.HeaderElementId"
+                        role="tab"
+                        data-tab-value="@tabPage.EffectiveValue"
+                        aria-selected="@(isActive ? "true" : "false")"
+                        aria-controls="@tabPage.PanelElementId"
+                        tabindex="@(isActive ? 0 : -1)"
+                        title="@(tabPage.Tooltip)"
+                        disabled="@tabPage.Disabled"
+                        @onclick="(() => SelectPageAsync(tabPage))">
+                    @if (tabPage.Header is not null)
+                    {
+                        @tabPage.Header
+                    }
+                    else
+                    {
+                        <span class="tab-trigger-title">@tabPage.Title</span>
+                    }
+                </button>
+            }
+        </div>
+
+        @if (HeaderActions is not null)
+        {
+            <div class="tab-actions">
+                @HeaderActions
+            </div>
+        }
+    </div>
+
+    @if (RenderActivePageContent)
+    {
+        <div class="tab-panel @PanelClass"
+             id="@(ActivePage?.PanelElementId)"
+             role="tabpanel"
+             aria-labelledby="@(ActivePage?.HeaderElementId)">
+            @if (ActivePage?.ChildContent is not null)
+            {
+                @ActivePage.ChildContent
+            }
+            else if (EmptyState is not null)
+            {
+                @EmptyState
+            }
+        </div>
+    }
+</div>
+
+@code {
+    private readonly List<TabPage> pages = [];
+    [Parameter] public bool RouteManaged { get; set; }
+    [Parameter] public string? NavigationKey { get; set; }
+    private string? appliedNavigation;
+    private string? pendingNavigation;
+    private bool disposed;
+    protected override void OnInitialized() => TabNavigation.LocationChanged += LocationChanged;
+    private void LocationChanged(object? sender, Microsoft.AspNetCore.Components.Routing.LocationChangedEventArgs args)
+    {
+        _ = InvokeAsync(StateHasChanged);
+    }
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (RouteManaged || string.IsNullOrEmpty(NavigationKey)) return;
+        var uri = TabNavigation.Uri;
+        if (pendingNavigation == uri) return;
+        var query = QueryHelpers.ParseQuery(new Uri(uri).Query);
+        if (!query.TryGetValue("nav-" + NavigationKey, out var value)) { appliedNavigation = null; return; }
+        if (appliedNavigation == value.ToString()) return;
+        var page = pages.FirstOrDefault(p => !p.Disabled && p.EffectiveValue == value.ToString());
+        // Conditional tabs register only when their existing permission/data gate allows them.
+        if (page is null) return;
+        pendingNavigation = uri;
+        appliedNavigation = value.ToString();
+        if (CurrentActiveValue == page.EffectiveValue) { pendingNavigation = null; return; }
+        try { await InvokeAsync(StateHasChanged); await ActivatePageAsync(page, false); }
+        finally { pendingNavigation = null; if (!disposed) await InvokeAsync(StateHasChanged); }
+    }
+    public void Dispose() { disposed = true; TabNavigation.LocationChanged -= LocationChanged; }
+    private string? uncontrolledActiveValue;
+
+    [Parameter]
+    public string? ActiveValue { get; set; }
+
+    [Parameter]
+    public EventCallback<string?> ActiveValueChanged { get; set; }
+
+    [Parameter]
+    public bool RenderActivePageContent { get; set; } = true;
+
+    [Parameter]
+    public string Class { get; set; } = string.Empty;
+
+    [Parameter]
+    public string PanelClass { get; set; } = string.Empty;
+
+    [Parameter]
+    public RenderFragment? LeadingHeaderActions { get; set; }
+
+    [Parameter]
+    public RenderFragment? HeaderActions { get; set; }
+
+    [Parameter]
+    public RenderFragment? EmptyState { get; set; }
+
+    [Parameter]
+    public RenderFragment? ChildContent { get; set; }
+
+    internal void RegisterPage(TabPage page)
+    {
+        if (!pages.Contains(page))
+        {
+            pages.Add(page);
+            _ = InvokeAsync(StateHasChanged);
+        }
+
+        if (!ActiveValueChanged.HasDelegate && string.IsNullOrWhiteSpace(CurrentActiveValue))
+        {
+            uncontrolledActiveValue = page.EffectiveValue;
+        }
+    }
+
+    internal void UnregisterPage(TabPage page)
+    {
+        if (!pages.Remove(page))
+        {
+            return;
+        }
+
+        if (!ActiveValueChanged.HasDelegate && string.Equals(uncontrolledActiveValue, page.EffectiveValue, StringComparison.Ordinal))
+        {
+            uncontrolledActiveValue = pages.FirstOrDefault(item => !item.Disabled)?.EffectiveValue;
+        }
+
+        _ = InvokeAsync(StateHasChanged);
+    }
+
+    private TabPage? ActivePage =>
+        pages.FirstOrDefault(page => string.Equals(page.EffectiveValue, CurrentActiveValue, StringComparison.Ordinal))
+        ?? pages.FirstOrDefault(page => !page.Disabled);
+
+    private string? CurrentActiveValue =>
+        ActiveValueChanged.HasDelegate || !string.IsNullOrWhiteSpace(ActiveValue)
+            ? ActiveValue
+            : uncontrolledActiveValue;
+
+    private bool IsActive(TabPage page) =>
+        string.Equals(page.EffectiveValue, ActivePage?.EffectiveValue, StringComparison.Ordinal);
+
+    private long selectionVersion;
+    private Task SelectPageAsync(TabPage page) => ActivatePageAsync(page, true);
+
+    private async Task ActivatePageAsync(TabPage page, bool updateLink)
+    {
+        if (page.Disabled)
+        {
+            return;
+        }
+
+        var selection = ++selectionVersion;
+        var previousPath = new Uri(TabNavigation.Uri).AbsolutePath;
+        if (ActiveValueChanged.HasDelegate) await ActiveValueChanged.InvokeAsync(page.EffectiveValue);
+        else uncontrolledActiveValue = page.EffectiveValue;
+        // A slower earlier tab load must never replace the latest selection in the URL.
+        if (disposed || selection != selectionVersion) return;
+        if (updateLink && !RouteManaged && !string.IsNullOrEmpty(NavigationKey) && new Uri(TabNavigation.Uri).AbsolutePath == previousPath)
+        {
+            var uri = TabNavigation.GetUriWithQueryParameter("nav-" + NavigationKey, page.EffectiveValue);
+            appliedNavigation = page.EffectiveValue;
+            if (uri != TabNavigation.Uri) TabNavigation.NavigateTo(uri, replace: true);
+        }
+    }
+}

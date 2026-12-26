@@ -1,0 +1,357 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+
+@* Copyright (c) 2026 LMS Developer. See LICENSE. *@
+@using LinuxMadeSane.Core.Abstractions
+@using LinuxMadeSane.Core.Models.Cloudflare
+@implements IDisposable
+@inject HttpServicePagePreview PagePreviews
+@inject ILocalHttpServiceDiscoveryService HttpServiceDiscovery
+@inject HttpServiceDiscoveryCoordinator Coordinator
+
+<div class="service-lookup">
+    <UiModal IsOpen="@isHttpServicePickerOpen"
+             Title="HTTP/S service lookup"
+             Subtitle="Cached internal services from localhost, Docker, LAN, and optional Tailscale peers."
+             Class="edge-http-service-modal"
+             OnClose="CloseAsync">
+        <ChildContent>
+            <div class="edge-http-service-picker">
+                <div class="table-header edge-http-service-picker-header">
+                    <div>
+                        <strong>Available origins</strong>
+                        <p class="meta-text">Hover or focus to preview a service. Scan looks for new services.</p>
+                    </div>
+                    <div class="edge-http-service-actions">
+                        <UiCheckboxField @bind-Value="includeDockerHttpScan" Label="Docker" Compact="true" />
+                        <UiCheckboxField @bind-Value="includeLanHttpScan" Label="LAN" Compact="true" />
+                        <UiCheckboxField @bind-Value="includeTailnetHttpScan" Label="Tailscale" Compact="true" />
+                        <UiCommandButton Label="@(isDiscoveringHttpServices ? "Scanning..." : "Scan")"
+                                         Glyph="UiIconGlyph.Search"
+                                         Variant="UiButtonVariant.Primary"
+                                         Disabled="@(isDiscoveringHttpServices || loading)"
+                                         OnClick="ScanAsync" />
+                    </div>
+                </div>
+
+                <div class="edge-http-service-search">
+                    <UiTextField @bind-Value="search" Type="search" Placeholder="Name, address, port or network"
+                                 aria-label="Filter services" Compact="true" @oninput="Filter" />
+                </div>
+                @if (!PagePreviews.Installed && StartScan == null)
+                {
+                    <div class="edge-http-service-actions">
+                        <UiCommandButton Label="@(installingPagePreviews ? "Installing Chromium…" : "Install Chromium previews")" Glyph="UiIconGlyph.Download" Disabled="installingPagePreviews" OnClick="InstallPagePreviewsAsync" />
+                        <span class="meta-text">Anonymous screenshots, cached across LMS restarts.</span>
+                    </div>
+                }
+                @if (!string.IsNullOrWhiteSpace(pagePreviewStatus)) { <p class="callout" role="status">@pagePreviewStatus</p> }
+                @if (pagePreviewProgress is { Total: > 0 } previews)
+                {
+                    <p class="meta-text" role="status" aria-live="polite">
+                        @(warmingPagePreviews
+                            ? $"Preparing homepage previews… {previews.Completed} of {previews.Total} checked, {previews.Available} ready. Hover over a service to move it to the front."
+                            : $"Homepage previews: {previews.Available} of {previews.Total} ready. Cached for 60 minutes.")
+                    </p>
+                }
+                @if (isDiscoveringHttpServices)
+                {
+                    <section class="surface-subcard edge-http-service-scanning" role="status" aria-live="polite">
+                        <span class="edge-http-service-progress">
+                            <span class="edge-http-service-progress-fill"></span>
+                        </span>
+                        <span>@scanSummary</span>
+                    </section>
+                }
+
+                @if (!string.IsNullOrWhiteSpace(httpServiceDiscoveryMessage) && httpServiceSuggestions.Count > 0)
+                {
+                    <p class="meta-text edge-http-service-message">@httpServiceDiscoveryMessage</p>
+                }
+
+                @if (loading)
+                {
+                    <p class="meta-text" role="status">Loading saved services…</p>
+                }
+                else if (httpServiceSuggestions.Count == 0)
+                {
+                    <section class="empty-state edge-http-service-empty">
+                        <h3>No cached HTTP/S services</h3>
+                        <p>@(httpServiceDiscoveryMessage ?? "Click Scan to search localhost, exposed Docker containers, and the private LAN. Enable Tailscale if you want tailnet peers included.")</p>
+                    </section>
+                }
+                else if (visible.Count == 0)
+                {
+                    <p class="meta-text">No matching services. Try a different name, address or port.</p>
+                }
+                else
+                {
+                    <div class="edge-http-service-list edge-http-service-stamp-list" role="list">
+                        @foreach (var service in visible)
+                        {
+                            <EdgeGatewayHttpServiceLookupStamp @key="BuildHttpServiceKey(service)" Service="service" OnUse="SelectAsync" />
+                        }
+                    </div>
+                }
+
+            </div>
+        </ChildContent>
+        <Footer>
+            <UiCommandButton Label="Close"
+                             Glyph="UiIconGlyph.Clear"
+                             Variant="UiButtonVariant.Ghost"
+                             OnClick="CloseAsync" />
+        </Footer>
+    </UiModal>
+</div>
+
+@code {
+    [Parameter, EditorRequired] public EventCallback<LocalHttpServiceEndpoint> OnUse { get; set; }
+    [Parameter] public Func<LocalHttpServiceEndpoint, bool>? Eligible { get; set; }
+    [Parameter] public Func<LocalHttpServiceDiscoveryRequest, Task<bool>>? StartScan { get; set; }
+    [Parameter] public EventCallback OnClosed { get; set; }
+    [Parameter] public Func<Task<bool>>? CheckAccess { get; set; }
+
+    private bool isDisposed, isHttpServicePickerOpen, isDiscoveringHttpServices, validatingCachedHttpServices, loading;
+    private bool includeDockerHttpScan = true, includeLanHttpScan = true, includeTailnetHttpScan;
+    private string? search, httpServiceDiscoveryMessage, scanSummary;
+    private IReadOnlyList<LocalHttpServiceEndpoint> httpServiceSuggestions = [], visible = [];
+    private CancellationTokenSource? refresh;
+
+    private void Filter(ChangeEventArgs args)
+    {
+        search = args.Value?.ToString();
+        ApplyFilter();
+    }
+
+    private void ApplyFilter()
+    {
+        var text = search?.Trim();
+        visible = string.IsNullOrEmpty(text) ? httpServiceSuggestions : httpServiceSuggestions.Where(service =>
+            $"{LocalHttpServiceDiscoveryRanking.PickerLabel(service)} {service.Host} {service.IpAddress} {service.Port} {service.Scope} {service.Scheme}"
+                .Contains(text, StringComparison.OrdinalIgnoreCase)).ToArray();
+    }
+
+    public async Task OpenAsync()
+    {
+        if (isDisposed || isHttpServicePickerOpen) return;
+        search = pagePreviewStatus = scanSummary = httpServiceDiscoveryMessage = null;
+        httpServiceSuggestions = visible = [];
+        pagePreviewProgress = null;
+        isHttpServicePickerOpen = true;
+        await RefreshAsync(scan: false);
+    }
+
+    private Task ScanAsync() => isDiscoveringHttpServices || loading ? Task.CompletedTask : RefreshAsync(scan: true);
+
+    private async Task RefreshAsync(bool scan)
+    {
+        refresh?.Cancel();
+        CancelPagePreviewWarmup();
+        using var current = new CancellationTokenSource();
+        refresh = current;
+        var token = current.Token;
+        loading = !scan;
+        isDiscoveringHttpServices = scan;
+        validatingCachedHttpServices = false;
+        pagePreviewProgress = null;
+        scanSummary = "Starting discovery…";
+        StateHasChanged();
+        try
+        {
+            if (CheckAccess != null && !await CheckAccess()) throw new UnauthorizedAccessException();
+            token.ThrowIfCancellationRequested();
+            if (scan)
+            {
+                var request = new LocalHttpServiceDiscoveryRequest(true, includeLanHttpScan, includeTailnetHttpScan, includeDockerHttpScan);
+                if (StartScan != null)
+                {
+                    if (!await StartScan(request)) throw new UnauthorizedAccessException();
+                }
+                else Coordinator.TryStartScan(request);
+            }
+
+            async Task LoadCache()
+            {
+                var cached = await HttpServiceDiscovery.GetCachedAsync(token);
+                token.ThrowIfCancellationRequested();
+                httpServiceSuggestions = SortHttpServiceSuggestions(cached);
+                ApplyFilter();
+                loading = false;
+            }
+
+            await LoadCache();
+            var status = Coordinator.GetStatus();
+            if (scan || status.IsActive)
+            {
+                httpServiceDiscoveryMessage = "Saved services stay available during the scan.";
+                isDiscoveringHttpServices = true;
+                while (status.IsActive)
+                {
+                    scanSummary = $"Scanning… {status.ProbedCount} of {status.TotalProbeCount} checked, {status.FoundCount} found. You can close this dialog and come back.";
+                    StateHasChanged();
+                    await Task.Delay(1000, token);
+                    var next = Coordinator.GetStatus();
+                    if (next.FoundCount != status.FoundCount || !next.IsActive)
+                    {
+                        if (CheckAccess != null && !await CheckAccess()) throw new UnauthorizedAccessException();
+                        token.ThrowIfCancellationRequested();
+                        await LoadCache();
+                    }
+                    status = next;
+                }
+                httpServiceDiscoveryMessage = status.Error.Length > 0 ? "Scan failed. You can still use saved services." :
+                    $"Scan complete. {httpServiceSuggestions.Count} services available.";
+            }
+            else if (httpServiceSuggestions.Count > 0)
+            {
+                validatingCachedHttpServices = true;
+                httpServiceDiscoveryMessage = "Checking saved services in the background…";
+                StateHasChanged();
+                var available = await HttpServiceDiscovery.ValidateCachedAsync(token);
+                token.ThrowIfCancellationRequested();
+                httpServiceSuggestions = SortHttpServiceSuggestions(available);
+                ApplyFilter();
+                httpServiceDiscoveryMessage = httpServiceSuggestions.Count > 0 ? null : "No reachable services. Select Scan to search again.";
+            }
+            StartPagePreviewWarmup();
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (UnauthorizedAccessException) when (!token.IsCancellationRequested)
+        {
+            httpServiceSuggestions = visible = [];
+            httpServiceDiscoveryMessage = "Access changed. Refresh Web apps to check your connection or sign in.";
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            if (!token.IsCancellationRequested) httpServiceDiscoveryMessage = "Could not refresh services. Try again or select a saved service.";
+        }
+        finally
+        {
+            if (ReferenceEquals(refresh, current))
+            {
+                refresh = null;
+                isDiscoveringHttpServices = validatingCachedHttpServices = loading = false;
+                if (!isDisposed) StateHasChanged();
+            }
+        }
+    }
+
+    private async Task SelectAsync(LocalHttpServiceEndpoint service)
+    {
+        await CloseAsync();
+        await OnUse.InvokeAsync(service);
+    }
+
+    private Task CloseAsync()
+    {
+        Close();
+        return OnClosed.InvokeAsync();
+    }
+
+    private void Close()
+    {
+        isHttpServicePickerOpen = false;
+        refresh?.Cancel();
+        refresh = null;
+        CancelPagePreviewWarmup();
+    }
+
+    public void Dispose() { isDisposed = true; Close(); }
+
+    private bool installingPagePreviews;
+    private string? pagePreviewStatus;
+    private CancellationTokenSource? pagePreviewWarmupCancellation;
+    private LinuxMadeSane.Web.Services.PagePreviewWarmupProgress? pagePreviewProgress;
+    private bool warmingPagePreviews;
+
+    private void StartPagePreviewWarmup()
+    {
+        CancelPagePreviewWarmup();
+        if (isDisposed || !isHttpServicePickerOpen || !PagePreviews.Installed || httpServiceSuggestions.Count == 0) return;
+        var cancellation = new CancellationTokenSource();
+        pagePreviewWarmupCancellation = cancellation;
+        pagePreviewProgress = new(0, httpServiceSuggestions.Count, 0);
+        warmingPagePreviews = true;
+        _ = WarmPagePreviewsAsync(httpServiceSuggestions, cancellation);
+    }
+
+    private async Task WarmPagePreviewsAsync(IReadOnlyList<LocalHttpServiceEndpoint> services, CancellationTokenSource cancellation)
+    {
+        var token = cancellation.Token;
+        var lastUpdate = DateTimeOffset.MinValue;
+        var progress = new Progress<LinuxMadeSane.Web.Services.PagePreviewWarmupProgress>(update =>
+        {
+            _ = InvokeAsync(() =>
+            {
+                if (isDisposed || token.IsCancellationRequested || !ReferenceEquals(pagePreviewWarmupCancellation, cancellation)) return;
+                pagePreviewProgress = update;
+                var now = DateTimeOffset.UtcNow;
+                if (update.Completed == update.Total || now - lastUpdate >= TimeSpan.FromMilliseconds(250))
+                { lastUpdate = now; StateHasChanged(); }
+            });
+        });
+        try
+        {
+            var result = await PagePreviews.WarmAsync(services, progress, token);
+            if (!isDisposed && !token.IsCancellationRequested && ReferenceEquals(pagePreviewWarmupCancellation, cancellation))
+                pagePreviewProgress = result;
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            if (!isDisposed && !token.IsCancellationRequested)
+                pagePreviewStatus = "Some homepage previews could not be prepared. You can keep using this dialog and hover to retry.";
+        }
+        finally
+        {
+            if (ReferenceEquals(pagePreviewWarmupCancellation, cancellation))
+            {
+                pagePreviewWarmupCancellation = null; warmingPagePreviews = false;
+                if (!isDisposed && isHttpServicePickerOpen) await InvokeAsync(StateHasChanged);
+            }
+            cancellation.Dispose();
+        }
+    }
+
+    private void CancelPagePreviewWarmup()
+    {
+        var previous = pagePreviewWarmupCancellation;
+        pagePreviewWarmupCancellation = null;
+        warmingPagePreviews = false;
+        previous?.Cancel();
+    }
+
+    private async Task InstallPagePreviewsAsync()
+    {
+        installingPagePreviews = true;
+        pagePreviewStatus = "Installing Chromium and its system libraries…";
+        await InvokeAsync(StateHasChanged);
+        try { await PagePreviews.InstallAsync(); pagePreviewStatus = "Chromium ready. Preparing homepage previews in the background."; if (!validatingCachedHttpServices) StartPagePreviewWarmup(); }
+        catch (Exception ex) { pagePreviewStatus = ex.Message; }
+        finally { installingPagePreviews = false; }
+    }
+
+    private IReadOnlyList<LocalHttpServiceEndpoint> SortHttpServiceSuggestions(IEnumerable<LocalHttpServiceEndpoint> services) =>
+        services
+            .Where(service => Eligible?.Invoke(service) != false)
+            .Where(service => !LocalHttpServiceDiscoveryRanking.IsHiddenFromPicker(service))
+            .DistinctBy(BuildHttpServiceKey, StringComparer.OrdinalIgnoreCase)
+            .OrderBy(LocalHttpServiceDiscoveryRanking.PresentationRank)
+            .ThenBy(LocalHttpServiceDiscoveryRanking.PickerLabel, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(service => service.Scope switch
+            {
+                "Docker" => 0,
+                "Localhost" => 1,
+                "LAN" => 2,
+                "Tailnet" => 3,
+                _ => 4
+            })
+            .ThenBy(service => service.Host, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(service => service.Port)
+            .ThenBy(service => service.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ? 0 : 1)
+            .ToArray();
+
+    private static string BuildHttpServiceKey(LocalHttpServiceEndpoint service) =>
+        LocalHttpServiceDiscoveryRanking.StableKey(service);
+}

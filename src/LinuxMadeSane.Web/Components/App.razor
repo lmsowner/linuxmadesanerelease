@@ -1,0 +1,94 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+@using LinuxMadeSane.Application.Contracts.EdgeGateway
+@inject HostBranding Branding
+
+@inject LinuxMadeSane.Web.Services.PortalDisplayContext PortalDisplay
+
+<!DOCTYPE html>
+<html lang="en" data-lms-host data-lms-portal-origin="@portalOrigin" data-lms-appearance-scope="@appearanceScope">
+
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <base href="/" />
+    <ResourcePreloader />
+    <HeadOutlet />
+    <script src="@Assets["scripts/theme.js"]"></script>
+    <link rel="stylesheet" href="@Assets["lib/xterm/xterm.css"]" />
+    <link rel="stylesheet" href="@Assets["lib/pdfjs/pdf_viewer.css"]" />
+    <link rel="stylesheet" href="@Assets["styles/theme.css"]" />
+    <link rel="stylesheet" href="@Assets["styles/ui.css"]" />
+    <link rel="stylesheet" href="@Assets["app.css"]" />
+    <link rel="stylesheet" href="@Assets["LinuxMadeSane.Web.styles.css"]" />
+    <link rel="stylesheet" href="@Assets["styles/login-identity.css"]" />
+    <ImportMap />
+    @* Existing Edge Gateways serve /Components/Pages/Login* before authentication.
+       Load the shared control here so it also works in dialogs opened later. *@
+    <script type="module" src="@Assets["Components/Pages/Login/otp-digits.js"]"></script>
+    <link rel="icon" type="image/png" href="@(Branding.Current.LogoUrl ?? EdgeGatewayAuthenticationPaths.Favicon)" />
+    <link rel="apple-touch-icon" sizes="180x180" href="@(Branding.Current.LogoUrl ?? EdgeGatewayAuthenticationPaths.LoginLogo)" />
+</head>
+
+<body data-login-design="@(Branding.Current.Style == "classic" ? null : Branding.Current.Style)" style="@AccentStyle">
+    @if (HttpContext?.User.Identity?.IsAuthenticated == true)
+    {
+        <script defer src="@Assets["scripts/session-activity.js"]"
+                data-user-navigation="@(HttpContext.Request.Headers["Sec-Fetch-User"] == "?1" && HttpContext.Request.Headers["Sec-Fetch-Site"].ToString() is "none" or "same-origin" ? "true" : "false")"></script>
+    }
+    <Routes />
+    <ReconnectModal />
+    <script src="@Assets["lib/xterm/xterm.js"]"></script>
+    <script src="@Assets["lib/xterm-addon-fit/xterm-addon-fit.js"]"></script>
+    <script src="@Assets["lib/xterm-addon-web-links/xterm-addon-web-links.js"]"></script>
+    <script src="@Assets["lib/pdfjs/pdf.min.js"]"></script>
+    <script src="@Assets["lib/pdfjs/pdf_viewer.js"]"></script>
+    <script src="@Assets["lib/utif/UTIF.js"]"></script>
+    <script src="@Assets["scripts/clipboard.js"]"></script>
+    <script src="@Assets["scripts/terminal.js"]"></script>
+    @if (HttpContext?.Request.Path.StartsWithSegments("/hosts") == true &&
+         HttpContext.Request.Path.Value?.TrimEnd('/').EndsWith("/connect", StringComparison.OrdinalIgnoreCase) == true)
+    {
+        <script src="@Assets["scripts/host-connect.js"]"></script>
+    }
+    <script src="@Assets["scripts/file-browser.js"]"></script>
+    <script src="@Assets["scripts/file-preview.js"]"></script>
+    <script src="@Assets["scripts/document-thumbnails.js"]"></script>
+    <script src="@Assets["scripts/passkeys.js"]"></script>
+    @* Service previews are only used inside LMS. The sign-in gateway protects their script. *@
+    @if (HttpContext is null || !Program.IsAuthenticationEntryPath(HttpContext.Request.Path))
+    {
+        <script src="@Assets["scripts/edge-service-stamps.js"]"></script>
+    }
+    <script src="@Assets["scripts/on-demand-apps.js"]"></script>
+    <script src="@Assets["scripts/provider-navigation.js"]"></script>
+    <script src="@Assets["scripts/icon-tooltips.js"]"></script>
+    <script src="@Assets["scripts/error-recovery.js"]"></script>
+    <script type="module" src="@Assets["Components/Pages/Login.razor.js"]"></script>
+    <script src="@Assets["_framework/blazor.web.js"]"></script>
+</body>
+
+</html>
+
+@code {
+    private string? AccentStyle
+    {
+        get
+        {
+            var brand = Branding.Current;
+            if (brand.Style == "classic") return null;
+            var rgb = Convert.FromHexString(brand.Accent[1..]);
+            return $"--identity-accent:{brand.Accent};--color-accent-rgb:{rgb[0]}, {rgb[1]}, {rgb[2]}";
+        }
+    }
+    private string? portalOrigin;
+    private string? appearanceScope;
+
+    protected override async Task OnInitializedAsync()
+    {
+        portalOrigin = await PortalDisplay.GetOriginAsync(HttpContext);
+        appearanceScope = LinuxMadeSane.Web.Services.PortalDisplayContext.AppearanceScope(HttpContext, portalOrigin);
+    }
+
+    [CascadingParameter] private HttpContext? HttpContext { get; set; }
+}

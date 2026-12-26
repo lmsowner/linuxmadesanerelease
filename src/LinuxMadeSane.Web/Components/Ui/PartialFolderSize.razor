@@ -1,0 +1,22 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+
+@using LinuxMadeSane.Web.Services
+
+<span class="partial-folder-size" @onclick:stopPropagation="true" @onpointerdown:stopPropagation="true"
+      @ondblclick:stopPropagation="true">
+    <span title="@Explanation" aria-label="@Explanation" tabindex="0">
+        <UiPill Tone="UiPillTone.Warning">@Label</UiPill>
+    </span>
+    <UiIconButton Label="Retry folder size" Title="@($"Retry folder size. {Explanation}")"
+                  Glyph="UiIconGlyph.Refresh" Variant="UiButtonVariant.Toolbar"
+                  Disabled="@Disabled" OnClick="@Retry" />
+</span>
+
+@code {
+    [Parameter, EditorRequired] public FolderSizeResult Result { get; set; } = default!;
+    [Parameter] public bool Disabled { get; set; }
+    [Parameter] public EventCallback Retry { get; set; }
+    private string Label => Result.Bytes > 0 ? $"{SystemInfoValueFormatter.FormatDriveSize(Result.Bytes)} · Partial" : "Incomplete";
+    private string Explanation => $"{Result.Summary}. {Result.Problem?.Description}";
+}

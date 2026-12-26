@@ -1,0 +1,54 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+
+@using LinuxMadeSane.Application.Interfaces
+
+@if (choices.Count == 0)
+{
+    <p class="meta-text">No @(Relay ? "relays" : "resolvers") match the current filters. Check Resolver filters and cache.</p>
+    @if (Value.Length > 0)
+    {
+        <p class="meta-text"><strong>Selected</strong> · @Value</p>
+    }
+}
+else
+{
+    <UiMultiSelect InlineResults="true" MaxResults="@choices.Count" Label="@(Relay ? "Public relays" : "Resolvers")"
+                   Items="@choices" Value="@Value" ValueChanged="@ValueChanged" EmptyText="No providers match your search."
+                   Placeholder="Search by provider, location or IP version">
+        <OptionTemplate Context="item">
+            <span class="provider-row" title="@item.SearchText">
+                <strong class="provider-name">@item.Title</strong>
+                <span class="provider-detail">@item.Subtitle</span>
+                <span class="provider-family">@(ipv6.Contains(item.Key) ? "IPv6" : "IPv4")</span>
+            </span>
+        </OptionTemplate>
+    </UiMultiSelect>
+}
+<div class="provider-summary">
+    <span class="meta-text">@choices.Count available · @(Value.Length == 0 ? "Automatic selection" : $"{Value.Split(',').Length} selected")</span>
+    @if (Value.Length > 0)
+    {
+        <UiCommandButton Label="Use automatic" Glyph="UiIconGlyph.Clear" OnClick="Clear" />
+    }
+</div>
+
+@code {
+    [Parameter] public bool Relay { get; set; }
+    [Parameter, EditorRequired] public IEnumerable<DnsCryptProvider> Providers { get; set; } = [];
+    [Parameter] public string Value { get; set; } = "";
+    [Parameter] public EventCallback<string> ValueChanged { get; set; }
+    private IReadOnlyList<UiIdentityTokenPickerItem> choices = [];
+    private readonly HashSet<string> ipv6 = [];
+    protected override void OnParametersSet()
+    {
+        ipv6.Clear();
+        choices = Providers.Where(p => p.IsRelay == Relay).Select(p =>
+        {
+            if (p.IPv6) ipv6.Add(p.Name);
+            var details = p.Description?.Split('\n', 2)[0].Trim();
+            return new UiIdentityTokenPickerItem(p.Name, p.Name, details, (p.IPv6 ? "IPv6 · " : "IPv4 · ") + p.Description);
+        }).ToArray();
+    }
+    private Task Clear() => ValueChanged.InvokeAsync("");
+}

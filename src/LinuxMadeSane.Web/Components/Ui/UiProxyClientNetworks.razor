@@ -1,0 +1,30 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+
+<div class="proxy-networks">
+    <UiTextField Label="Allowed client IPs or networks" aria-label="Allowed client IPs or networks"
+                 @bind-Value="Selection.Sources" @bind-Value:after="Manual" Placeholder="Comma-separated IPs or CIDRs" />
+    <UiSelectField TValue="string" Label="Add a local network" aria-label="Add a local network"
+                   Value="@string.Empty" ValueChanged="Selection.AddNetwork" @key="Selection.Sources">
+        <option value="">Choose a network</option>
+        @foreach (var n in Selection.ClientNetworks.Where(n => !Selection.Clients.Contains(n.Network)))
+        {
+            <option value="@n.Network">@n.Name · @n.Network</option>
+        }
+    </UiSelectField>
+</div>
+@if (!Selection.Wildcard)
+{
+    <UiSwitchField Label="Match selected private networks" Value="@Selection.Match" ValueChanged="Selection.SetMatching" />
+}
+<p class="meta-text">All listeners share this list. Editing it switches to manual access.
+    @if (Selection.Match && (Selection.Sources.Contains("100.64.0.0/10") || Selection.Sources.Contains("fd7a:115c:a1e0::/48")))
+    {
+        <span>Tailscale uses its full address range. Narrow it to specific peers if needed.</span>
+    }
+</p>
+
+@code {
+    [Parameter, EditorRequired] public ProxyClientSelection Selection { get; set; } = default!;
+    private void Manual() => Selection.SetMatching(false);
+}

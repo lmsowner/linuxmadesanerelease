@@ -1,0 +1,307 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+
+@* Copyright (c) 2026 LMS Developer. See LICENSE. *@
+@using LinuxMadeSane.Web.NativeWorkspace
+<link rel="stylesheet" href="/styles/application-workspace.css" />
+@if (Model.Web.Apps.Length > 0)
+{
+    <link rel="stylesheet" href="/styles/workspace-web-apps.css?v=7" />
+}
+<div class="page-tab-panel native-content" data-view="@(Manage ? "manage" : "apps")">
+<nav class="toolbar-row native-windows" aria-label="Open windows" hidden>
+    <strong>Open windows</strong>
+    <div class="toolbar-row" data-open-windows></div>
+</nav>
+<div class="native-notice"><span id="status" role="status"></span>
+    <UiButton id="refresh" hidden Href="@(Manage ? Root+"?manage" : Root)" Variant="UiButtonVariant.Secondary">Refresh applications</UiButton>
+</div>
+@foreach (var host in Hosts.Where(h => Manage || h.Apps.Any(a => a.Published != null)))
+{
+    // Resolve only the explicitly paired desktop in this owner's authorised RDP list.
+    var desktop = Desktops.FirstOrDefault(d => d.Id == host.Desktop);
+    var linked = desktop != null || host.SharedResume;
+    var resume = CanResume(host);
+    <div class="native-recovery" data-recovery="@host.Id" data-app-resume="@(host.SharedResume ? "yes" : "no")" hidden="@(host.State == "Ready")">
+        <UiPanel Class="native-fields">
+            <div class="native-recovery-info" role="status">
+                <strong>@host.Machine · <span data-session-state>@(resume ? "Ready to resume" : host.State)</span></strong>
+                <p class="meta-text" data-session-hint
+                   data-disconnected="@SessionHint("Disconnected", linked)"
+                   data-offline="@SessionHint("Offline", linked)"
+                   data-locked="@SessionHint("Locked", linked)"
+                   data-unavailable="@SessionHint("Unavailable", linked)">@SessionHint(host.State, linked)</p>
+            </div>
+            @if (desktop != null)
+            {
+                <form method="post" action="/application-workspace/action" data-resume hidden="@(!resume)">
+                    <AntiforgeryToken />
+                    <input type="hidden" name="host" value="@host.Id" />
+                    <input type="hidden" name="manage" value="@(Manage ? "true" : "false")" />
+                    <UiButton Type="submit" name="op" value="resume">Resume apps</UiButton>
+                </form>
+                <UiButton hidden="@resume" Href="@($"/remote-desktop/launch/{desktop.Id}")" Target="_blank" Rel="noopener" data-reconnect="true"
+                          Title="@($"Open the linked Remote Desktop for {host.Machine}")">Reconnect desktop</UiButton>
+            }
+            else if (!host.Shared)
+            {
+                <UiButton Href="/hosts" Target="_blank" Rel="noopener" Variant="UiButtonVariant.Secondary">Open Hosts</UiButton>
+            }
+        </UiPanel>
+    </div>
+}
+@if (Manage)
+{
+    if (Model.AddHost)
+    {
+        <UiPanel Class="native-pair">
+            <h2 class="inventory-section-heading">Add Windows host</h2>
+            @if (Model.WindowsClient is { } download)
+            {
+                <p class="meta-text">On the Windows PC, <a href="@download" download>download the Windows x64 client</a>, extract the ZIP and run <strong>LMS-Workspace.exe</strong>. Enter the code only when pairing a new host.</p>
+            }
+            else
+            {
+                <p class="meta-text">Run Start-Workspace.cmd on the Windows PC and paste the pairing code into the client.</p>
+            }
+            <form action="/application-workspace/pair" method="post" id="pair" class="native-fields">
+                <AntiforgeryToken />
+                <UiSelectField TValue="string" Label="Existing remote desktop" aria-label="Existing remote desktop" name="desktop" Compact="true">
+                    <option value="">New Windows host</option>
+                    @foreach (var d in Desktops)
+                    {
+                        <option value="@d.Id">@d.Name · @d.Hostname</option>
+                    }
+                </UiSelectField>
+                <UiButton Type="submit">Create pairing code</UiButton>
+            </form>
+            <p role="status" id="pair-state"></p>
+            <div id="invitation" hidden>
+                <div class="native-fields">
+                    <UiTextField id="code" Label="Pairing code · valid for five minutes" aria-label="Pairing code" @bind-Value="code" readonly Compact="true" />
+                    <UiButton id="copy" Type="button" Variant="UiButtonVariant.Secondary">Copy code</UiButton>
+                </div>
+                <p id="peer" class="meta-text"></p>
+            </div>
+        </UiPanel>
+    }
+    if (Candidates.Length > 0)
+    {
+        <UiPanel Class="native-pair" id="pending">
+            @foreach (var candidate in Candidates)
+            {
+                <form class="toolbar-row" method="post" action="/application-workspace/action">
+                    <AntiforgeryToken />
+                    <input type="hidden" name="host" value="@candidate.Id" />
+                    <input type="hidden" name="item" value="@candidate.Fingerprint" />
+                    <strong>@candidate.Machine</strong><code>@candidate.Fingerprint</code>
+                    <UiButton Type="submit" name="op" value="approve">Approve matching fingerprint</UiButton>
+                </form>
+            }
+        </UiPanel>
+    }
+    foreach (var h in Hosts)
+    {
+        if (h.Shared)
+        {
+            <UiPanel Class="native-host" data-host="@h.Id" data-published="@h.Apps.Length">
+                <header class="table-header">
+                    <div>
+                        <h2 class="inventory-section-heading">@h.Machine</h2>
+                        <small>Paired · @h.Apps.Length @(h.Apps.Length == 1 ? "published app" : "published apps")</small>
+                    </div>
+                    <strong data-state>@(CanResume(h) ? "Ready to resume" : h.State)</strong>
+                    <UiButton Href="@Root">View applications</UiButton>
+                </header>
+                <p data-error role="status"></p>
+            </UiPanel>
+            continue;
+        }
+        <UiPanel Class="native-host" data-host="@h.Id"><header class="table-header">
+        <div><h2 class="inventory-section-heading">@h.Machine</h2><small>@h.Fingerprint</small>
+        @if(Desktops.FirstOrDefault(d=>d.Id==h.Desktop) is {} linked){<p>Linked desktop · @linked.Name · @linked.Hostname</p>}</div>
+        <small data-client-build hidden="@(h.ClientBuild==0)">Client @h.ClientBuild@(h.PendingBuild>0 ? $" · Update {h.PendingBuild} ready. Installs when viewers close." : "")</small>
+        <strong data-state>@(CanResume(h) ? "Ready to resume" : h.State)</strong>
+        <form action="/application-workspace/action" method="post" data-revoke><AntiforgeryToken />
+        <input type="hidden" name="host" value="@h.Id" /><UiButton Type="submit" name="op" value="revoke" Variant="UiButtonVariant.Secondary">Revoke host</UiButton></form>
+        </header><p data-error role="status">@h.Error</p>
+        @Catalogue(h, true)
+        </UiPanel>
+    }
+    if (Hosts.Length == 0 && Candidates.Length == 0 && !Model.AddHost)
+    {
+        <UiPanel Class="native-empty">
+            <h2 class="inventory-section-heading">No hosts to display</h2>
+            <p class="meta-text">Use Add Windows host to connect a new PC. For a PC already paired, publish apps from the LMS session that paired it.</p>
+        </UiPanel>
+    }
+}else{
+@if (Model.Web.Error != null) { <p class="callout" role="status">@Model.Web.Error</p> }
+@if (Model.Web.Apps.Length == 0 && !Hosts.Any(h=>h.Apps.Any(t=>t.Published!=null)))
+{
+    <UiPanel Class="native-empty">
+        <h2 class="inventory-section-heading">No published applications</h2>
+        <p class="meta-text">Publish a web app from your network or a Windows application from a paired host.</p>
+        <UiButton Href="/application-workspace?web">Web apps</UiButton>
+        <UiButton Href="/application-workspace?manage">Manage hosts</UiButton>
+    </UiPanel>
+}
+else
+{
+    <UiPanel Class="workspace-controls native-fields">
+        <UiTextField id="workspace-search" Label="Search" aria-label="Search applications" Type="search" Placeholder="Applications and hosts" @bind-Value="query" Compact="true" />
+        <UiSelectField TValue="string" id="workspace-filter" Label="Show" aria-label="Show applications" Value="@("all")" Compact="true">
+            <option value="all">All applications</option><option value="fav">Favourites</option><option value="recent">Recently opened</option>
+        </UiSelectField>
+        <details>
+            <summary>Display options</summary>
+            <UiSelectField TValue="string" id="codec" aria-label="Encoder" Value="@("stock")" Compact="true">
+                <option value="stock">Stock x264</option><option value="patched">Patched x264</option><option value="png">Lossless PNG</option>
+            </UiSelectField>
+        </details>
+    </UiPanel>
+}
+<div class="native-tiles">
+@foreach (var application in Model.Web.Apps)
+{
+    <UiPanel TagName="article" Class="native-tile" data-search="@($"Web app {application.Name}")" data-fav="no" data-opened="0">
+        <div class="toolbar-row">
+            <UiIcon Name="UiIconName.Services" />
+            <small>@if (!Model.Web.CanPublish)
+            {
+                <span>@(application.OpeningKey == null ? "Compatibility Mode" : "Browser Mode") · </span>
+            }
+            @application.Policy</small>
+        </div>
+        <h2 class="inventory-section-heading">@application.Name</h2>
+        @if (Model.Web.CanPublish)
+        {
+            <WebAppMode Id="@application.Id" Name="@application.Name" BrowserKey="@application.OpeningKey" />
+        }
+        @if (application.OpeningKey == null && !Model.Web.Installed)
+        {
+            <UiButton Href="/application-workspace?web" data-web-install>Set up web apps</UiButton>
+        }
+        else if (application.AcceptsSession(Context.User))
+        {
+            <form action="@($"{Root}/web/{application.Id}/open")" method="post" target="_blank" rel="noopener"
+                  data-web-open="@(application.OpeningMode)" data-size-key="@Endpoints.WebWindowSizeKey(Context, application.Id)">
+                <AntiforgeryToken />
+                <input type="hidden" name="opening" value="@(application.OpeningMode)" />
+                <UiButton Type="submit" Title="@(application.OpeningKey == null ? $"Open {application.Name} in a private Workspace window" : application.Browser is { } route ? $"Open {application.Name} at {route.Host}" : $"Open {application.Name} through LMS in a new tab")">Open</UiButton>
+            </form>
+        }
+        else
+        {
+            <UiButton Href="/login?returnUrl=%2Fapplication-workspace">Sign in · @application.Policy</UiButton>
+        }
+    </UiPanel>
+}
+@foreach(var h in Hosts){
+ @foreach(var t in h.Apps.Where(x=>x.Published!=null)){
+    var p=t.Published!;
+    <UiPanel TagName="article" Class="native-tile" data-host="@h.Id" data-shared="@(h.Shared ? t.App.Id : null)" data-search="@($"{h.Machine} {t.App.Name}")" data-fav="@(p.Favourite?"yes":"no")" data-opened="@p.Opened">
+    <div class="toolbar-row">@Icon(t)<small>@h.Machine · <span data-state>@(CanResume(h) ? "Ready to resume" : h.State)</span></small></div>
+    <h2 class="inventory-section-heading">@t.App.Name</h2>
+    <p data-error role="status">@h.Error</p>
+    <div class="toolbar-row">
+    <form class="toolbar-row" action="/application-workspace/action" target="_blank" rel="noopener" method="post"><AntiforgeryToken />
+    <input type="hidden" name="host" value="@h.Id"/><input type="hidden" name="item" value="@t.App.Id"/>
+    <input type="hidden" name="codec" value="stock"/>
+    <UiButton Type="submit" name="op" value="open" Disabled="@(!CanResume(h) && (h.State!="Ready"||t.App.Kind=="Unavailable"))">@(CanResume(h)?"Open":t.App.Running?"Reconnect":"Launch")</UiButton>
+    @if (!h.Shared)
+    {
+    <div data-elevation hidden="@(!t.App.CanElevate || t.App.Running || h.State!="Ready")" title="Windows may ask for approval on the PC or in Remote Desktop.">
+        <UiCheckboxField Name="asAdmin" Label="Run as administrator" Compact="true" />
+    </div>
+    }
+    </form>
+    @if (!h.Shared)
+    {
+    <form data-force-close hidden="@(h.State!="Ready" || !t.App.Running || t.App.CloseKey==null)" action="/application-workspace/action" method="post"><AntiforgeryToken />
+    <input type="hidden" name="host" value="@h.Id"/><input type="hidden" name="item" value="@t.App.Id"/>
+    <input type="hidden" name="instance" value="@t.App.CloseKey"/>
+    <UiButton Type="submit" name="op" value="force-close" Variant="UiButtonVariant.Secondary">Force close</UiButton>
+    </form>
+    <form action="/application-workspace/action" method="post"><AntiforgeryToken />
+    <input type="hidden" name="host" value="@h.Id"/><input type="hidden" name="item" value="@t.App.Id"/>
+    <UiButton Type="submit" name="op" value="favourite" Variant="UiButtonVariant.Secondary">@(p.Favourite?"Remove favourite":"Favourite")</UiButton></form>
+    }
+    else
+    {
+        <small>Published app</small>
+    }
+    </div></UiPanel>
+ }
+}
+</div><p id="workspace-empty" hidden>No matching applications.</p>
+@foreach (var h in Hosts.Where(h=>!h.Shared && h.State=="Ready" && (!h.Inventory || h.Apps.Any(t=>t.Published==null))))
+{
+    <UiPanel Class="native-discovery">
+        @Catalogue(h, false)
+    </UiPanel>
+}
+}
+</div>
+<script src="/scripts/consumer-workspace.js"></script>
+<script src="/scripts/application-windows.js?v=2"></script>
+<script src="/scripts/application-workspace.js?v=9"></script>
+@if (Model.Web.Apps.Length > 0)
+{
+    <script src="/scripts/workspace-web-apps.js?v=8"></script>
+}
+@code{
+    [CascadingParameter] private HttpContext Context { get; set; } = default!;
+    private bool CanResume(HostCard host) => host.State=="Disconnected" && (host.SharedResume || Desktops.Any(d=>d.Id==host.Desktop));
+    private static string SessionHint(string state, bool linked) => state switch
+    {
+        "Disconnected" when linked => "Open an app to resume your Windows session automatically.",
+        "Disconnected" => "Reconnect the Windows session from Hosts or sign in on the PC. Keep the session open.",
+        "Offline" => "Start the Workspace client on the PC using the paired Windows account.",
+        "Locked" => "Unlock the paired Windows session to use these applications.",
+        _ => "Check the Windows session and the Workspace client on the PC."
+    };
+    const string Root="/application-workspace";
+    [Parameter, EditorRequired] public LauncherData Model {get;set;} = default!;
+    private bool Manage => Model.Manage;
+    private HostCard[] Hosts => Model.Hosts;
+    private Candidate[] Candidates => Model.Candidates;
+    private DesktopChoice[] Desktops => Model.Desktops;
+    private string? query, code;
+    RenderFragment Catalogue(HostCard h, bool manage) => @<details open class="native-list">
+        <summary><strong>@(manage ? "Applications" : "Discovered on " + h.Machine)</strong> · @h.Apps.Count(t=>t.App.Kind!="Unavailable") found · @h.Apps.Count(t=>t.Published!=null) published</summary>
+        <p class="meta-text">Everyone with access to this CE Workspace can open published apps. They run in the paired Windows session and can access its files.</p>
+        @if (h.State=="Ready" && !h.Inventory)
+        {
+            <p class="meta-text">This client lists approved applications only. Update the Windows client on @h.Machine to see the full catalogue.</p>
+        }
+        @if(h.Apps.Any(t=>t.App.Restriction!=null))
+        {
+            <p class="meta-text">To allow an application, run <strong>Configure-applications.cmd</strong> on @h.Machine. For an app marked “Open on PC”, open it there first and select its running window.</p>
+        }
+        @if (h.Apps.Any(t=>manage || t.Published==null))
+        {
+            <UiTextField Label="Find an application" aria-label="@("Find an application on "+h.Machine)" Type="search" data-discovery="true" @bind-Value="query" Placeholder="Search this host" Compact="true" />
+            @foreach (var tile in h.Apps.Where(t=>manage || t.Published==null))
+            {
+                <div class="native-row">
+                    @Icon(tile)<span>@tile.App.Name <small>@tile.App.Kind @(tile.App.Running?"· Running":"")</small></span>
+                    @if(tile.App.Restriction is {} why)
+                    {
+                        <small class="native-restriction">@why</small>
+                    }
+                    else
+                    {
+                        <form action="/application-workspace/action" method="post"><AntiforgeryToken />
+                            <input type="hidden" name="host" value="@h.Id"/><input type="hidden" name="item" value="@tile.App.Id"/>
+                            <UiButton Type="submit" name="op" value="@(tile.Published==null?"publish":"unpublish")" Variant="UiButtonVariant.Secondary"
+                                Disabled="@(tile.Published==null && h.State!="Ready")">@(tile.Published==null?"Publish":"Unpublish")</UiButton>
+                        </form>
+                    }
+                </div>
+            }
+            <p class="meta-text" data-no-results hidden>No matching applications on @h.Machine.</p>
+        }
+    </details>;
+    RenderFragment Icon(Tile t)=>@<span class="native-icon">@if(t.App.Icon!=null){<img alt="" width="32" height="32" src="@("data:image/png;base64,"+t.App.Icon)"/>}else{<UiIcon Name="UiIconName.Services"/>}</span>;
+}

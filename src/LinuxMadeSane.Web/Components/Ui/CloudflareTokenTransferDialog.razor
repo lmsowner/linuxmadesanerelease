@@ -1,0 +1,127 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+
+@implements IDisposable
+@inject CloudflareTokenTransfer Transfer
+
+<UiModal IsOpen="true" Title="Share saved Cloudflare token" OnClose="CloseAsync">
+    <HeaderActions>
+        <UiIconButton Label="Refresh server status" Glyph="UiIconGlyph.Refresh" Disabled="@(busy || checking)" OnClick="RefreshAsync" />
+    </HeaderActions>
+    <ChildContent>
+        <div class="stack-tight">
+            <UiSelectField TValue="string" Label="Destination LMS server" Compact="true"
+                           Helper="@(Current is { } chosen ? $"{chosen.Hostname} · SSH port {chosen.Port}" : null)"
+                           @bind-Value="selected" @bind-Value:after="ResetSelection" Disabled="@(busy || destinations.Length == 0)">
+                <option value="">Select a registered server</option>
+                @foreach (var host in destinations)
+                {
+                    <option @key="host.Id" value="@host.Id">@host.Name — @Describe(statuses.GetValueOrDefault(host.Id)) (@host.Hostname, port @host.Port)</option>
+                }
+            </UiSelectField>
+            @if (!sent && Current is { } target && Status is { RequiresConfirmation: true } status)
+            {
+                <div class="callout warning" role="alert">
+                    <strong>@Warning(target.Name, status)</strong>
+                    If the new token lacks access to the same zones, DNS records or tunnels, existing Edge Gateway services may stop working.
+                </div>
+                <UiCheckboxField @key="target.Id" Compact="true" Disabled="@busy" @bind-Value="confirmed"
+                                 Label="@($"I understand the risk and want to share with {target.Name}.")" />
+            }
+            else if (Status is { RequiresConfirmation: false })
+            {
+                <p class="meta-text">No saved token or Edge Gateway configuration was found on @Current?.Name.</p>
+            }
+            <div role="status" aria-live="polite" class="meta-text">
+                @if (message.Length > 0) { @message }
+                else if (checking) { <text>Checking servers… @statuses.Count of @destinations.Length checked</text> }
+            </div>
+        </div>
+    </ChildContent>
+    <Footer>
+        <UiCommandButton Label="Close" Disabled="@busy" OnClick="CloseAsync" />
+        <UiCommandButton Label="@(Status?.HasToken == true && !sent ? "Replace saved token" : "Share saved token")"
+                         Glyph="UiIconGlyph.Key" Variant="UiButtonVariant.Primary" Disabled="@(!CanShare)" OnClick="ShareAsync" />
+    </Footer>
+</UiModal>
+
+@code {
+    [Parameter] public EventCallback OnClose { get; set; }
+    private readonly CancellationTokenSource lifetime = new();
+    private readonly Dictionary<Guid, CloudflareDestinationStatus> statuses = [];
+    private CloudflareTokenDestination[] destinations = [];
+    private string selected = "", message = "";
+    private bool busy, checking, sent, confirmed;
+    private CloudflareTokenDestination? Current => destinations.FirstOrDefault(h => h.Id.ToString() == selected);
+    private CloudflareDestinationStatus? Status => Current is { } host ? statuses.GetValueOrDefault(host.Id) : null;
+    private bool CanShare => !busy && !sent && Status is { } status && (!status.RequiresConfirmation || confirmed);
+
+    private static string Describe(CloudflareDestinationStatus? status) => status switch
+    {
+        null => "Checking…",
+        (true, true) => "Token saved · Gateway configured",
+        (true, false) => "Token saved · No gateway",
+        (false, true) => "No token · Gateway configured",
+        (false, false) => "No token · No gateway",
+        (null, true) => "Token unknown · Gateway configured",
+        _ => "Status unknown"
+    };
+
+    private static string Warning(string name, CloudflareDestinationStatus status) => status.HasToken switch
+    {
+        true => $"This will replace the saved Cloudflare token on {name}.",
+        false => $"{name} has Edge Gateway settings but no saved token.",
+        _ => $"LMS couldn’t verify the token on {name}. Sharing may replace an existing token."
+    };
+
+    protected override Task OnInitializedAsync() => RefreshAsync();
+
+    private async Task RefreshAsync()
+    {
+        if (busy || checking) return;
+        checking = true;
+        ResetSelection();
+        statuses.Clear();
+        var token = lifetime.Token;
+        try
+        {
+            await Transfer.LoadAsync(hosts =>
+            {
+                destinations = hosts;
+                if (Current is null) selected = "";
+                message = destinations.Length == 0 ? "No remote LMS servers are registered on this host." : "";
+                StateHasChanged();
+            }, (id, status) =>
+            {
+                statuses[id] = status;
+                StateHasChanged();
+            }, token);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (UnauthorizedAccessException) { message = "Sign in as an LMS administrator to share a token."; }
+        catch (Exception) { message = "Could not load registered LMS servers. Refresh to try again."; }
+        finally { checking = false; }
+    }
+
+    private void ResetSelection() { message = ""; sent = confirmed = false; }
+
+    private async Task ShareAsync()
+    {
+        if (!CanShare || Current is not { } host || Status is not { } status) return;
+        busy = true;
+        message = $"Checking {host.Name} and sharing the saved token…";
+        try
+        {
+            var result = await Transfer.ShareAsync(host, status, confirmed, lifetime.Token);
+            if (result.CurrentStatus is { } latest) statuses[host.Id] = latest;
+            message = result.Message;
+            sent = result.Confirmed;
+        }
+        catch (UnauthorizedAccessException) { message = "Administrator access is required."; }
+        catch (Exception) { message = $"Could not confirm the transfer to {host.Name}. Check the saved token, server registration and SSH login."; }
+        finally { busy = confirmed = false; }
+    }
+
+    private Task CloseAsync() => busy ? Task.CompletedTask : OnClose.InvokeAsync();
+    public void Dispose() { lifetime.Cancel(); lifetime.Dispose(); }
+}

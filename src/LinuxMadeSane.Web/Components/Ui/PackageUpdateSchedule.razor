@@ -1,0 +1,219 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+@using System.ComponentModel.DataAnnotations
+@using System.Globalization
+@using LinuxMadeSane.Application.Contracts.Scheduling
+@using LinuxMadeSane.Application.Contracts.Updates
+@using LinuxMadeSane.Application.Interfaces
+@using LinuxMadeSane.Application.Services
+@using LinuxMadeSane.Core.Enums
+@inject IHostSystemUpdateService Updates
+@inject ILogger<PackageUpdateSchedule> Logger
+
+<UiPanel aria-label="Scheduled package updates">
+    <div class="schedule-heading">
+        <h2>Scheduled package updates</h2>
+        @if (saved is not null)
+        {
+            var enabled = saved.Enabled && saved.ApplyPackageUpdates;
+            <UiPill Tone="@(enabled ? UiPillTone.Success : UiPillTone.Neutral)">@(enabled ? "Enabled" : "Off")</UiPill>
+        }
+        <span class="scheduler-link"><UiCommandButton Href="/system/scheduling" HideIcon="true" Label="Open Scheduler" /></span>
+    </div>
+    @if (saved is null)
+    {
+        @if (error is null)
+        {
+            <p class="meta-text" role="status">Loading schedule…</p>
+        }
+        else
+        {
+            <p class="callout warning" role="alert">@error</p>
+            <UiCommandButton Label="Retry" Glyph="UiIconGlyph.Refresh" OnClick="LoadAsync" />
+        }
+    }
+    else
+    {
+        <div class="schedule-layout">
+            <div class="timing">
+                <div class="fields">
+                    <UiComboboxField TValue="ScheduledTaskScheduleMode" Label="Repeat" Compact="true" Disabled="saving"
+                                     @bind-Value="editor.ScheduleMode" @bind-Value:after="Changed">
+                        <option value="@ScheduledTaskScheduleMode.Hourly">Hourly</option>
+                        <option value="@ScheduledTaskScheduleMode.Daily">Daily</option>
+                        <option value="@ScheduledTaskScheduleMode.Weekly">Weekly</option>
+                        <option value="@ScheduledTaskScheduleMode.Monthly">Monthly</option>
+                        <option value="@ScheduledTaskScheduleMode.CustomCron">Custom cron</option>
+                    </UiComboboxField>
+                    @if (editor.ScheduleMode == ScheduledTaskScheduleMode.CustomCron)
+                    {
+                        <UiTextField Label="Cron expression" Compact="true" Placeholder="15 2 * * 1-5" Disabled="saving"
+                                     @bind-Value="editor.CustomCronExpression" @bind-Value:after="Changed" maxlength="128" />
+                    }
+                    else if (editor.ScheduleMode == ScheduledTaskScheduleMode.Hourly)
+                    {
+                        <UiNumberField TValue="int?" Label="Minutes past the hour" Compact="true" Disabled="saving"
+                                       @bind-Value="editor.Minute" @bind-Value:after="Changed" min="0" max="59" />
+                    }
+                    else
+                    {
+                        <UiTextField Type="time" Label="Time on server" Compact="true" Disabled="saving"
+                                     @bind-Value="time" @bind-Value:after="Changed" />
+                    }
+                    @if (editor.ScheduleMode == ScheduledTaskScheduleMode.Monthly)
+                    {
+                        <UiNumberField TValue="int?" Label="Day of month" Compact="true" Disabled="saving"
+                                       @bind-Value="editor.DayOfMonth" @bind-Value:after="Changed" min="1" max="31" />
+                    }
+                </div>
+                @if (editor.ScheduleMode == ScheduledTaskScheduleMode.Weekly)
+                {
+                    <div class="weekdays" role="group" aria-label="Days of the week">
+                        @foreach (var day in Weekdays)
+                        {
+                            <UiCheckboxField Compact="true" Label="@day.Label" Disabled="saving" Value="days.Contains(day.Number)"
+                                             ValueChanged="value => ToggleDay(day.Number, value)" />
+                        }
+                    </div>
+                }
+                @if (editor.ScheduleMode == ScheduledTaskScheduleMode.CustomCron)
+                {
+                    <span class="meta-text">Minute · Hour · Day of month · Month · Day of week</span>
+                }
+                @if (validation is not null)
+                {
+                    <span class="meta-text" role="alert">@validation</span>
+                }
+                else
+                {
+                    <div class="preview" aria-live="polite">
+                        <code>@preview?.CronExpression</code>
+                        <span class="meta-text">@(editor.IsEnabled ? "Next run" : "If enabled") · @nextRun</span>
+                    </div>
+                }
+            </div>
+            <div class="options">
+                <UiCheckboxField Label="Enable scheduled updates" Helper="Apply packages on this schedule."
+                                 @bind-Value="editor.IsEnabled" @bind-Value:after="Changed" Disabled="saving" />
+                <UiCheckboxField Label="Reboot if required" Helper="Only after a successful update."
+                                 @bind-Value="reboot" @bind-Value:after="Changed" Disabled="saving" />
+                <UiCheckboxField Label="Security packages only" Helper="Skip other package updates."
+                                 Value="security" ValueChanged="SetSecurity" Disabled="saving" />
+                <UiCheckboxField Label="Use dist-upgrade" Helper="Allow dependency changes and removals."
+                                 Value="dist" ValueChanged="SetDist" Disabled="saving" />
+            </div>
+        </div>
+        <div class="schedule-actions">
+            <UiCommandButton Label="@(saving ? "Saving…" : "Save schedule")" Glyph="UiIconGlyph.Save"
+                             Variant="UiButtonVariant.PrimaryMuted" Disabled="@(saving || validation is not null)" OnClick="SaveAsync" />
+            @if (error is not null)
+            {
+                <span role="alert" class="callout warning">@error</span>
+            }
+            else if (success)
+            {
+                <span role="status" class="meta-text">Schedule saved.</span>
+            }
+            @if (saved.LastRunAtUtc is { } last)
+            {
+                <span class="meta-text last-run">Last run · @last.ToLocalTime().ToString("dd MMM HH:mm") · @saved.LastRunSummary</span>
+            }
+        </div>
+    }
+</UiPanel>
+
+@code {
+    private static readonly (int Number, string Label)[] Weekdays =
+        [(1, "Mon"), (2, "Tue"), (3, "Wed"), (4, "Thu"), (5, "Fri"), (6, "Sat"), (0, "Sun")];
+    private readonly HashSet<int> days = [];
+    private HostUpdateScheduleSettings? saved;
+    private ScheduledTaskEditor editor = new();
+    private ScheduledTaskCompilation? preview;
+    private string? time, nextRun, validation, error;
+    private bool security, dist, reboot, saving, success;
+
+    protected override Task OnInitializedAsync() => LoadAsync();
+
+    private async Task LoadAsync()
+    {
+        error = null;
+        try
+        {
+            saved = await Updates.GetScheduleAsync();
+            editor = saved.ToTaskEditor();
+            time = FormattableString.Invariant($"{saved.HourLocal:00}:{saved.MinuteLocal:00}");
+            dist = saved.UseDistUpgrade;
+            security = saved.SecurityOnly && !dist;
+            reboot = saved.RebootIfRequired;
+            days.Clear();
+            foreach (var day in editor.DaysOfWeekCsv.Split(','))
+                if (int.TryParse(day, out var number)) days.Add(number);
+            Changed();
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning("Could not load update schedule ({ErrorType})", ex.GetType().Name);
+            error = "LMS could not read the saved schedule.";
+        }
+    }
+
+    private void ToggleDay(int number, bool value)
+    {
+        if (value) days.Add(number); else days.Remove(number);
+        editor.DaysOfWeekCsv = string.Join(",", days.Order());
+        Changed();
+    }
+
+    private void SetSecurity(bool value) { security = value; if (value) dist = false; Changed(); }
+    private void SetDist(bool value) { dist = value; if (value) security = false; Changed(); }
+
+    private void Changed()
+    {
+        success = false;
+        validation = error = null;
+        preview = null;
+        if (editor.ScheduleMode is ScheduledTaskScheduleMode.Daily or ScheduledTaskScheduleMode.Weekly or ScheduledTaskScheduleMode.Monthly)
+        {
+            if (!TimeOnly.TryParseExact(time, "HH:mm", CultureInfo.InvariantCulture, DateTimeStyles.None, out var at))
+            {
+                validation = "Choose a time on the server.";
+                return;
+            }
+            editor.Hour = at.Hour;
+            editor.Minute = at.Minute;
+        }
+        try
+        {
+            preview = ScheduledTaskCompiler.Compile(editor);
+            var next = ScheduledTaskNextRunCalculator.GetNextCronRun(preview.CronExpression, DateTimeOffset.Now);
+            nextRun = next is null ? "No match in the next year" : $"{next:ddd dd MMM, HH:mm} ({TimeZoneInfo.Local.Id})";
+        }
+        catch (ValidationException ex) { validation = ex.Message; }
+    }
+
+    private async Task SaveAsync()
+    {
+        if (saving || saved is null || preview is null) return;
+        saving = true;
+        success = false;
+        error = null;
+        try
+        {
+            saved = await Updates.SaveScheduleAsync(saved with
+            {
+                Enabled = editor.IsEnabled, ApplyPackageUpdates = true, SecurityOnly = security,
+                UseDistUpgrade = dist, RebootIfRequired = reboot, ScheduleMode = editor.ScheduleMode,
+                HourLocal = preview.Hour, MinuteLocal = preview.Minute, DayOfMonth = preview.DayOfMonth,
+                DaysOfWeekCsv = preview.DaysOfWeekCsv, CustomCronExpression = editor.CustomCronExpression
+            });
+            success = true;
+        }
+        catch (ValidationException ex) { error = ex.Message; }
+        catch (Exception ex)
+        {
+            Logger.LogWarning("Could not save update schedule ({ErrorType})", ex.GetType().Name);
+            error = "LMS could not verify the schedule. Check the cron service in Scheduler and try again.";
+        }
+        finally { saving = false; }
+    }
+}
