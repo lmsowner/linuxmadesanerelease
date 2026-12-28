@@ -1,0 +1,51 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+
+@* Copyright (c) 2026 LMS Developer. See LICENSE. *@
+<!DOCTYPE html>
+<html lang="en" data-lms-static-page>
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>@Name · Compatibility Mode</title>
+    <link rel="stylesheet" href="/styles/theme.css" />
+    <link rel="stylesheet" href="/styles/ui.css" />
+    <link rel="stylesheet" href="/app.css" />
+    <link rel="stylesheet" href="/styles/workspace-web-apps.css?v=7" />
+    <script src="/scripts/theme.js"></script>
+</head>
+<body class="web-viewer">
+    <header>
+        <nav aria-label="Web app navigation">
+            <UiIconButton data-command="back" Glyph="UiIconGlyph.ArrowLeft" Label="Back" Disabled="true" />
+            <UiIconButton data-command="forward" Glyph="UiIconGlyph.ArrowRight" Label="Forward" Disabled="true" />
+            <UiIconButton data-command="reload" Glyph="UiIconGlyph.Refresh" Label="Reload" Disabled="true" />
+        </nav>
+        <strong title="@Name">@Name</strong>
+        <span data-location title="@Origin">@Origin</span>
+        <span class="meta-text" role="status">Opening web app…</span>
+        <nav aria-label="Private session" class="web-session-actions">
+            <UiIconButton data-command="end" Glyph="UiIconGlyph.Stop" Label="End session and discard browser data" />
+            <UiIconButton data-command="close" Glyph="UiIconGlyph.Clear" Label="Close window and keep session for up to 5 minutes" />
+        </nav>
+        <form hidden data-events method="post" action="@($"/application-workspace/web/{Id}/open")">
+            <AntiforgeryToken />
+            <input type="hidden" name="opening" value="compatibility" />
+            <span aria-live="polite"></span>
+            <UiButton data-allow-service>Allow service and reopen</UiButton>
+            <UiButton data-dismiss Variant="UiButtonVariant.Secondary">Dismiss</UiButton>
+        </form>
+    </header>
+    <main><canvas data-ticket="@Ticket" data-app="@Id" data-size-key="@SizeKey" tabindex="0" aria-label="@($"Interactive window for {Name}")"></canvas></main>
+    <script src="/scripts/icon-tooltips.js"></script>
+    <script src="/scripts/workspace-web-viewer.js?v=7"></script>
+</body>
+</html>
+
+@code {
+    [Parameter] public string Name { get; set; } = "";
+    [Parameter] public string Origin { get; set; } = "";
+    [Parameter] public Guid Id { get; set; }
+    [Parameter] public string SizeKey { get; set; } = "";
+    [Parameter] public string Ticket { get; set; } = "";
+}

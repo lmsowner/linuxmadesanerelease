@@ -1,0 +1,44 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+
+@if (State.ConsoleSetup)
+{
+    <form method="post" action="/auth/setup/authorize" class="stack-form" data-enhance="false">
+        <AntiforgeryToken />
+        <input type="hidden" name="returnUrl" value="@ReturnUrl" />
+        <input type="hidden" name="consoleMethod" value="otp" />
+        <label>Authenticator number from the installation QR</label>
+        <UiOtpDigits Name="installationOtp" Label="Installation authenticator number" Required="true" />
+        <UiCommandButton Type="submit" Label="Continue with authenticator" Glyph="UiIconGlyph.Key" />
+    </form>
+    <form method="post" action="/auth/setup/authorize" class="stack-form" data-enhance="false">
+        <AntiforgeryToken />
+        <input type="hidden" name="returnUrl" value="@ReturnUrl" />
+        <input type="hidden" name="consoleMethod" value="code" />
+        <label>Or use the setup code printed in the console
+            <input name="temporarySetupCode" type="text" autocomplete="one-time-code" maxlength="9" placeholder="XXXX-XXXX" required />
+        </label>
+        <UiCommandButton Type="submit" Label="Continue with setup code" Glyph="UiIconGlyph.Key" />
+    </form>
+}
+else
+{
+    <form method="post" action="/auth/setup/authorize" class="stack-form" data-enhance="false">
+        <AntiforgeryToken />
+        <input type="hidden" name="returnUrl" value="@ReturnUrl" />
+        <label>Installation security code
+            <input name="temporarySetupCode" type="password" autocomplete="off" maxlength="64" required />
+        </label>
+        @if (State.RequiresMfa)
+        {
+            <div>Authenticator code</div>
+            <UiOtpDigits Name="installationOtp" Label="Installation authenticator code" Required="true" />
+        }
+        <UiCommandButton Type="submit" Label="Sign in" Glyph="UiIconGlyph.Key" />
+    </form>
+}
+
+@code {
+    [Parameter, EditorRequired] public InstallationLoginState State { get; set; } = default!;
+    [Parameter] public string ReturnUrl { get; set; } = "/";
+}

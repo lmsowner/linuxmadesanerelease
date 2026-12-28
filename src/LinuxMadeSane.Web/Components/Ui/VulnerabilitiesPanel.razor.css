@@ -1,0 +1,174 @@
+/* Copyright (c) 2026 LMS Developer. All rights reserved.
+ * Applicable licence and release scope: see LICENSE.md for details. */
+
+.vulnerability-panel,
+.scanner-columns,
+.scanner-card {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    min-width: 0;
+    gap: var(--space-4);
+}
+
+.scanner-columns {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 22.5rem), 1fr));
+}
+
+.scanner-card {
+    container-type: inline-size;
+    align-content: start;
+    gap: 0.85rem;
+    font-size: 0.78rem;
+    overflow-wrap: anywhere;
+}
+
+.scanner-card :is(h2, p),
+.vulnerability-panel > p {
+    margin: 0;
+}
+
+.scanner-card .meta-text {
+    font-size: 0.74rem;
+    line-height: 1.45;
+}
+
+.scanner-card .callout {
+    font-size: inherit;
+    padding: 0.5rem 0.65rem;
+}
+
+.scanner-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.55rem;
+    min-width: 0;
+}
+
+.scanner-header {
+    justify-content: space-between;
+}
+
+.scanner-status,
+.results-tools {
+    border-block: 1px solid var(--color-line);
+    padding-block: 0.7rem;
+}
+
+.scanner-status {
+    display: grid;
+    gap: 0.2rem;
+}
+
+.scanner-message {
+    font-weight: 600;
+}
+
+.vulnerability-settings {
+    display: grid;
+    grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr) minmax(0, 1.15fr);
+    align-items: end;
+    gap: 0.75rem;
+    max-width: 40rem;
+}
+
+.scan-options {
+    column-gap: 1.25rem;
+}
+
+.scan-history,
+.scan-filter {
+    width: 17rem;
+    max-width: 100%;
+}
+
+.scan-filter ::deep .ui-filter-input {
+    display: grid;
+}
+
+.scanner-totals {
+    color: var(--color-text-muted);
+}
+
+.scanner-totals strong {
+    color: var(--color-text);
+}
+
+.vulnerability-groups {
+    --disclosure-space: 1.15rem;
+    --row-padding: 0.65rem;
+    --package-columns: minmax(0, 1fr) 9rem 5rem;
+    border: 1px solid var(--color-line);
+    border-radius: var(--radius-md);
+    overflow: clip;
+}
+
+.package-columns,
+.vulnerability-heading {
+    display: grid;
+    grid-template-columns: var(--package-columns);
+    align-items: center;
+    gap: 0.75rem;
+    font-variant-numeric: tabular-nums;
+}
+
+.package-columns {
+    background: var(--surface-soft-2);
+    color: var(--color-text-muted);
+    font-size: 0.72rem;
+    font-weight: 600;
+    padding: 0.5rem var(--row-padding) 0.5rem calc(var(--row-padding) + var(--disclosure-space));
+}
+
+.package-columns span:last-child,
+.vulnerability-heading span:last-child {
+    text-align: end;
+}
+
+.vulnerability-group {
+    border-top: 1px solid var(--color-line);
+}
+
+.vulnerability-group summary {
+    cursor: pointer;
+}
+
+.vulnerability-group > summary {
+    padding: 0.55rem var(--row-padding);
+}
+
+.vulnerability-group > summary:hover,
+.vulnerability-group[open] > summary {
+    background: var(--surface-soft-2);
+}
+
+.vulnerability-heading {
+    display: inline-grid;
+    width: calc(100% - var(--disclosure-space));
+    vertical-align: middle;
+}
+
+.vulnerability-group > :not(summary) {
+    margin: 0.65rem var(--row-padding);
+}
+
+.severity { font-weight: 600; }
+.severity[data-severity="CRITICAL" i] { color: var(--color-danger-text); }
+.severity[data-severity="HIGH" i] { color: var(--color-warning-text); }
+
+.table-scroll { overflow: auto; max-height: 28rem; }
+table { width: 100%; min-width: 48rem; font-size: inherit; }
+th { white-space: nowrap; }
+td, th { vertical-align: top; }
+.finding-actions-heading { text-align: end; }
+.finding-actions-cell { width: 1%; text-align: end; }
+.finding-actions { display: flex; justify-content: flex-end; gap: 0.25rem; }
+.finding-actions-cell [role="status"] { display: block; min-width: 10rem; }
+
+@container (max-width: 34rem) {
+    .vulnerability-settings { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .vulnerability-settings ::deep > :first-child { grid-column: 1 / -1; }
+    .vulnerability-groups { --package-columns: minmax(0, 1fr) 5.3rem 3.5rem; --row-padding: 0.45rem; }
+    .package-columns, .vulnerability-heading { gap: 0.35rem; }
+    .scanner-header .scan-history, .result-filters, .scan-filter { width: 100%; }
+}

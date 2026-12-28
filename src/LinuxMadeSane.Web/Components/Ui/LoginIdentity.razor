@@ -1,0 +1,144 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+
+@* Copyright (c) 2026 LMS Developer. All rights reserved. *@
+@using LinuxMadeSane.Application.Contracts.EdgeGateway
+@using LinuxMadeSane.Core.Models
+<div class="lms-identity" data-design="@Brand.Style" style="--identity-accent: @Brand.Accent">
+    @if (Brand.Style != "classic")
+    {
+        <svg class="identity-art" viewBox="0 0 400 500" preserveAspectRatio="xMidYMax slice" fill="none" aria-hidden="true">
+            @switch (Brand.Style)
+            {
+                case "academy":
+                    <path d="M-10 405 Q96 352 200 410 Q306 352 410 405V500H-10" fill="#246ec1" />
+                    <path d="M-10 383 Q96 330 200 388 Q306 330 410 383V478Q306 425 200 483Q96 425 -10 478Z" fill="#fff" stroke="#154589" stroke-width="5"/>
+                    @for (var n = 0; n < 3; n++)
+                    {
+                        <path transform="translate(0 @(18*n))" stroke="#a5c4e6" stroke-width="4" d="M30 396 Q97 374 168 401 M232 401Q303 374 370 396" />
+                    }
+                    <path d="M200 388V483" stroke="#154589" stroke-width="4"/>
+                    <path d="M306 359V428L327 412 348 428V361Z" fill="#fb7557"/>
+                    break;
+                case "club":
+                    <path stroke="#8ff9dc" stroke-width="17" stroke-linecap="round" stroke-linejoin="round" d="M114 367 66 414 114 461M285 367 333 414 285 461"/>
+                    <path stroke="#ffcb62" stroke-width="17" stroke-linecap="round" d="M226 350 174 478"/>
+                    <circle cx="331" cy="94" r="20" fill="#ff84bd"/>
+                    <path stroke="#ffcb62" stroke-width="8" d="M281 44v37M262 62h37"/>
+                    break;
+                case "lab":
+                    @for (var n = 0; n < 3; n++)
+                    {
+                        <g transform="translate(0 @(n*54))">
+                            <rect x="42" y="316" width="316" height="46" rx="7" fill="#1c394a" stroke="#69c7ca"/>
+                            <circle cx="68" cy="339" r="6" fill="#75edb2"/><circle cx="88" cy="339" r="6" fill="#ffbe6c"/>
+                            <path stroke="#749daa" stroke-width="4" d="M265 331V347M275 331V347M285 331V347M295 331V347M305 331V347M315 331V347M325 331V347"/>
+                        </g>
+                    }
+                    break;
+                case "stack":
+                    <path stroke="#369480" stroke-width="4" d="M62 436H333M212 436V344M62 390V436M333 390V436"/>
+                    <path d="M143 342 211 282 279 342V402H143Z" fill="#146354"/>
+                    <rect x="187" y="345" width="48" height="57" rx="3" fill="#ffdaa7"/>
+                    <circle cx="62" cy="390" r="19" fill="#369480"/><circle cx="333" cy="390" r="19" fill="#369480"/>
+                    break;
+                case "monogram":
+                    <path d="M41 436H359M41 447H265" stroke="#324862" stroke-width="2"/>
+                    <path d="M310 447H359" stroke="#be8e3e" stroke-width="6"/>
+                    break;
+                case "night":
+                    @for (var n = 0; n < 13; n++)
+                    {
+                        <path d="@($"M{n*34} 504V{470-(int)(Math.Sin(n*1.43)*40)-n*10}h24V504Z")" fill="#315ca7"/>
+                    }
+                    <path fill="#adcfff" d="M322 95a43 43 0 1 1-47-50 50 50 0 0 0 47 50"/>
+                    break;
+                case "slate":
+                    <path fill="#ffffff0d" d="M0 494 400 112V500H0Z"/>
+                    <path fill="#ffffff10" d="M0 500 400 272V500Z"/>
+                    <path stroke="#ffffff47" d="M0 498 400 378M0 470 400 213"/>
+                    break;
+                case "blueprint":
+                    @for (var i = 0; i <= 500; i += 25)
+                    {
+                        <path stroke="#ffffff18" d="@($"M0 {i}H400M{i} 0V500")" />
+                    }
+                    @for (var i = 0; i < 4; i++)
+                    {
+                        <g transform="translate(0 @(i * 33))" stroke="#b3e8ff" stroke-width="1.4">
+                            <path fill="#1942a9" d="M205 295 298 248 391 295 298 342Z"/>
+                            <path d="M205 295V311L298 358 391 311V295M298 342V358"/>
+                        </g>
+                    }
+                    break;
+                case "summit":
+                    <circle cx="308" cy="302" r="46" fill="#eecb92"/>
+                    <path fill="#95c6bd" d="M0 416 132 273 236 360 336 274 400 338V500H0Z"/>
+                    <path fill="#37837f" d="M0 325 85 369 181 320 287 395 400 313V500H0Z"/>
+                    <path fill="#0b5053" d="M0 432 86 391 204 432 314 371 400 348V500H0Z"/>
+                    <path fill="#0b363b" d="M0 404 202 469 400 392V500H0Z"/>
+                    break;
+                case "orbit":
+                    @for (var i = 0; i < 9; i++)
+                    {
+                        <ellipse cx="204" cy="420" rx="@(120 + i * 24)" ry="@(32 + i * 16)" transform="rotate(-27 204 420)" stroke="#cabfff88"/>
+                    }
+                    <circle cx="302" cy="300" r="23" fill="#ffc894"/>
+                    <circle cx="108" cy="407" r="7" fill="#eeeaff"/>
+                    break;
+                case "paper":
+                    <path d="M40 455H360M40 462H360" stroke="currentColor" />
+                    <path fill="currentColor" d="M280 455V332L318 302V455ZM325 455V372L360 342V455Z"/>
+                    break;
+                case "terminal":
+                    @for (var i = 0; i < 16; i++)
+                    {
+                        <path stroke="#8ff2c0" opacity="0.5" d="@($"M{i * 25} 500 200 288M0 {300 + i*i}H400")" />
+                    }
+                    break;
+                case "tide":
+                    @for (var i = 0; i < 34; i++)
+                    {
+                        <path stroke="currentColor" opacity="0.57" d="@($"M-8 {294 + i * 5} C120 {462 + i * 3} 250 {120 + i * 13} 410 {317 + i * 6}")" />
+                    }
+                    break;
+                case "prism":
+                    <path fill="#ea837f" d="M0 500 173 287 213 500Z"/>
+                    <path fill="#a73c6c" d="M173 287 300 428 213 500Z"/>
+                    <path fill="#f9c39b" d="M400 201 400 500 155 500Z"/>
+                    <path fill="#7c285d" d="M400 338V500H210Z"/>
+                    break;
+                case "metro":
+                    @for (var i = 0; i < 6; i++)
+                    {
+                        <path d="@($"M-20 {315 + i * 26}H{94 + i * 12}L{192 + i * 12} {217 + i * 26}H420")" stroke="currentColor" stroke-width="6"/>
+                    }
+                    <circle cx="310" cy="295" r="10" stroke="currentColor" fill="#fff" stroke-width="5"/>
+                    break;
+            }
+        </svg>
+        <div class="identity-copy">
+            @if (Brand.LogoUrl is { } logo)
+            {
+                <img class="identity-logo" alt="" src="@logo" />
+            }
+            else
+            {
+                @if (Brand.ShowsTux)
+                {
+                    <img class="identity-mark identity-tux" src="@TuxImage" alt="" />
+                }
+                else
+                {
+                    <span class="identity-mark" aria-hidden="true">@(Brand.ShowsInitials ? "LMS" : "›_")</span>
+                }
+            }
+            <strong>@Brand.Name</strong>
+            @if (!string.IsNullOrEmpty(Brand.Welcome)) { <span class="identity-welcome">@Brand.Welcome</span> }
+        </div>
+    }
+</div>
+@code {
+    [Parameter] public string TuxImage { get; set; } = EdgeGatewayAuthenticationPaths.LoginLogo;
+    [Parameter, EditorRequired] public LoginBrand Brand { get; set; } = LoginBrand.Classic;
+}

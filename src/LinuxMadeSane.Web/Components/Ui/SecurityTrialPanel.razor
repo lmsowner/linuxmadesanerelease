@@ -1,0 +1,253 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+
+@* Copyright (c) 2026 LMS Developer. All rights reserved. *@
+@using LinuxMadeSane.Core.Abstractions
+@using LinuxMadeSane.Core.Enums
+@inject SecurityTrials Tests
+@inject SecurityVisit Visit
+@inject LanIsolation Isolation
+@inject PeerChannel Channel
+@inject IServiceScopeFactory Scopes
+@inject NavigationManager Navigation
+@implements IDisposable
+
+@if (active is { } trial)
+{
+    <section class="surface-subcard trial" aria-label="Confirm access">
+        <div class="toolbar-row">
+            <h3>@trial.Title</h3>
+            <UiPill Tone="UiPillTone.Warning">@Math.Max(0,(int)Math.Ceiling((trial.Deadline - DateTimeOffset.UtcNow).TotalSeconds))s before rollback</UiPill>
+        </div>
+        <ol>
+            <li>Keep this window open. Open <a href="/security?nav-settings-1=quick-check" target="_blank" rel="noopener">Quick check</a> in a fresh window on this device. Use a private window to test sign-in.</li>
+            @if (trial.SshUser is { } user)
+            {
+                <li>Make a second new SSH connection as <strong>@user</strong> from @trial.Owner.Address. Keep the old connection open.</li>
+            }
+            <li>Check any other services you rely on, then confirm in the new window. If access fails, revert here or let the test expire.</li>
+        </ol>
+        @{ var problem = trial.VerificationProblem(Client, DateTimeOffset.UtcNow); }
+        @if (problem != null) { <p class="meta-text">@problem</p> }
+        <div class="toolbar-row">
+            <UiCommandButton Label="@(trial.Step == SecurityStep.Isolation ? "Keep until reboot" : "Verify and keep")"
+                Glyph="UiIconGlyph.Save" Disabled="@(busy || problem != null)" OnClick="@(() => FinishAsync(trial, true))" />
+            <UiCommandButton Label="Revert now" Glyph="UiIconGlyph.Refresh" Disabled="busy" OnClick="@(() => FinishAsync(trial, false))" />
+        </div>
+    </section>
+}
+else if (Item is { } change)
+{
+    <section class="trial" aria-label="Preview change">
+        <div class="preview-heading">
+            <UiCommandButton Glyph="UiIconGlyph.ArrowLeft" Label="Back to Quick check" Disabled="busy" OnClick="CancelAsync" />
+            <div><h3>@change.Title</h3><p>@change.Detail</p></div>
+        </div>
+        @if (change.Step == SecurityStep.Firewall && Firewall != null)
+        {
+            <FirewallListenerPicker Listeners="Firewall.ListeningPorts" Selection="choice" Disabled="busy">
+                @Administrator
+                <div class="keep-open"><b>Keep access during the test</b>
+                    Keep the LMS and SSH ports selected. Check any other services you use before saving.</div>
+            </FirewallListenerPicker>
+        }
+        @if (change.Step == SecurityStep.Isolation && isolated == null)
+        {
+            <p>New connections to private and local networks will be blocked, including forwarded traffic. LAN DNS, storage, Docker and ordinary SSH to other hosts can stop working. Replies and essential network setup remain available.</p>
+            <strong>Allow selected LMS management checks</strong>
+            <p class="meta-text">Leave empty for no peer exceptions. Only the LMS service account and service group can use these TCP 5444 exceptions. Enrol both ends under <a href="/security?nav-settings-1=post-quantum">Post-quantum protection</a> first.</p>
+            @if (candidates.Any(p => p.Ready))
+            {
+                <UiMultiSelect Class="peer-selection" Label="Enrolled peers" Placeholder="Choose a verified peer" Disabled="busy"
+                    Value="@string.Join(",",peers)" ValueChanged="SelectPeers"
+                    Items="@(candidates.Where(p => p.Ready).Select(p => new UiIdentityTokenPickerItem(p.Id.ToString(), p.Label)).ToArray())" />
+            }
+            else { <p>No peers enrolled. Isolation will have no management exceptions.</p> }
+        }
+        @if (change.Step == SecurityStep.SignIn)
+        {
+            <p>Have a working passkey or Authenticator ready. You must sign in again during the test.</p>
+        }
+        @if (change.Step != SecurityStep.Firewall) { @Administrator }
+        <div class="recovery">
+        @if (change.Step != SecurityStep.Isolation || isolated == null)
+        {
+            <UiCheckboxField @bind-Value="recovery" Label="I have another way to reach the server console if access fails" Disabled="busy" />
+        }
+        <div class="toolbar-row">
+            @if (change.Step != SecurityStep.Isolation || isolated == null)
+            {
+                <UiCommandButton Label="Start two-minute test" Glyph="UiIconGlyph.Lock" Variant="UiButtonVariant.Primary"
+                    Disabled="@(busy || !recovery || NeedsSsh && sshUser.Length == 0)" OnClick="StartAsync" />
+            }
+            <UiCommandButton Label="Cancel" HideIcon="true" Disabled="busy" OnClick="CancelAsync" />
+        </div>
+        </div>
+    </section>
+}
+@if (isolated is Guid kept)
+{
+    <div class="toolbar-row">
+        <UiPill Tone="UiPillTone.Warning">LAN isolation active until reboot</UiPill>
+        <UiCommandButton Label="Stop isolation" HideIcon="true" Disabled="busy" OnClick="@(() => StopAsync(kept))" />
+    </div>
+}
+@if (!string.IsNullOrEmpty(message))
+{
+    <p role="status" class="callout @(error ? "warning" : "")">@message</p>
+}
+
+@code {
+    private RenderFragment Administrator => @<div class="administrator">
+        @if (NeedsSsh)
+        {
+            <UiSelectField TValue="string" Compact="true" Label="SSH administrator" @bind-Value="sshUser" Disabled="busy">
+                <option value="">Choose your named account</option>
+                @foreach (var u in Ssh!.Users.Where(u => u.UserName != "root"))
+                {
+                    <option value="@u.UserName">@u.UserName</option>
+                }
+            </UiSelectField>
+            <span>Open SSH from <b>@Client.Address</b> using @(Item?.Step == SecurityStep.Keys ? "your key" : "this account"). Check sudo access. Keep it open and sign in again during the test.</span>
+            @if (sshUser.Length > 0)
+            {
+                <code>ssh -o ControlPath=none -p @(Ssh!.EffectiveSettings.Ports.FirstOrDefault(22)) @($"{sshUser}@{Navigation.ToAbsoluteUri("/").Host}")</code>
+            }
+        }
+    </div>;
+
+    [Parameter] public SecurityRecommendation? Item { get; set; }
+    [Parameter] public FirewallStatusViewModel? Firewall { get; set; }
+    [Parameter] public SshAdminOverview? Ssh { get; set; }
+    [Parameter] public string ClientAddress { get; set; } = "";
+    [Parameter] public System.Security.Claims.ClaimsPrincipal? Principal { get; set; }
+    [Parameter] public EventCallback Changed { get; set; }
+    [Parameter] public EventCallback Cancelled { get; set; }
+    private SecurityClient Client => SecurityClient.Current(ClientAddress, Principal, Visit);
+    private bool NeedsSsh => Item?.Step is SecurityStep.Root or SecurityStep.Keys ||
+        Item?.Step is SecurityStep.Firewall or SecurityStep.Isolation && Ssh?.IsServiceActive == true;
+    private readonly CancellationTokenSource lifetime = new();
+    private SecurityRecommendation? previous;
+    private SecurityTrial? active;
+    private DateTimeOffset since;
+    private FirewallListenerPicker.Choice choice = new();
+    private (Guid Id, string Label, bool Ready)[] candidates = [];
+    private readonly HashSet<Guid> peers = [];
+    private Guid? isolated;
+    private string message = "", sshUser = "";
+    private bool recovery, busy, error;
+
+    protected override void OnInitialized()
+    {
+        active = Tests.Active;
+        _ = WatchAsync(lifetime.Token);
+    }
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender) return;
+        await ReadIsolationAsync();
+        if (!lifetime.IsCancellationRequested) StateHasChanged();
+    }
+    private async Task ReadIsolationAsync()
+    {
+        try
+        {
+            var status = await Isolation.StatusAsync(lifetime.Token);
+            isolated = status.StartsWith("kept_") && Guid.TryParseExact(status[5..],"N",out var id) ? id : null;
+        }
+        catch (Exception) { if (Item?.Step == SecurityStep.Isolation) { error = true; message = "Unable to read isolation status. Check nftables and service permissions."; } }
+    }
+    protected override async Task OnParametersSetAsync()
+    {
+        if (previous == Item) return;
+        previous = Item;
+        if (Item == null) return;
+        message = sshUser = "";
+        error = recovery = false;
+        since = DateTimeOffset.UtcNow;
+        peers.Clear();
+        choice = new() { Source = Client.Address };
+        if (Item.Step == SecurityStep.Firewall && Firewall != null)
+        {
+            var web = new Uri(Navigation.BaseUri).Port;
+            choice.Ports.UnionWith(Firewall.ListeningPorts.Where(p => p.Protocol == "tcp" &&
+                (p.Port == web || Ssh?.EffectiveSettings.Ports.Contains(p.Port) == true)));
+        }
+        if (Item.Step == SecurityStep.Isolation)
+        {
+            candidates = [];
+            await WorkAsync("Checking enrolled peers…", async () =>
+            {
+                message = "";
+                await ReadIsolationAsync();
+                await using var scope = Scopes.CreateAsyncScope();
+                var hosts = await scope.ServiceProvider.GetRequiredService<IManagedHostStore>().ListAsync(lifetime.Token);
+                candidates = hosts.Where(h => h.Kind == ManagedHostKind.LmsHost).Select(h =>
+                {
+                    var pin = Channel.Policy.Pins.SingleOrDefault(p => !p.Incoming && p.Id == h.Id);
+                    return (h.Id, $"{h.Name} · {pin?.Address ?? "Certificate enrolment required"}", pin != null);
+                }).ToArray();
+            });
+        }
+    }
+
+    private void SelectPeers(string values)
+    {
+        peers.Clear();
+        peers.UnionWith(ProxyClientSelection.Split(values).Select(Guid.Parse));
+    }
+    private Task CancelAsync() { message = ""; return Cancelled.InvokeAsync(); }
+    private Task StartAsync() => WorkAsync("Checking access and preparing rollback…", async () =>
+    {
+        active = await Tests.StartAsync(Item!, Client, sshUser, since, choice.Ports.ToArray(), choice.Source, peers.ToArray(), lifetime.Token);
+        message = "Test running. Reconnect now to check access.";
+    });
+    private Task FinishAsync(SecurityTrial trial, bool keep) => WorkAsync(keep ? "Verifying access…" : "Restoring settings…", async () =>
+    {
+        await Tests.FinishAsync(trial.Id, Client, keep, lifetime.Token);
+        active = null;
+        message = keep ? "Access verified. Change kept." : "Previous settings restored.";
+        if (trial.Step == SecurityStep.Isolation) await ReadIsolationAsync();
+        await Changed.InvokeAsync();
+    });
+    private Task StopAsync(Guid id) => WorkAsync("Stopping LAN isolation…", async () =>
+    {
+        await Isolation.RemoveAsync(id, lifetime.Token);
+        isolated = null;
+        message = "LAN isolation stopped.";
+        await Changed.InvokeAsync();
+    });
+    private async Task WorkAsync(string status, Func<Task> action)
+    {
+        if (busy) return;
+        busy = true;
+        error = false;
+        message = status;
+        try { await action(); }
+        catch (InvalidOperationException ex) { error = true; message = ex.Message; }
+        catch (Exception) { error = true; message = "Could not verify the change. Check the service status and recovery timer."; }
+        finally { busy = false; }
+    }
+
+    private async Task WatchAsync(CancellationToken token)
+    {
+        try
+        {
+            using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
+            while (await timer.WaitForNextTickAsync(token))
+            {
+                if (busy || active == null && Tests.Active == null) continue;
+                active = Tests.Active;
+                if (active == null)
+                {
+                    message = "Test ended. Check the updated settings below.";
+                    await ReadIsolationAsync();
+                    await Changed.InvokeAsync();
+                }
+                await InvokeAsync(StateHasChanged);
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+    }
+    public void Dispose() { lifetime.Cancel(); lifetime.Dispose(); }
+}

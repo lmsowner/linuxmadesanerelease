@@ -1,0 +1,143 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+
+@* Copyright (c) 2026 LMS Developer. All rights reserved. *@
+@using LinuxMadeSane.Application.Interfaces
+@using LinuxMadeSane.Infrastructure.Services
+@inject IFirewallManagementService Firewall
+@implements IDisposable
+<div class="firewall-review">
+    @if (!open)
+    {
+        <UiCommandButton Label="Review firewall ports" Glyph="UiIconGlyph.ListView" Disabled="busy" aria-expanded="false" OnClick="ToggleAsync" />
+    }
+    @if (open)
+    {
+        <section class="surface-subcard stack-form">
+            <div class="toolbar-row">
+                <UiCommandButton Label="@(InQuickCheck ? "Back to Quick check" : "Close review")" Glyph="UiIconGlyph.ArrowLeft" Disabled="busy" OnClick="ToggleAsync" />
+                <strong>Host firewall</strong>
+                <UiCommandButton Label="Refresh listeners" Glyph="UiIconGlyph.Refresh" OnClick="LoadAsync" Disabled="busy" />
+                @if (!OnFirewallPage)
+                {
+                    <UiCommandButton Label="Manage rules" Href="@QuickSecurityCheck.Firewall" HideIcon="true" />
+                }
+            </div>
+            <div role="status">@message</div>
+            @if (status?.ActiveTrial is { } trial)
+            {
+                <div class="toolbar-row">
+                    <strong>@trial.Title · @Math.Max(0, (int)Math.Ceiling((trial.ExpiresAtUtc - DateTimeOffset.UtcNow).TotalSeconds)) s</strong>
+                    @if (trial.Id == myTrial)
+                    {
+                        <UiCommandButton Label="Keep rules" OnClick="@(() => FinishAsync(true))" Disabled="busy" />
+                        <UiCommandButton Label="Revert now" OnClick="@(() => FinishAsync(false))" Disabled="busy" />
+                    }
+                    else { <span>Finish the existing test before importing ports.</span> }
+                </div>
+            }
+            else if (status is { IsActive: true, CanManage: true })
+            {
+                <p class="meta-text">Choose the live listener on this machine. For a forward, allow its source port. Compare existing rules before importing. A container or a remote tunnel can have its own firewall.</p>
+                @if (status.Rules.Any(r => r.IsEnabled && r.Comment.StartsWith("LMS imported ")))
+                {
+                    <details>
+                        <summary>Previously imported rules</summary>
+                        <p>Use Manage rules to disable an old port after testing its replacement.</p>
+                        @foreach (var rule in status.Rules.Where(r => r.IsEnabled && r.Comment.StartsWith("LMS imported ")))
+                        {
+                            <div>@rule.Destination · @rule.Source · @rule.Comment</div>
+                        }
+                    </details>
+                }
+                <FirewallListenerPicker Listeners="status.ListeningPorts" Selection="choice" Disabled="busy" />
+                <div><UiCommandButton Label="Test selected rules" Glyph="UiIconGlyph.Lock" Disabled="busy" OnClick="ApplyAsync" /></div>
+            }
+            else if (status != null)
+            {
+                <p>Firewall rules can be imported once UFW is active. Use Quick check to test enabling it.</p>
+                @if (status.ListeningPorts.Count > 0) { <ListeningServices Listeners="status.ListeningPorts" /> }
+            }
+        </section>
+    }
+</div>
+@code {
+    [Parameter] public bool InQuickCheck { get; set; }
+    [Parameter] public bool OnFirewallPage { get; set; }
+    [Parameter] public FirewallListeningPortViewModel? Focus { get; set; }
+    [Parameter] public string ClientAddress { get; set; } = "";
+    [Parameter] public EventCallback Changed { get; set; }
+    private readonly CancellationTokenSource lifetime = new();
+    private FirewallListenerPicker.Choice choice = new();
+    private FirewallStatusViewModel? status;
+    private bool busy, open;
+    private Guid? myTrial;
+    private string message = "";
+
+    private async Task ToggleAsync()
+    {
+        open = !open;
+        if (open) await LoadAsync();
+    }
+    private Task LoadAsync() => WorkAsync(async () =>
+    {
+        choice = new() { Source = FirewallClientIpResolver.NormalizeBrowserAddress(ClientAddress) ?? "" };
+        status = await Firewall.GetStatusAsync(lifetime.Token);
+        if (Focus != null && status.ListeningPorts.Contains(Focus)) choice.Ports.Add(Focus);
+        message = status.Warning ?? "Only live, non-loopback TCP and UDP listeners are shown.";
+    });
+
+    private Task ApplyAsync() => WorkAsync(async () =>
+    {
+        if (Firewall is not LocalUfwFirewallService local) throw new InvalidOperationException("Local UFW is required.");
+        var trial = await local.StartListenerTrialAsync(choice.Ports.ToArray(), choice.Source, false, lifetime.Token);
+        myTrial = trial.Id;
+        status = status! with { ActiveTrial = trial };
+        message = "Test the connection now. The previous rules return automatically unless you keep these changes.";
+        _ = WatchAsync(trial, lifetime.Token);
+        await Changed.InvokeAsync();
+    });
+
+    private async Task WatchAsync(FirewallTrialViewModel trial, CancellationToken token)
+    {
+        try
+        {
+            while (status?.ActiveTrial?.Id == trial.Id)
+            {
+                await Task.Delay(1000, token);
+                if (DateTimeOffset.UtcNow >= trial.ExpiresAtUtc && !busy && status?.ActiveTrial?.Id == trial.Id)
+                {
+                    await LoadAsync();
+                    await Changed.InvokeAsync();
+                    return;
+                }
+                if (open) await InvokeAsync(StateHasChanged);
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+    }
+
+    private Task FinishAsync(bool keep) => WorkAsync(async () =>
+    {
+        if (myTrial is not Guid id || status?.ActiveTrial?.Id != id) return;
+        if (keep) await Firewall.ConfirmTrialAsync(id);
+        else await Firewall.RevertTrialAsync(id);
+        myTrial = null;
+        choice.Ports.Clear();
+        status = await Firewall.GetStatusAsync(lifetime.Token);
+        message = keep ? "Firewall rules saved." : "Previous rules restored.";
+        await Changed.InvokeAsync();
+    });
+
+    private async Task WorkAsync(Func<Task> action)
+    {
+        if (busy) return;
+        busy = true;
+        message = "Checking firewall…";
+        try { await action(); }
+        catch (Exception e) { message = e.Message; }
+        finally { busy = false; }
+    }
+
+    public void Dispose() { lifetime.Cancel(); lifetime.Dispose(); }
+}

@@ -1,0 +1,260 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+
+@* Copyright (c) 2026 LMS Developer. All rights reserved. *@
+@using LinuxMadeSane.Application.Interfaces
+@using LinuxMadeSane.Infrastructure.Persistence
+@using LinuxMadeSane.Infrastructure.Services
+@using Microsoft.EntityFrameworkCore
+@using static LinuxMadeSane.Web.Services.QuickSecurityCheck
+@inject IServiceScopeFactory Scopes
+@inject SecurityTrials ProfileTests
+@inject ISshPortForwardService SshForwards
+@inject LinuxMadeSane.Application.Services.TrustedNetworkAccessTrialService Trials
+@implements IDisposable
+
+<section class="surface-subcard quick">
+    <div class="section-heading">
+        <div>
+            <h2>Quick security check</h2>
+            <span role="status" class="meta-text">@message</span>
+        </div>
+        @if (selected == null && ProfileTests.Active == null)
+        {
+        <UiCommandButton Label="@(busy ? "Checking…" : "Run security check")" Glyph="UiIconGlyph.Refresh"
+                         Variant="UiButtonVariant.Action" Disabled="@(busy || selected != null)" OnClick="RunAsync" />
+        }
+    </div>
+    <SecurityTrialPanel Item="selected" ClientAddress="@ClientAddress" Principal="Principal" Firewall="firewall" Ssh="ssh"
+                        Cancelled="@(() => selected = null)" Changed="AfterChangeAsync" />
+    @if (selected == null && ProfileTests.Active == null && results.Length > 0)
+    {
+        <div class="network">
+            <div><strong>@network.Label</strong><div class="meta-text">@network.Evidence</div></div>
+            @if (!network.PublicAddress)
+            {
+                <UiCheckboxField Label="My router forwards internet traffic here" Value="forwardedFromInternet"
+                                 ValueChanged="ChangeExposureAsync" Disabled="busy" />
+            }
+        </div>
+        <div class="profiles" role="group" aria-label="Preview security recommendations">
+            @foreach (var option in Enum.GetValues<SecurityProfile>())
+            {
+                <div class="profile @(option == profile ? "chosen" : "")">
+                    <UiCommandButton Label="@option.ToString()" HideIcon="true" aria-pressed="@(option == profile ? "true" : "false")"
+                        Variant="@(option == profile ? UiButtonVariant.Primary : UiButtonVariant.Ghost)" OnClick="@(() => profile = option)" />
+                    <div class="meta-text">@Description(option)</div>
+                </div>
+            }
+        </div>
+        var actions = SecurityProfiles.Plan(profile, network.PublicAddress || forwardedFromInternet, ssh, firewall, networks, results)
+            .OrderByDescending(x => x.Urgent).ToArray();
+        <div>
+            <h3>@profile recommendations</h3>
+            <span class="meta-text">Preview only. Test one change at a time. Keep console access available.</span>
+        </div>
+        <div class="actions">
+            @foreach (var item in actions)
+            {
+                <div class="suggestion">
+                    <div><strong>@item.Title</strong> @if (item.Urgent) { <UiPill Tone="UiPillTone.Warning">Priority</UiPill> }
+                        <div class="meta-text">@item.Detail</div>
+                    </div>
+                    @if (item.Step != null)
+                    {
+                        <UiCommandButton Label="Review test" HideIcon="true" OnClick="@(() => selected = item)" />
+                    }
+                    else { <UiCommandButton Label="Open" Href="@item.Href" HideIcon="true" /> }
+                </div>
+            }
+            @if (profile == SecurityProfile.High)
+            {
+                <div class="suggestion">
+                    <div><strong>Optional LAN isolation</strong>
+                        <div class="meta-text">Restrict outgoing LAN traffic. Only enrolled peers can get a management exception.</div></div>
+                    <UiCommandButton Label="Review isolation" HideIcon="true" OnClick="ChooseIsolation" />
+                </div>
+            }
+            @if (actions.Length == 0) { <p>No other changes suggested by completed checks.</p> }
+        </div>
+        @if (results.Any(f => f.Result == CheckResult.Unknown))
+        {
+            <div class="actions">
+                @foreach (var issue in results.Where(f => f.Result == CheckResult.Unknown))
+                {
+                    <div class="suggestion">
+                        <div>
+                            <strong>@issue.Title</strong> <UiPill Tone="UiPillTone.Warning">Unverified</UiPill>
+                            <div class="meta-text">@issue.Detail</div>
+                        </div>
+                        <UiCommandButton Label="Open" Href="@issue.Href" HideIcon="true" />
+                    </div>
+                }
+            </div>
+        }
+        <div class="network">
+            <div><strong>LMS interface access</strong>
+                <div class="meta-text">Use address lists, countries or feeds to allow or block clients on individual LMS web addresses. Other services keep their own rules.</div></div>
+            <UiCommandButton Label="Manage access" Glyph="UiIconGlyph.Connection" Href="/security?nav-settings-1=address-lists" />
+        </div>
+        <h3>Access and services</h3>
+        <FirewallPortReview ClientAddress="@ClientAddress" Changed="RunAsync" InQuickCheck="true" />
+        <div class="inventory">
+            @foreach (var finding in results.OrderByDescending(x => x.Title == "Listening ports"))
+            {
+                @if (finding.Title == "Listening ports" && firewall?.ListeningPorts.Count > 0)
+                {
+                    <details class="port-details">
+                        <summary @onclick="@(() => showPorts = true)">Listening ports (@firewall.ListeningPorts.Count)</summary>
+                        @if (showPorts) { <ListeningServices Listeners="firewall.ListeningPorts" /> }
+                    </details>
+                    continue;
+                }
+                <details>
+                    <summary>@finding.Title @(finding.Items is { } list ? $"({list.Length})" : "")</summary>
+                    <p class="meta-text">@finding.Detail</p>
+                    @if (finding.Items is { Length: > 0 } items)
+                    {
+                        <ul>@foreach (var item in items) { <li>@item</li> }</ul>
+                    }
+                    <UiCommandButton Label="Open settings" HideIcon="true" Href="@finding.Href" />
+                </details>
+            }
+        </div>
+        <span class="meta-text">A listening port alone does not establish internet reachability. Check upstream rules and container networking separately.</span>
+    }
+</section>
+
+@code {
+    [Parameter] public string SessionMethod { get; set; } = "";
+    [Parameter] public string ClientAddress { get; set; } = "";
+    [Parameter] public System.Security.Claims.ClaimsPrincipal? Principal { get; set; }
+    private readonly CancellationTokenSource lifetime = new();
+    private SecurityNetwork network = SecurityNetwork.Unknown;
+    private SecurityProfile profile = SecurityProfile.Medium;
+    private SecurityRecommendation? selected;
+    private FirewallStatusViewModel? firewall;
+    private SshAdminOverview? ssh;
+    private IEnumerable<TrustedNetworkEntryViewModel> networks = [];
+    private bool forwardedFromInternet, busy, showPorts;
+    private string message = "Reading local settings…";
+    private SecurityFinding[] results = [];
+
+    private static string Description(SecurityProfile option) => option switch {
+        SecurityProfile.Low => "Protect root access and external sign-ins. Keep trusted LAN access.",
+        SecurityProfile.Medium => "Add a host firewall and choose which services to allow.",
+        _ => "Require LMS sign-in on every network, SSH keys and optional LAN isolation."
+    };
+    private void ChooseIsolation() => selected = new("Test LAN isolation", "Restrict new connections to local networks until reboot.", Firewall, SecurityStep.Isolation);
+    private Task ChangeExposureAsync(bool value) { forwardedFromInternet = value; return RunAsync(); }
+    private Task AfterChangeAsync() { selected = null; return RunAsync(); }
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender) return;
+        await RunAsync();
+        if (!lifetime.IsCancellationRequested) StateHasChanged();
+    }
+
+    private async Task RunAsync()
+    {
+        if (busy) return;
+        busy = true;
+        network = SecurityNetwork.Detect();
+        firewall = null; ssh = null; networks = [];
+        var publicFacing = network.PublicAddress || forwardedFromInternet;
+        results = [];
+        message = "Reading local settings and service status…";
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(20));
+        var ct = timeout.Token;
+        const string forwards = "/network/port-forwarding";
+        const string tunnels = "/network/ssh-forwards";
+        try
+        {
+            var groups = await Task.WhenAll(
+                Read("Package updates", SecurityProfiles.Updates, sp => Task.FromResult<SecurityFinding[]>(
+                    [SecurityProfiles.Packages(sp.GetRequiredService<IHostSystemUpdateService>().GetSnapshot())])),
+                Read("Vulnerabilities", SecurityProfiles.Scans, async sp =>
+                    [SecurityProfiles.Vulnerabilities(await sp.GetRequiredService<VulnerabilityCoordinator>().GetStatusAsync(ct))]),
+                Read("Listening ports", Firewall, _ => Task.FromResult<SecurityFinding[]>([Listeners()])),
+                Read("Firewall and inbound rules", Firewall, async sp =>
+                    Perimeter(firewall = await sp.GetRequiredService<IFirewallManagementService>().GetStatusAsync(ct), publicFacing)),
+                Read("SSH Server", Ssh, async sp =>
+                    [OpenSsh(ssh = await sp.GetRequiredService<ISshAdminService>().GetOverviewAsync(ct))]),
+                Read("LMS sign-in", Interfaces, async sp =>
+                    [Access(networks = (await sp.GetRequiredService<ISecuritySettingsService>().GetPageAsync(ct)).TrustedNetworks, SessionMethod, Trials.GetActive() != null)]),
+                Read("Passkeys and authenticator codes", Accounts, async sp =>
+                {
+                    var page = await sp.GetRequiredService<ISecuritySettingsService>().GetPageAsync(ct);
+                    var keys = await sp.GetRequiredService<LinuxMadeSaneDbContext>().SecurityPasskeyCredentials
+                        .AsNoTracking().Select(k => k.UserId).Distinct().ToHashSetAsync(ct);
+                    return [Credentials(page.Users, keys)];
+                }),
+                Read("Port forwarding", forwards, async sp =>
+                {
+                    var overview = await sp.GetRequiredService<IPortForwardingService>().GetOverviewAsync(ct);
+                    var rules = overview.Rules.Where(r => r.IsEnabled || r.IsRunning)
+                        .Select(r => $"{r.Protocol} {r.ListenAddress}:{r.SourcePort} → {r.DestinationAddress}:{r.DestinationPort} · {(r.IsRunning ? "running" : "enabled")}").ToArray();
+                    return [new("Port forwarding", !overview.CanManage ? CheckResult.Unknown :
+                        rules.Length > 0 ? CheckResult.Review : CheckResult.Checked,
+                        $"{rules.Length} enabled or running relays. " + (!overview.IsSocatInstalled ? "socat not detected. " : "") +
+                        "Check inbound blocking at the relay and access controls on each target.", forwards, rules)];
+                }),
+                Read("SSH forwards", tunnels, async sp =>
+                {
+                    var views = await SshForwards.ListAsync(ct);
+                    var active = views.Where(v => v.Forward.Enabled || v.Status.ProcessId.HasValue)
+                        .Select(v => $"{v.Forward.Name} · {v.Forward.Mode} · {v.Status.State}").ToArray();
+                    return [new("SSH forwards", active.Length > 0 ? CheckResult.Review : CheckResult.Checked,
+                        $"{active.Length} enabled or running SSH forwards. Check the listener host for each tunnel.", tunnels, active)];
+                }),
+                Read("Edge Gateway", Gateway, async sp =>
+                {
+                    var routes = await sp.GetRequiredService<LinuxMadeSaneDbContext>().EdgeGatewayRoutes.AsNoTracking()
+                        .Where(r => r.Enabled).Select(r => new { r.Hostname, r.TargetHost, r.TargetPort, r.AuthMode, r.AllowKnownIps })
+                        .ToListAsync(ct);
+                    var lists = await sp.GetRequiredService<NetworkAddressLists>().ReadAsync(ct);
+                    var items = routes.Select(r => $"{r.Hostname} → {r.TargetHost}:{r.TargetPort} · {(LinuxMadeSane.Core.Enums.EdgeGatewayAuthMode)r.AuthMode} · {RouteLists(r.AllowKnownIps, lists)}").ToArray();
+                    return [new("Edge Gateway", items.Length == 0 ? CheckResult.Checked : CheckResult.Review,
+                        $"{items.Length} enabled routes. Check direct paths to each target separately. Gateway lists only cover gateway traffic.", Gateway, items)];
+                }),
+                Read("Active Defence", Defence, async sp =>
+                {
+                    var policy = await sp.GetRequiredService<NetworkThreatProtection>().PolicyAsync(ct);
+                    var lists = await sp.GetRequiredService<NetworkAddressLists>().ReadAsync(ct);
+                    var now = DateTimeOffset.UtcNow;
+                    var count = sp.GetRequiredService<NetworkThreatFeed>().Active(now.ToUnixTimeSeconds()).Where(i => i.Enforce)
+                        .Select(i => i.Network).Distinct().Count();
+                    var health = await sp.GetRequiredService<LinuxMadeSaneDbContext>().InfrastructureStates
+                        .AsNoTracking().SingleOrDefaultAsync(s => s.Key == "defence:network:health", ct);
+                    var recent = sp.GetRequiredService<ActiveDefenceMonitoring>() is { Enabled: true, DiskOverloaded: false } && health != null && health.UpdatedAtUtc >= now.AddMinutes(-5) && health.UpdatedAtUtc <= now &&
+                        System.Text.Json.JsonSerializer.Deserialize<string>(health.Json) == "Monitoring";
+                    return [Blocking(false, policy, lists, count, recent, publicFacing), Blocking(true, policy, lists, count, recent, publicFacing)];
+                }));
+            if (lifetime.IsCancellationRequested) return;
+            results = groups.SelectMany(group => group).ToArray();
+            message = $"Checked at {DateTimeOffset.UtcNow:HH:mm:ss} UTC";
+        }
+        finally { busy = false; }
+
+        async Task<SecurityFinding[]> Read(string title, string href, Func<IServiceProvider, Task<SecurityFinding[]>> read)
+        {
+            try
+            {
+                await using var scope = Scopes.CreateAsyncScope();
+                return await read(scope.ServiceProvider);
+            }
+            catch (Exception)
+            {
+                return [new(title, CheckResult.Unknown, ct.IsCancellationRequested ?
+                    "Check timed out. Retry or inspect settings." : "Status unavailable. Inspect settings and service permissions.", href)];
+            }
+        }
+    }
+
+    public void Dispose()
+    {
+        lifetime.Cancel();
+        lifetime.Dispose();
+    }
+}

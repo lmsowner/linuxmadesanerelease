@@ -1,0 +1,148 @@
+/* Copyright (c) 2026 LMS Developer. All rights reserved.
+ * Applicable licence and release scope: see LICENSE.md for details. */
+
+/* Copyright (c) 2026 LMS Developer. All rights reserved. */
+.connect-shell {
+    align-items: center;
+    display: flex;
+    justify-content: center;
+    margin: 0;
+    min-height: calc(100vh - 1.3rem);
+}
+.connect-card {
+    box-sizing: border-box;
+    overflow-wrap: anywhere;
+    background: color-mix(in srgb, var(--color-panel) 92%, transparent);
+    border: 1px solid var(--color-line);
+    border-radius: 14px;
+    box-shadow: var(--shadow-card);
+    display: grid;
+    gap: .75rem;
+    max-width: 34rem;
+    padding: clamp(1.15rem, 4.5vw, 1.85rem);
+    width: min(calc(100vw - 2rem), 34rem);
+}
+.brand {
+    align-items: center;
+    display: flex;
+    gap: .6rem;
+    font-size: .72rem;
+    font-weight: 800;
+    letter-spacing: .06em;
+    text-transform: uppercase;
+}
+.mark {
+    align-items: center;
+    background: var(--color-accent);
+    border-radius: 9px;
+    color: var(--color-on-accent);
+    display: inline-flex;
+    font-weight: 900;
+    height: 1.8rem;
+    justify-content: center;
+    width: 1.8rem;
+}
+h1 {
+    outline: none;
+    font-size: clamp(1.2rem, 4vw, 1.45rem);
+    letter-spacing: -.025em;
+    line-height: 1.25;
+    margin: .2rem 0 0;
+}
+p {
+    color: var(--color-text-muted);
+    font-size: .88rem;
+    line-height: 1.45;
+    margin: 0;
+}
+.spinner {
+    flex: none;
+    animation: spin .9s linear infinite;
+    border: 3px solid var(--color-line-strong);
+    border-radius: 999px;
+    border-top-color: var(--color-accent);
+    height: 1.7rem;
+    width: 1.7rem;
+}
+.status {
+    align-items: center;
+    display: flex;
+    gap: .75rem;
+    margin-top: .25rem;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+
+[hidden] { display: none !important; }
+
+@media (prefers-reduced-motion: reduce) { .spinner { animation: none; } }
+.destination {
+    display: flex;
+    align-items: center;
+    gap: .85rem;
+    padding: .95rem 0;
+    margin: .25rem 0 .75rem;
+    border-block: 1px solid var(--color-line);
+}
+.destination-icon {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 2.4rem;
+    height: 2.4rem;
+    border-radius: .7rem;
+    color: var(--color-accent);
+    background: color-mix(in srgb, var(--color-accent) 10%, transparent);
+}
+.destination-icon ::deep svg { width: 1.32rem; height: 1.32rem; }
+.destination strong { font-size: .98rem; }
+.destination [data-host]:not([hidden]) { display: block; font-size: .86rem; color: var(--color-text-muted); margin-top: .14rem; }
+:is(.connect-actions, .pair-actions) { display: flex; align-items: center; flex-wrap: wrap; gap: .7rem; margin-top: 1.25rem; }
+:is(.connect-actions, .pair-actions) ::deep [hidden] { display: none !important; }
+:is(.connect-actions, .pair-actions) ::deep .ui-button { min-height: 2.7rem; text-decoration: none; }
+:is(.connect-actions, .pair-actions) ::deep :focus-visible { outline: 2px solid var(--color-accent); outline-offset: 3px; }
+@media (max-width: 480px) {
+    :is(.connect-actions, .pair-actions) { display: grid; grid-template-columns: minmax(0, 1fr); }
+    :is(.connect-actions, .pair-actions) ::deep .ui-button { width: 100%; justify-content: center; }
+}
+.connect-card :is(.connect-actions, .pair-actions) ::deep .ui-command-button.ui-button {
+    min-height: 2.75rem !important;
+    padding: .65rem 1rem !important;
+    font-size: .87rem !important;
+    gap: .55rem;
+    border-radius: .7rem;
+    justify-content: center;
+}
+.connect-card :is(.connect-actions, .pair-actions) ::deep .ui-button-icon,
+.connect-card :is(.connect-actions, .pair-actions) ::deep .ui-button-icon svg {
+    width: 1rem !important;
+    height: 1rem !important;
+    flex-basis: 1rem;
+}
+.connect-card :is(.connect-actions, .pair-actions) ::deep .glass-button-primary {
+    background: var(--color-accent) !important;
+    border-color: var(--color-accent) !important;
+    color: var(--color-on-accent) !important;
+    box-shadow: none;
+}
+.connect-card :is(.connect-actions, .pair-actions) ::deep .glass-button-primary:hover {
+    background: color-mix(in srgb, var(--color-accent) 88%, black) !important;
+}
+.connect-card :is(.connect-actions, .pair-actions) ::deep .glass-button-ghost { box-shadow: none; background: transparent; }
+
+[data-pair-panel] { min-width: 0; }
+[data-account-field], [data-signin] { margin-top: 1rem; }
+[data-account-field] ::deep select { width: 100%; min-height: 2.75rem; }
+[data-signin] ::deep a {
+    display: inline-flex;
+    border-radius: .7rem;
+    padding: .75rem 1rem;
+    font-size: .87rem;
+    font-weight: 650;
+    background: var(--color-accent);
+    color: var(--color-on-accent);
+    text-decoration: none;
+}
+
+[data-login-fields], [data-manual-fields], [data-key-fields] { display: grid; gap: .75rem; }
+[data-login-fields] { margin-top: 1rem; }
+[data-login-fields] ::deep :is(input, select, textarea) { width: 100%; min-width: 0; }

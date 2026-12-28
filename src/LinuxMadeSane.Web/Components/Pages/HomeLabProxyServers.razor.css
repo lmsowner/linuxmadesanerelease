@@ -1,0 +1,76 @@
+/* Copyright (c) 2026 LMS Developer. All rights reserved.
+ * Applicable licence and release scope: see LICENSE.md for details. */
+
+.proxy-editor {
+    container-type: inline-size;
+    min-width: 0;
+}
+
+.proxy-fields {
+    display: grid;
+    gap: 1rem;
+    min-width: 0;
+    border: 0;
+    margin: .85rem 0;
+    padding: 0;
+}
+
+.proxy-connection, .proxy-route, .proxy-options, .proxy-pair, .proxy-section, .proxy-listener {
+    display: grid;
+    min-width: 0;
+    gap: .8rem;
+    align-items: start;
+}
+
+.proxy-connection { grid-template-columns: minmax(0, 1fr) minmax(0, 1.65fr) minmax(20rem, 1.55fr); }
+.proxy-route { grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: .5rem; }
+.proxy-options {
+    grid-template-columns: minmax(19rem, 1fr) minmax(0, 1.6fr);
+    gap: 1.25rem;
+    border-block: 1px solid var(--color-line);
+    padding-block: 1rem;
+}
+
+.proxy-section { gap: .65rem; grid-template-columns: minmax(0, 1fr); }
+.proxy-section + .proxy-section { border-inline-start: 1px solid var(--color-line); padding-inline-start: 1.25rem; }
+.proxy-section h3, .proxy-section p { margin: 0; }
+.proxy-listener { grid-template-columns: minmax(0, 1fr) 8.6rem; align-items: center; gap: .5rem; }
+.proxy-pair { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.proxy-advanced summary { cursor: pointer; font-weight: 630; font-size: .82rem; }
+.proxy-advanced .proxy-pair { margin-top: .8rem; gap: 1.25rem; }
+.proxy-impact { overflow-wrap: anywhere; margin-bottom: .75rem; }
+.proxy-editor .proxy-actions { margin-block-end: 0; }
+.proxy-fields ::deep .ui-field-validation:empty { display: none; }
+.proxy-fields ::deep .ui-switch-field { justify-self: start; }
+.proxy-fields ::deep .ui-switch-label { white-space: normal; line-height: 1.3; }
+.proxy-fields ::deep .ui-switch-track { flex-shrink: 0; }
+.proxy-fields ::deep .ui-multi-select-field { gap: .26rem; }
+.proxy-fields ::deep .ui-multi-select-field .ui-field-label { font-size: .76rem; }
+.proxy-fields ::deep .ui-multi-select-control { padding: .1rem 1.95rem .1rem .35rem; gap: .2rem; }
+.proxy-fields ::deep .ui-multi-select-control input { flex-basis: 1.2rem; min-width: 1rem; min-height: 0; padding: 0; }
+.proxy-fields ::deep .ui-multi-select-control input:focus { flex-basis: 5rem; }
+.proxy-fields ::deep .ui-multi-select-chip { max-width: calc(100% - 1.5rem); padding-block: .1rem; }
+.proxy-fields ::deep .ui-multi-select-trigger { position: absolute; inset-inline-end: .2rem; top: .14rem; }
+.proxy-fields ::deep .ui-multi-select-options { position: absolute; inset-inline: 0; }
+
+@container (max-width: 62rem) {
+    .proxy-connection { grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr); }
+    .proxy-route { grid-column: 1 / -1; }
+}
+
+@container (max-width: 49rem) {
+    .proxy-options { grid-template-columns: minmax(0, 1fr); gap: 1rem; }
+    .proxy-options .proxy-section + .proxy-section { border: 0; padding: 0; }
+    .proxy-listener { grid-template-columns: minmax(0, 1fr) 8rem; }
+}
+
+@container (max-width: 32rem) {
+    .proxy-connection, .proxy-route, .proxy-pair { grid-template-columns: minmax(0, 1fr); }
+    .proxy-route ::deep a { justify-self: start; }
+    .proxy-section + .proxy-section { border: 0; padding: 0; }
+    .proxy-listener { grid-template-columns: minmax(0, 1fr) 7rem; }
+}
+
+.proxy-actions { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; margin-block: .45rem; }
+.proxy-result { white-space: pre-wrap; overflow-wrap: anywhere; }
+code { overflow-wrap: anywhere; }

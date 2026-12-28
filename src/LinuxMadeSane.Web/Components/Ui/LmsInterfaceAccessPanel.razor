@@ -1,0 +1,195 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+
+@* Copyright (c) 2026 LMS Developer. All rights reserved. *@
+@using LinuxMadeSane.Infrastructure.Services
+@using System.Net
+@inject SecurityVisit Visit
+@inject LmsInterfaceAccess Access
+@inject IServiceScopeFactory Scopes
+@implements IDisposable
+
+<section class="surface-subcard web-access" aria-label="LMS interface access">
+    <div class="heading">
+        <div>
+            <h2>LMS interface access</h2>
+            <p>Filter new web requests to selected LMS addresses. SSH, other services and loopback access are unchanged.</p>
+        </div>
+        <div class="tools">
+            <UiCommandButton Label="Refresh" Glyph="UiIconGlyph.Refresh" Disabled="busy" OnClick="RefreshAsync" />
+            @if (settings is { Test: null } && !editing)
+            {
+                <UiCommandButton Label="Add rule" Glyph="UiIconGlyph.Plus" Disabled="busy" OnClick="@(() => Edit(null))" />
+            }
+        </div>
+    </div>
+    @if (settings?.Test is { } test)
+    {
+        var fresh = test.VerifyAddress == null || Visit.Opened > test.Started && Local == test.VerifyAddress;
+        <div class="test">
+            <div>
+                <UiPill Tone="UiPillTone.Warning">@Seconds(test)s before rollback</UiPill>
+                @if (test.VerifyAddress != null && !fresh)
+                {
+                    <span>Open <a href="/security?nav-settings-1=address-lists" target="_blank" rel="noopener">Address lists in a new window</a> on this device and confirm there.</span>
+                }
+                else { <span>Check access on each changed address before keeping these rules.</span> }
+            </div>
+            <div class="tools">
+                <UiCommandButton Label="Keep rules" Glyph="UiIconGlyph.Save" Disabled="@(busy || !fresh || Client != test.Client)" OnClick="@(() => FinishAsync(test, true))" />
+                <UiCommandButton Label="Revert now" Glyph="UiIconGlyph.Refresh" Disabled="busy" OnClick="@(() => FinishAsync(test, false))" />
+            </div>
+        </div>
+    }
+    @if (editing)
+    {
+        <div class="editor">
+            <div class="fields">
+                <div>
+                    <UiNetworkInterfaceIpPicker Label="LMS server interfaces" IncludeLoopback="false" IncludeAllIpv4="false"
+                        Value="@addresses" ValueChanged="@(v => addresses = v)" Disabled="busy" />
+                    <p>This connection comes from <b>@(Client ?? "unknown")</b> and reaches LMS at <b>@(Local ?? "unknown")</b>.</p>
+                </div>
+                <div>
+                    <UiMultiSelect Label="Allow only" Placeholder="Any client" EmptyText="No matching lists" ShowSubtitles="true" Items="lists" @bind-Value="allow" Disabled="busy" />
+                    <p>With an allowlist, clients must match at least one list. Sign-in rules still apply.</p>
+                </div>
+                <div>
+                    <UiMultiSelect Label="Block" Placeholder="Choose blocklists" EmptyText="No matching lists" ShowSubtitles="true" Items="lists" @bind-Value="block" Disabled="busy" />
+                    <p>Blocked clients are denied even if an allowlist matches.</p>
+                </div>
+            </div>
+            @if (lists.Length == 0) { <p>Add an address list below first. You can choose countries, continents, IP ranges or a feed.</p> }
+            else { <p>Rules follow list updates and use the selected IP addresses. If an interface changes address, update its rule.</p> }
+            <div class="tools">
+                <UiCommandButton Label="Start two-minute test" Glyph="UiIconGlyph.Lock" Variant="UiButtonVariant.Primary"
+                    Disabled="@(busy || addresses.Length == 0 || allow.Length + block.Length == 0)" OnClick="StartAsync" />
+                <UiCommandButton Label="Cancel" HideIcon="true" Disabled="busy" OnClick="Cancel" />
+            </div>
+        </div>
+    }
+    @if (message.Length > 0)
+    {
+        <div role="status" class="@(error ? "callout warning" : "feedback")">@message</div>
+    }
+    @if (!editing && settings != null)
+    {
+        @if (settings.Rules.Length == 0)
+        {
+            <div class="empty">No additional LMS restrictions. To filter LMS alone, leave the list’s host traffic actions off.</div>
+        }
+        @foreach (var rule in settings.Rules)
+        {
+            <div class="rule">
+                <div><b>Server address</b>@foreach (var address in rule.Addresses) { <span>@Interface(address)</span> }</div>
+                <div><b>Allow only</b><span>@(rule.Allow.Length == 0 ? "Any client" : string.Join(", ", rule.Allow))</span></div>
+                <div><b>Block</b><span>@(rule.Block.Length == 0 ? "None" : string.Join(", ", rule.Block))</span></div>
+                @if (settings.Test == null)
+                {
+                    <div class="tools">
+                        <UiCommandButton Label="Edit" Glyph="UiIconGlyph.Edit" Disabled="busy" OnClick="@(() => Edit(rule))" />
+                        <UiCommandButton Label="Test removal" Glyph="UiIconGlyph.Delete" Disabled="busy" OnClick="@(() => TryAsync(rule, true))" />
+                    </div>
+                }
+            </div>
+        }
+    }
+</section>
+
+@code {
+    private readonly CancellationTokenSource lifetime = new();
+    private InterfaceSettings? settings;
+    private bool busy, error, editing;
+    private Guid id;
+    private string message = "", addresses = "", allow = "", block = "";
+    private UiIdentityTokenPickerItem[] lists = [];
+    private Dictionary<string,string> interfaces = [];
+    private string Interface(string ip) => interfaces.TryGetValue(ip, out var nic) ? $"{nic} · {ip}" : $"{ip} · unavailable";
+    private static string? Ip(IPAddress? ip) => (ip?.IsIPv4MappedToIPv6 == true ? ip.MapToIPv4() : ip)?.ToString();
+    private string? Local => Ip(Visit.LocalAddress);
+    private string? Client => Ip(Visit.SocketAddress);
+    private static int Seconds(InterfaceTest test) => Math.Max(0, (int)Math.Ceiling((test.Deadline - DateTimeOffset.UtcNow).TotalSeconds));
+
+    protected override async Task OnInitializedAsync()
+    {
+        await RefreshAsync();
+        _ = WatchAsync(lifetime.Token);
+    }
+
+    private async Task WatchAsync(CancellationToken ct)
+    {
+        try
+        {
+            using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
+            while (await timer.WaitForNextTickAsync(ct))
+            {
+                if (busy || settings?.Test is not { } test) continue;
+                settings = await Access.ReadAsync(ct);
+                if (test.Id != settings.Test?.Id) message = "Test ended. Showing saved settings.";
+                await InvokeAsync(StateHasChanged);
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (Exception) { error = true; message = "Unable to check test status. Refresh the rules."; await InvokeAsync(StateHasChanged); }
+    }
+
+    private void Edit(LmsInterfaceRule? rule)
+    {
+        id = rule?.Id ?? Guid.Empty;
+        addresses = string.Join(", ",rule?.Addresses ?? []);
+        allow = string.Join(", ",rule?.Allow ?? []);
+        block = string.Join(", ",rule?.Block ?? []);
+        editing = true;
+        message = "";
+    }
+    private void Cancel() { editing = false; message = ""; }
+    private Task RefreshAsync() => ReloadAsync(false);
+    public async Task ListsChangedAsync()
+    {
+        await ReloadAsync(true);
+        StateHasChanged();
+    }
+
+    private Task ReloadAsync(bool preserveEditor) => WorkAsync("Reading interface rules…", async () =>
+    {
+        if (!preserveEditor) editing = false;
+        settings = await Access.ReadAsync(lifetime.Token);
+        if (settings.Test != null) editing = false;
+        interfaces = UiNetworkInterfaceIpCatalog.GetOptions(false,false,false).DistinctBy(i => i.Address)
+            .ToDictionary(i => i.Address,i => i.InterfaceName);
+        await using var scope = Scopes.CreateAsyncScope();
+        var items = await scope.ServiceProvider.GetRequiredService<NetworkAddressLists>().ReadAsync(lifetime.Token);
+        lists = items.Select(list => new UiIdentityTokenPickerItem(list.Name, list.Name,
+            string.Join(" · ", new[]{ $"{list.Members.Count():N0} networks" }.Concat(list.Countries).Concat(list.Continents)))).ToArray();
+        message = "";
+    });
+
+    private Task StartAsync() => TryAsync(new(id, ProxyClientSelection.Split(addresses),
+        ProxyClientSelection.Split(allow), ProxyClientSelection.Split(block)), false);
+    private Task TryAsync(LmsInterfaceRule rule, bool remove) => WorkAsync("Checking your current connection…", async () =>
+    {
+        await Access.StartAsync(settings!.Revision, rule, remove, Visit.LocalAddress, Visit.SocketAddress, lifetime.Token);
+        Cancel();
+        settings = await Access.ReadAsync(lifetime.Token);
+    });
+    private Task FinishAsync(InterfaceTest test, bool keep) => WorkAsync(keep ? "Saving rules…" : "Restoring rules…", async () =>
+    {
+        await Access.FinishAsync(test.Id, keep, Visit.LocalAddress, Visit.SocketAddress, Visit.Opened, lifetime.Token);
+        settings = await Access.ReadAsync(lifetime.Token);
+        message = keep ? "LMS access rules saved." : "Previous rules restored.";
+    });
+
+    private async Task WorkAsync(string progress, Func<Task> action)
+    {
+        if (busy) return;
+        busy = true;
+        error = false;
+        message = progress;
+        try { await action(); }
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+        catch (InvalidOperationException e) { error = true; message = e.Message; }
+        catch (Exception) { error = true; message = "Could not verify interface settings. Refresh before retrying."; }
+        finally { busy = false; }
+    }
+    public void Dispose() { lifetime.Cancel(); lifetime.Dispose(); }
+}

@@ -1,0 +1,188 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+
+@* Copyright (c) 2026 LMS Developer. All rights reserved. *@
+@using System.Security.Cryptography
+@using LinuxMadeSane.Core.Abstractions
+@using LinuxMadeSane.Core.Enums
+@inject PeerChannel Channel
+@inject LmsManagementStore Store
+@inject IServiceScopeFactory Scopes
+@inject IJSRuntime Js
+
+<section class="surface-subcard stack-form peer-panel" aria-label="Peer certificates">
+    <div class="toolbar-row">
+        <h2>LMS peer certificates</h2>
+        <UiPill>@Channel.Status</UiPill>
+        <UiCommandButton Label="Refresh" Glyph="UiIconGlyph.Refresh" Disabled="busy" OnClick="RefreshAsync" />
+    </div>
+    <p class="meta-text">Optional mutual TLS for signed LMS management checks. Both hosts need OpenSSL 3.5 or later with X25519MLKEM768 and ML-DSA-65. SSH, browser access and Portal connections keep their own security settings.</p>
+    @if (LmsAccountPairings.Account(Principal) == null)
+    {
+        <div class="toolbar-row"><span>Sign in with a passkey or Authenticator to manage trust.</span>
+            <UiCommandButton Label="Sign in" HideIcon="true" Href="/login" /></div>
+    }
+    else if (available)
+    {
+        <div class="toolbar-row">
+            @if (local.Length == 0)
+            {
+                <UiCommandButton Label="Create local certificate" Glyph="UiIconGlyph.Lock" Disabled="busy" OnClick="CreateAsync" />
+            }
+            else
+            {
+                <UiCommandButton Label="Copy public certificate" Glyph="UiIconGlyph.Copy" Disabled="busy" OnClick="CopyAsync" />
+                <span class="meta-text">Expires @expires</span>
+            }
+        </div>
+        @if (local.Length > 0)
+        {
+            <div class="meta-text">Local SHA-256 fingerprint <code>@Fingerprint(local)</code></div>
+            <details><summary>Public certificate</summary>
+                <UiTextAreaField Label="Share this value with the other administrator" Rows="3" @bind-Value="local" readonly />
+            </details>
+            <div class="peer-grid">
+                <div class="stack-form">
+                    <h3>Incoming connections</h3>
+                    <p class="meta-text">Use this host’s private IP. TCP 5444 opens only with an incoming certificate. Clear the address to stop listening. Blocked ranges take precedence.</p>
+                    <UiNetworkInterfaceIpPicker Label="Listen address" Value="@listen" ValueChanged="@(value => listen = value)"
+                        Single="true" IncludeAllIpv4="false" IncludeLoopback="false" Filter="@(item => SecurityNetwork.IsInternal(item.Address))"
+                        Disabled="busy" Placeholder="Off" />
+                    <UiTextField Label="Blocked networks" @bind-Value="blocked" Disabled="busy" Placeholder="Comma-separated CIDRs" />
+                    <div class="toolbar-row"><UiCommandButton Label="Save listener" Glyph="UiIconGlyph.Save" Disabled="busy" OnClick="SaveListenerAsync" /></div>
+                    <FirewallPortReview />
+                </div>
+                <div class="stack-form">
+                    <h3>Enrol a verified connection</h3>
+                    <p class="meta-text">Verify the management link in Hosts first. Trust the incoming certificate at the destination, then enrol the outgoing connection at the source. Verify both fingerprints separately.</p>
+                    <UiSelectField TValue="string" Label="Connection" @bind-Value="selected" Disabled="busy">
+                        <option value="">Choose a verified registration</option>
+                        @foreach (var row in options) { <option value="@row.Key">@row.Label</option> }
+                    </UiSelectField>
+                    <UiTextField Label="Peer IP address" @bind-Value="address" Disabled="busy" />
+                    <UiTextAreaField Label="Peer public certificate" Rows="3" @bind-Value="certificate" Disabled="busy" maxlength="12800" />
+                    @if (certificate.Length > 0)
+                    {
+                        <span class="meta-text">Peer SHA-256 fingerprint <code>@Fingerprint(certificate)</code></span>
+                        <UiCheckboxField Label="I verified this fingerprint with the other administrator" @bind-Value="verified" Disabled="busy" />
+                    }
+                    <div><UiCommandButton Label="Trust this certificate" Glyph="UiIconGlyph.Lock" Disabled="@(busy || !verified || selected.Length == 0)" OnClick="EnrolAsync" /></div>
+                </div>
+            </div>
+        }
+    }
+    @if (message.Length > 0) { <p class="callout @(error ? "warning" : "")" role="status">@message</p> }
+    @foreach (var pin in pins)
+    {
+        <div class="stack-form">
+            <div class="toolbar-row">
+                <strong>@(options.Find(o => o.Id == pin.Id && o.Incoming == pin.Incoming)?.Label ?? "Registration unavailable")</strong>
+                <span>@pin.Address</span>
+                @if (!pin.Incoming)
+                {
+                    <UiCommandButton Label="Verify" Glyph="UiIconGlyph.Refresh" Disabled="busy" OnClick="@(() => VerifyAsync(pin))" />
+                }
+                <UiCommandButton Label="Remove pin" HideIcon="true" Disabled="busy" OnClick="@(() => removing = pin)" />
+            </div>
+            @if (removing == pin)
+            {
+                <div class="toolbar-row">
+                    <span>Removing the pin permits standard signed management checks again. Revoke the registration in Hosts to remove access.</span>
+                    <UiCommandButton Label="Confirm removal" HideIcon="true" Disabled="busy" OnClick="@(() => RemoveAsync(pin))" />
+                    <UiCommandButton Label="Cancel" HideIcon="true" Disabled="busy" OnClick="@(() => removing = null)" />
+                </div>
+            }
+            <code>@pin.Fingerprint</code>
+        </div>
+    }
+</section>
+
+@code {
+    [Parameter] public System.Security.Claims.ClaimsPrincipal? Principal { get; set; }
+    private sealed record Option(Guid Id, bool Incoming, string Label)
+    {
+        public string Key => $"{Id:N}-{Incoming}";
+    }
+    private readonly List<Option> options = [];
+    private bool available, busy, error, verified;
+    private string local = "", expires = "", message = "", blocked = "", listen = "", address = "", selected = "";
+    private string pendingCertificate = "";
+    private string certificate { get => pendingCertificate; set { pendingCertificate = value; verified = false; } }
+    private PeerPolicy policy = new("", [], []);
+    private PeerPin[] pins => available ? policy.Pins : [];
+    private PeerPin? removing;
+    private static string Fingerprint(string value)
+    {
+        try { return Convert.ToHexString(SHA256.HashData(Convert.FromBase64String(value))); }
+        catch (FormatException) { return "Check the certificate text"; }
+    }
+    protected override Task OnInitializedAsync() => LmsAccountPairings.Account(Principal) == null ? Task.CompletedTask : RefreshAsync();
+    private async Task LoadAsync()
+    {
+        available = false;
+        options.Clear();
+        policy = Channel.Policy;
+        local = Channel.PublicCertificate;
+        if (local.Length > 0)
+        {
+            using var cert = System.Security.Cryptography.X509Certificates.X509CertificateLoader.LoadCertificate(Convert.FromBase64String(local));
+            expires = cert.NotAfter.ToUniversalTime().ToString("dd MMM yyyy HH:mm 'UTC'");
+        }
+        listen = policy.Listen;
+        blocked = string.Join(", ", policy.Blocked);
+        foreach (var entry in Store.ListIncoming().Where(e => e.Verified.HasValue && Store.Get(true, e.Id)?.Source != null))
+            options.Add(new(entry.Id, true, $"Incoming · {entry.Name}"));
+        await using var scope = Scopes.CreateAsyncScope();
+        var hosts = await scope.ServiceProvider.GetRequiredService<IManagedHostStore>().ListAsync();
+        foreach (var host in hosts.Where(h => h.Kind == ManagedHostKind.LmsHost && Store.Get(false, h.Id)?.Verified != null))
+            options.Add(new(host.Id, false, $"Outgoing · {host.Name}"));
+        selected = certificate = address = "";
+        removing = null;
+        available = true;
+    }
+    private Task RefreshAsync() => WorkAsync("Loading…", LoadAsync, "");
+    private Task CreateAsync() => WorkAsync("Creating certificate…", async () =>
+    {
+        await Channel.CreateAsync(Principal, default);
+        await LoadAsync();
+    }, "Local certificate ready. Only share the public certificate.");
+    private Task CopyAsync() => WorkAsync("Copying…", async () =>
+    {
+        if (!await Js.InvokeAsync<bool>("lmsClipboard.writeText", local))
+            throw new InvalidOperationException("Open Public certificate and copy it manually.");
+    }, "Public certificate copied.");
+    private Task SaveListenerAsync() => WorkAsync("Saving listener…", async () =>
+    {
+        await Channel.SaveAsync(Principal, listen.Trim(), blocked, null, false, "", "", false, default, policy);
+        await LoadAsync();
+    }, "Settings saved. Refresh to check listener status.");
+    private Task EnrolAsync() => WorkAsync("Enrolling peer…", async () =>
+    {
+        var opt = options.Single(o => o.Key == selected);
+        if (!verified) throw new InvalidOperationException("Verify the fingerprint first.");
+        await Channel.SaveAsync(Principal, policy.Listen, string.Join(",", policy.Blocked), opt.Id, opt.Incoming, address.Trim(), certificate, false, default, policy);
+        await LoadAsync();
+    }, "Certificate pinned. Verify the connection from the source machine.");
+    private Task RemoveAsync(PeerPin pin) => WorkAsync("Removing pin…", async () =>
+    {
+        await Channel.SaveAsync(Principal, policy.Listen, string.Join(",", policy.Blocked), pin.Id, pin.Incoming, "", "", true, default, policy);
+        await LoadAsync();
+    }, "Pin removed.");
+    private Task VerifyAsync(PeerPin pin) => WorkAsync("Testing mutual TLS and signed management check…", async () =>
+    {
+        await using var scope = Scopes.CreateAsyncScope();
+        if (await scope.ServiceProvider.GetRequiredService<LmsManagementLinks>().ProbeAsync(pin.Id, default, pin) == null)
+            throw new InvalidOperationException("Check the management registration first.");
+    }, "Both certificates and the signed management response were verified.");
+    private async Task WorkAsync(string status, Func<Task> action, string success)
+    {
+        if (busy) return;
+        busy = true;
+        error = false;
+        message = status;
+        try { await action(); message = success; }
+        catch (InvalidOperationException ex) { error = true; message = ex.Message; }
+        catch (Exception) { error = true; message = "Check the registration, certificate and peer settings. Refresh before trying again."; }
+        finally { busy = false; }
+    }
+}

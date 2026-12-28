@@ -1,0 +1,38 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+
+@* Copyright (c) 2026 LMS Developer. See LICENSE. *@
+<form method="post" action="@($"/application-workspace/web/{Id}/mode")" data-web-mode>
+    <AntiforgeryToken />
+    <input type="hidden" name="previous" value="@(BrowserKey ?? "")" />
+    <input type="hidden" name="browser" />
+    <div class="segmented-control" role="group" aria-label="@($"Opening mode for {Name}")">
+        <UiButton Variant="UiButtonVariant.Ghost" data-mode="compatibility"
+                  aria-pressed="@(BrowserKey == null ? "true" : "false")" aria-controls="@Panel" aria-expanded="false"
+                  Title="Run in a private browser on the LMS host">Compatibility Mode</UiButton>
+        <UiButton Variant="UiButtonVariant.Ghost" data-mode="browser"
+                  aria-pressed="@(BrowserKey != null ? "true" : "false")" aria-controls="@Panel" aria-expanded="false"
+                  Title="Open in your browser through LMS or a dedicated HTTPS address">Browser Mode</UiButton>
+    </div>
+    <div id="@Panel" hidden>
+        <p class="meta-text" role="status"></p>
+        <div data-host-choice hidden>
+            <UiSelectField TValue="string" Compact="true" aria-label="Browser Mode address" Value="@("local")" name="destination">
+                <option value="local">This LMS address</option>
+            </UiSelectField>
+        </div>
+        <div class="toolbar-row">
+            <UiButton Type="submit" Disabled="true">Save</UiButton>
+            <UiButton Href="/edge-gateway" Target="_blank" Rel="noopener noreferrer" data-setup hidden>Set up in Edge Gateway</UiButton>
+            <UiButton Variant="UiButtonVariant.Secondary" data-recheck hidden>Check again</UiButton>
+            <UiButton Variant="UiButtonVariant.Secondary" data-cancel>Cancel</UiButton>
+        </div>
+    </div>
+</form>
+
+@code {
+    [Parameter, EditorRequired] public Guid Id { get; set; }
+    [Parameter, EditorRequired] public string Name { get; set; } = "";
+    [Parameter] public string? BrowserKey { get; set; }
+    private string Panel => $"opening-mode-{Id:N}";
+}

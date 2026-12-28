@@ -1,0 +1,13 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+
+@using LinuxMadeSane.Web.Services
+
+<Router AppAssembly="typeof(Program).Assembly"
+        AdditionalAssemblies="@PluginModuleLoader.LoadedAssemblies">
+    <Found Context="routeData">
+        <RouteView RouteData="routeData" DefaultLayout="typeof(Layout.MainLayout)" />
+        @* The app shell precedes its headings in document order. Standalone layouts retain their existing target. *@
+        <FocusOnNavigate RouteData="routeData" Selector="#lms-main-content, h1" />
+    </Found>
+</Router>

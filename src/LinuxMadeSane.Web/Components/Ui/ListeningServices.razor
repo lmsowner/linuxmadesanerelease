@@ -1,0 +1,123 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+
+@* Copyright (c) 2026 LMS Developer. All rights reserved. *@
+@using LinuxMadeSane.Core.Abstractions
+@using LinuxMadeSane.Infrastructure.Services
+@inject IServiceScopeFactory Scopes
+@implements IDisposable
+
+<div class="services">
+    @if (Selection is { } selected)
+    {
+        <div class="selection">
+            <div><b>Listening ports</b> <UiPill>@selected.Ports.Count of @Listeners.Count selected</UiPill></div>
+            <div class="tools">
+                <UiCommandButton Label="@(onlySelected ? "Show all" : "Selected only")" HideIcon="true"
+                    Disabled="Disabled" OnClick="@(() => onlySelected = !onlySelected)" />
+                <UiCommandButton Label="Select shown" HideIcon="true" Title="Select all listeners matching the current filters"
+                    Disabled="@(Disabled || onlySelected || selected.Ports.Count == Listeners.Count)" OnClick="SelectVisible" />
+                <UiCommandButton Label="Clear all" HideIcon="true" Disabled="@(Disabled || selected.Ports.Count == 0)" OnClick="Clear" />
+            </div>
+        </div>
+        <UiMultiSelect @ref="picker" Label="Search listening ports" Class="listener-search" InlineResults="true" VisibleChips="2"
+            PreserveOrder="true" Items="@Options" Value="@string.Join(",", selected.Ports.OrderBy(p=>p.Port).Select(Key))"
+            ValueChanged="Pick" Disabled="Disabled" MaxResults="@Listeners.Count"
+            EmptyText="No matching listeners." Placeholder="Search service, port, protocol or address">
+            <ResultsHeader>@Head</ResultsHeader>
+            <OptionTemplate Context="option">@Row(lookup[option.Key])</OptionTemplate>
+        </UiMultiSelect>
+        <div class="note" role="status">@Note</div>
+    }
+    else
+    {
+        <div class="read-only">
+            @Head
+            @foreach (var item in Listeners) { @Row(item) }
+        </div>
+    }
+</div>
+
+@code {
+    [Parameter, EditorRequired] public IReadOnlyList<FirewallListeningPortViewModel> Listeners { get; set; } = [];
+    [Parameter] public FirewallListenerPicker.Choice? Selection { get; set; }
+    [Parameter] public string Filter { get; set; } = "";
+    private UiMultiSelect? picker;
+    [Parameter] public bool Disabled { get; set; }
+    private readonly CancellationTokenSource lifetime = new();
+    private IReadOnlyList<FirewallListeningPortViewModel>? previous;
+    private Dictionary<string, FirewallListeningPortViewModel> lookup = [];
+    private Dictionary<FirewallListeningPortViewModel, LocalUfwFirewallService.ListenerOwner> owners = [];
+    private readonly Dictionary<string,string> interfaces = UiNetworkInterfaceIpCatalog.GetOptions(false,false,false)
+        .DistinctBy(n => n.Address).ToDictionary(n => n.Address,n => n.InterfaceName);
+    private bool onlySelected, loading;
+    private string Note => loading ? "Reading service descriptions…" :
+        "Select a row to include it. Existing rules stay in effect.";
+    private static string Key(FirewallListeningPortViewModel p) => $"{p.Port}/{p.Protocol}/{p.Destination}";
+    private string Address(FirewallListeningPortViewModel p) => p.Destination == "any" ? "All interfaces" :
+        interfaces.TryGetValue(p.Destination, out var nic) ? $"{nic} · {p.Destination}" : p.Destination;
+    private IReadOnlyList<UiIdentityTokenPickerItem> Options
+    {
+        get
+        {
+            var filter = ProxyClientSelection.Split(Filter).ToHashSet();
+            return Listeners.Where(p => !onlySelected || Selection!.Ports.Contains(p))
+                .Where(p => filter.Count == 0 || p.Destination == "any" || filter.Contains(p.Destination))
+                .Select(p => new UiIdentityTokenPickerItem(Key(p), $"{p.Port}/{p.Protocol.ToUpperInvariant()}", Address(p),
+                    owners.TryGetValue(p, out var owner) ? $"{owner.Description} {owner.Process}" : "")).ToArray();
+        }
+    }
+
+    private void SelectVisible()
+    {
+        foreach (var key in picker!.VisibleKeys())
+            if (lookup.TryGetValue(key, out var p)) Selection!.Ports.Add(p);
+    }
+
+    private RenderFragment Head => @<span class="columns head" aria-hidden="true">
+        <span>Port</span><span>Protocol</span><span>Service</span><span>Listening on</span>
+    </span>;
+    private RenderFragment Row(FirewallListeningPortViewModel p) => @<span class="columns data">
+        <b>@p.Port</b><span><span class="protocol @(p.Protocol)">@p.Protocol.ToUpperInvariant()</span></span>
+        @if (owners.TryGetValue(p, out var owner))
+        {
+            <span class="owner" title="Listening process · @owner.Process">
+                @owner.Description
+                @if (owner.Description == "Description unavailable") { <small>@owner.Process</small> }
+            </span>
+        }
+        else { <span class="muted">@(loading ? "Identifying service…" : "Owner unavailable")</span> }
+        <span class="endpoint">@Address(p)</span>
+    </span>;
+
+    private void Clear() { Selection!.Ports.Clear(); onlySelected = false; }
+    private void Pick(string values)
+    {
+        Selection!.Ports.Clear();
+        foreach (var key in ProxyClientSelection.Split(values))
+            if (lookup.TryGetValue(key, out var p)) Selection.Ports.Add(p);
+    }
+
+    protected override async Task OnParametersSetAsync()
+    {
+        if (ReferenceEquals(previous, Listeners)) return;
+        previous = Listeners;
+        var rows = Listeners;
+        lookup = rows.ToDictionary(Key);
+        owners = [];
+        onlySelected = false;
+        if (rows.Count == 0) return;
+        loading = true;
+        try
+        {
+            await using var scope = Scopes.CreateAsyncScope();
+            var info = await LocalUfwFirewallService.ServiceNamesAsync(
+                scope.ServiceProvider.GetRequiredService<ILinuxCommandRunner>(), rows, lifetime.Token);
+            if (ReferenceEquals(previous, rows)) owners = info;
+        }
+        catch (Exception) { /* Owner metadata is optional. Keep the verified listener inventory usable. */ }
+        finally { if (ReferenceEquals(previous, rows)) loading = false; }
+    }
+
+    public void Dispose() { lifetime.Cancel(); lifetime.Dispose(); }
+}

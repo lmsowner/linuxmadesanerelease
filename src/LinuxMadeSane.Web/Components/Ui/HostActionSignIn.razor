@@ -1,0 +1,51 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+
+@using LinuxMadeSane.Application.Contracts.EdgeGateway
+@using LinuxMadeSane.Application.Interfaces
+@inject IEdgeGatewayService Gateway
+@inject EdgeGatewayOptions GatewayOptions
+@inject IConfiguration Configuration
+@inject NavigationManager Navigation
+@inject ILogger<HostActionSignIn> Logger
+
+@if (destination is not null)
+{
+    <a href="@destination" data-enhance-nav="false">@Label on @destination.Host</a>
+}
+else if (resolved)
+{
+    <span class="meta-text">Open the LMS address where your passkey is registered, then return to Hosts to @Label.ToLowerInvariant().</span>
+}
+
+@code {
+    [Parameter, EditorRequired] public string ReturnPath { get; set; } = "";
+    [Parameter, EditorRequired] public string Label { get; set; } = "";
+    private Uri? destination;
+    private bool resolved;
+
+    protected override async Task OnInitializedAsync()
+    {
+        try
+        {
+            var routes = await Gateway.ListRoutesAsync();
+            var host = DirectLmsConnect.SelectHost(routes, GatewayOptions.LmsForwardAuthPort, Configuration["DirectConnect:PreferredHostname"]);
+            if (host != null && DirectLmsConnect.SafePath(ReturnPath))
+            {
+                var origin = new UriBuilder("https", host).Uri;
+                var here = new Uri(Navigation.BaseUri);
+                // Let the public host reuse its own session. Prompt only if the action is
+                // already on that host and its current session still needs a named account.
+                var path = here.GetLeftPart(UriPartial.Authority) == origin.GetLeftPart(UriPartial.Authority)
+                    ? EdgeGatewayAuthenticationPaths.Login + "?returnUrl=" + Uri.EscapeDataString(ReturnPath)
+                    : ReturnPath;
+                destination = new Uri(origin, path);
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "Could not resolve the published LMS hostname for personal sign-in.");
+        }
+        resolved = true;
+    }
+}

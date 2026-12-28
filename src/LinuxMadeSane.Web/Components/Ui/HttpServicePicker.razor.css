@@ -1,0 +1,107 @@
+/* Copyright (c) 2026 LMS Developer. All rights reserved.
+ * Applicable licence and release scope: see LICENSE.md for details. */
+
+/* Copyright (c) 2026 LMS Developer. See LICENSE. */
+.service-lookup { display: contents; }
+.edge-http-service-picker-header { display: flex; flex-wrap: wrap; gap: .55rem; justify-content: space-between; }
+.edge-http-service-picker-header > div:first-child { flex: 1 1 19rem; min-width: 0; }
+.edge-http-service-search { max-width: 25rem; }
+.service-lookup ::deep .edge-http-service-modal .ui-modal-panel {
+    max-width: min(72rem, calc(100vw - 2rem));
+}
+
+.edge-http-service-picker {
+    display: grid;
+    gap: 0.55rem;
+}
+
+.edge-http-service-picker-header {
+    align-items: center;
+}
+
+.edge-http-service-actions {
+    align-items: center;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.45rem;
+    justify-content: flex-end;
+}
+
+.edge-http-service-scanning {
+    display: grid;
+    gap: 0.45rem;
+    padding: 0.5rem 0.6rem;
+}
+
+.edge-http-service-scanning span:last-child,
+.edge-http-service-message {
+    color: var(--color-text-muted);
+    font-size: 0.76rem;
+    line-height: 1.35;
+}
+
+.edge-http-service-progress {
+    background: color-mix(in srgb, var(--color-accent) 8%, var(--surface-soft-2));
+    border: 1px solid color-mix(in srgb, var(--color-accent) 22%, var(--color-line));
+    border-radius: 999px;
+    display: block;
+    height: 0.55rem;
+    overflow: hidden;
+}
+
+.edge-http-service-progress-fill {
+    animation: edge-http-service-loading-flow 1.4s linear infinite;
+    background: linear-gradient(
+        90deg,
+        color-mix(in srgb, var(--color-accent) 18%, var(--surface-soft-2)) 0%,
+        color-mix(in srgb, var(--color-accent) 45%, white) 42%,
+        color-mix(in srgb, var(--color-accent) 18%, var(--surface-soft-2)) 78%
+    );
+    background-size: 220% 100%;
+    border-radius: inherit;
+    display: block;
+    height: 100%;
+    width: 100%;
+}
+
+@keyframes edge-http-service-loading-flow {
+    0% {
+        background-position: 130% 0;
+    }
+
+    100% {
+        background-position: -90% 0;
+    }
+}
+
+.edge-http-service-list {
+    display: grid;
+    gap: 0.55rem;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    max-height: min(52vh, 32rem);
+    overflow-y: auto;
+    padding-right: 0.18rem;
+}
+
+.edge-http-service-stamp-list {
+    grid-template-columns: repeat(auto-fill, minmax(10.5rem, 1fr));
+}
+
+.edge-http-service-empty {
+    margin: 0;
+}
+
+@media (max-width: 900px) {
+    .edge-http-service-picker-header,
+    .edge-http-service-list {
+        grid-template-columns: minmax(0, 1fr);
+    }
+
+    .edge-http-service-stamp-list {
+        grid-template-columns: repeat(auto-fill, minmax(9.5rem, 1fr));
+    }
+
+    .edge-http-service-actions {
+        justify-content: flex-start;
+    }
+}

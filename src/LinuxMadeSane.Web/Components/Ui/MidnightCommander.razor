@@ -1,0 +1,193 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+@using LinuxMadeSane.Core.Enums
+@using LinuxMadeSane.Core.Models
+@using LinuxMadeSane.Web.Services
+
+<div @ref="root" class="mc" aria-label="Midnight Commander" role="region" inert="@overlay">
+    <div class="mc-bar" role="menubar" aria-label="Midnight Commander menus">
+        @for (var i=0; i<Menus.Length; i++)
+        {
+            var id=i;
+            <button type="button" role="menuitem" aria-haspopup="menu" aria-expanded="@(menu==id ? "true":"false")"
+                    @onclick="() => ShowMenu(id)">@Menus[i]</button>
+        }
+        <span class="mc-title">LMS · Midnight Commander</span>
+        <button type="button" role="menuitem" class="mc-exit" title="Return to the same two LMS panes (F10)" @onclick='() => Run("exit")'>Split view ↗</button>
+    </div>
+    @if (menu >= 0)
+    {
+        <div class="mc-dismiss" @onclick='() => Key("escape", 1)'></div>
+        <div class="@($"mc-menu mc-menu-{menu}")" role="menu" aria-label="@(menu==5 ? "Quick actions" : Menus[menu])">
+            @foreach (var choice in Commands(menu))
+            {
+                @if (choice.Id=="jobs")
+                {
+                    <a role="menuitem" href="@ActionsUrl" target="_blank" rel="noopener" @onclick="() => Activate(active)">File actions ↗</a>
+                }
+                else
+                {
+                    <button type="button" role="menuitem" @onclick="() => Run(choice.Id)">@choice.Title <span>@choice.Key</span></button>
+                }
+            }
+            @if (menu == 5)
+            {
+                @foreach (var favourite in Source.CommanderFavourites)
+                {
+                    <button type="button" role="menuitem" title="@($"Open with this pane’s access · {favourite.TargetPath}")"
+                            @onclick="() => Favourite(favourite.TargetPath)">★ @favourite.Label</button>
+                }
+            }
+        </div>
+    }
+    @if (help)
+    {
+        <UiModal IsOpen="true" Class="mc-help" Title="Midnight Commander · Help" OnClose='() => Key("escape", 1)'>
+            <ChildContent>
+                <dl class="mc-shortcuts">
+                    <dt>Tab or ← →</dt><dd>Switch panes</dd>
+                    <dt>↑ ↓ Home End PgUp PgDn</dt><dd>Move the cursor</dd>
+                    <dt>Enter or double-click</dt><dd>Open a folder or view a file</dd>
+                    <dt>Backspace</dt><dd>Go up one folder</dd>
+                    <dt>Insert, Space or right-click</dt><dd>Mark or unmark</dd>
+                    <dt>+ / − / *</dt><dd>Mark or unmark by pattern, or invert marks</dd>
+                    <dt>F3 / F4</dt><dd>View or edit a file</dd>
+                    <dt>F5 / F6</dt><dd>Copy or move to the opposite pane</dd>
+                    <dt>Shift+F6</dt><dd>Rename in place</dd>
+                    <dt>F7 / F8</dt><dd>Create a folder or review deletion</dd>
+                    <dt>/ or Alt+C</dt><dd>Filter names or change directory</dd>
+                    <dt>Alt+. / Ctrl+Space</dt><dd>Toggle hidden files or calculate folder size</dd>
+                    <dt>Ctrl+U / Ctrl+R</dt><dd>Swap panes or refresh</dd>
+                    <dt>Esc / Esc twice</dt><dd>Close a menu or filter, or clear marks</dd>
+                    <dt>F9 / F10</dt><dd>Open the menu or return to split view</dd>
+                </dl>
+                <p>Copy, Move and Delete use marked entries first. Check the paths before confirming.</p>
+                <p>If your browser reserves a key, click its button or press Esc then a digit (0 for F10).</p>
+            </ChildContent>
+            <Footer>
+                <UiCommandButton Label="Close" HideIcon="true" OnClick='() => Key("escape", 1)' />
+            </Footer>
+        </UiModal>
+    }
+    <div class="mc-panels">
+        @for (var i=0; i<2; i++)
+        {
+            var side=i;
+            var host=Host(side);
+            var panel=Panel(side);
+            var sizes=host.CommanderSizes;
+            panel.Update(host.BrowsedPath,host.CommanderCanGoUp,host.CommanderItems,sizes);
+            var path=$"{host.BrowsedHostName}{(host.SudoAccessEnabled ? " [sudo]" : "")} · {host.BrowsedPath}";
+            var current=panel.Current;
+            <section class="@($"mc-panel {(active==side ? "mc-active":"")} {(panel.Brief ? "mc-brief":"")}")" aria-label="@(side==0?"Left pane":"Right pane")">
+                <header>
+                    <button type="button" title="Parent directory (Backspace)" disabled="@(!host.CommanderCanGoUp)" @onclick='() => InPane(side,"up")'>↑</button>
+                    <button class="mc-path" type="button" title="@($"Change directory · {path}")" @onclick='() => InPane(side,"cd")'>@path</button>
+                    <button type="button" title="Refresh this directory (Ctrl+R)" @onclick='() => InPane(side,"refresh")'>↻</button>
+                </header>
+                <div class="mc-head mc-columns">
+                    <button type="button" @onclick='() => InPane(side,"name")'>@Arrow(panel,"name")Name</button>
+                    <button type="button" @onclick='() => InPane(side,"size")'>@Arrow(panel,"size")Size</button>
+                    <button type="button" @onclick='() => InPane(side,"time")'>@Arrow(panel,"time")Modified</button>
+                </div>
+                <div class="mc-list" data-side="@side" data-filter="@(panel.Filter.Length>0 ? "yes":"no")" data-active="@(active==side?"yes":"no")"
+                     tabindex="@(active==side ? 0 : -1)" role="listbox" aria-multiselectable="true"
+                     aria-label="@path" aria-activedescendant="@(panel.Count>0 ? RowId(side,panel.Index) : null)"
+                     @onclick="() => Activate(side)">
+                    @for (var j=0; j<panel.Count; j++)
+                    {
+                        var index=j;
+                        var entry=panel.At(index);
+                        var tagged=panel.IsMarked(entry);
+                        var folder=entry?.ItemType==SftpItemType.Folder;
+                        var link=entry is not null && !string.IsNullOrEmpty(entry.LinkTarget);
+                        var mark=entry is null || folder && !link ? "/" : link ? "@" : " ";
+                        var measured=folder ? sizes.GetValueOrDefault(entry!.FullPath) : null;
+                        var size=entry is null ? "UP--DIR" : folder ? host.CommanderSizing(entry) ? "…" :
+                            measured is null ? "SUB-DIR" : measured.Problem is null ? ShortSize(measured.Bytes) : measured.Bytes == 0 ? "?" : "≥" + ShortSize(measured.Bytes)
+                            : entry.SizeUnavailable ? "?" : ShortSize(entry.SizeBytes);
+                        <div id="@RowId(side,index)" class="mc-row mc-columns" role="option" aria-selected="@(tagged?"true":"false")"
+                             data-current="@(index==panel.Index?"yes":"no")" data-dir="@(entry is null || folder?"yes":"no")"
+                             @onclick="() => Point(side,index)" @onclick:stopPropagation="true"
+                             @ondblclick="() => Open(side,index)"
+                             @oncontextmenu="() => Point(side,index,true)" @oncontextmenu:preventDefault="true">
+                            <span title="@(entry?.FullPath ?? "Parent directory")">@(tagged ? "*" : mark)@(entry?.Name ?? "..")</span>
+                            <span title="@measured?.Problem?.Description">@size</span>
+                            <span>@entry?.LastModifiedUtc?.ToLocalTime().ToString("dd MMM HH:mm")</span>
+                        </div>
+                    }
+                    @if (panel.Count==0) { <div class="mc-empty">@(panel.Filter.Length>0 ? "No matching entries" : "Empty folder")</div> }
+                </div>
+                <div class="mc-info" title="@current?.FullPath">
+                    @if (panel.Marked>0) { <strong>@panel.Marked marked</strong> }
+                    @if (panel.Filter.Length>0) { <strong>Filter “@panel.Filter”</strong> }
+                    <span>@(panel.Parent ? "Parent directory" : current is null ? "" : $"{current.Permissions} {current.Name}")</span>
+                    <span>@(panel.Count == 0 ? 0 : panel.Index+1)/@panel.Count</span>
+                </div>
+            </section>
+        }
+    </div>
+    <div class="mc-status" role="status">
+        @if (prompt is not null)
+        {
+            <form @onsubmit="Submit" @onsubmit:preventDefault="true">
+                <label>@(prompt switch { "cd"=>"Change directory", "filter"=>"Filter names", "mark"=>"Mark pattern", _=>"Unmark pattern" })
+                    <input aria-label="@prompt" spellcheck="false" autocomplete="off" @bind="input" @bind:event="oninput" />
+                </label>
+                <button type="submit">[ OK ]</button>
+                <button type="button" @onclick='() => Key("escape",1)'>[ Cancel ]</button>
+            </form>
+        }
+        else
+        {
+            var feedback = new[]{notice, showTransfer || CanCancel ? TransferStatus : null, Source.CommanderStatus}.FirstOrDefault(s=>!string.IsNullOrWhiteSpace(s));
+            <span title="@feedback">@(feedback ?? "Tab Switch pane · Insert Mark · / Filter · Alt+C Change directory · Shift+F6 Rename")</span>
+            @if (CanCancel) { <button type="button" @onclick="OnCancel">[ Cancel transfer ]</button> }
+            <a href="@ActionsUrl" target="_blank" rel="noopener" title="Open LMS file actions and transfer history">File actions ↗</a>
+        }
+    </div>
+    <div class="mc-keys" role="group" aria-label="Function keys">
+        @for (var i=0; i<10; i++)
+        {
+            var id=i;
+            <button type="button" title="@($"F{id+1} · {Hints[id]}")" aria-label="@($"F{id+1} {Hints[id]}")"
+                    @onclick="() => Run(Keys[id])"><b>@(id+1)</b><span>@Labels[id]</span></button>
+        }
+    </div>
+    @if (pending is { } review)
+    {
+        var verb=review.Move ? "Move" : "Copy";
+        var title = review.Items.Length == 1 ? verb : $"{verb} {review.Items.Length} entries";
+        <UiModal IsOpen="true" Class="mc-transfer" Title="@title" OnClose="DismissTransfer">
+            <ChildContent>
+                <dl class="mc-review">
+                    @foreach (var item in review.Items.Take(6))
+                    {
+                        <dt>@(item.ItemType == SftpItemType.Folder ? "Folder" : "File")</dt>
+                        <dd>@item.Name</dd>
+                    }
+                    @if (review.Items.Length > 6) { <dd>… and @(review.Items.Length - 6) more</dd> }
+                    <dt class="mc-origin">From</dt>
+                    <dd class="mc-origin"><strong>@Source.BrowsedHostName</strong> @review.From</dd>
+                    <dt>To</dt>
+                    <dd><strong>@Other.BrowsedHostName</strong> @review.To</dd>
+                </dl>
+                @if (transferError is not null) { <div class="callout error" role="alert">@transferError</div> }
+            </ChildContent>
+            <Footer>
+                <UiCommandButton Label="Cancel" HideIcon="true" OnClick="DismissTransfer" />
+                <UiCommandButton Label="@verb" HideIcon="true" OnClick="ConfirmTransfer" />
+            </Footer>
+        </UiModal>
+    }
+</div>
+
+@code {
+    private readonly string prefix = "mc-" + Guid.NewGuid().ToString("N");
+    private string RowId(int side,int index) => $"{prefix}-{side}-{index}";
+    private Task InPane(int side,string action) { Activate(side); return Run(action); }
+    private Task Open(int side,int index) { Point(side,index); return Run("open"); }
+    private static string Arrow(CommanderPanel p,string column) => p.Sort==column ? p.Descending ? "▼ " : "▲ " : "";
+    private static string ShortSize(long bytes) =>
+        bytes < 100000000 ? bytes.ToString() : SystemInfoValueFormatter.FormatDriveSize(bytes).Replace(" ", "");
+}

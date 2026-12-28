@@ -1,0 +1,184 @@
+/* Copyright (c) 2026 LMS Developer. All rights reserved.
+ * Applicable licence and release scope: see LICENSE.md for details. */
+
+/* Copyright (c) 2026 LMS Developer. All rights reserved. */
+.file-manager { display: flex; flex-direction: column; height: 100%; min-height: 0; min-width: 0; gap: .4rem; }
+.file-manager-panes { display: grid; grid-template-columns: minmax(0, 1fr); flex: 1; min-height: 0; min-width: 0; gap: .5rem; }
+.file-manager.split .file-manager-panes { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+.file-manager-pane { height: 100%; min-height: 0; min-width: 0; overflow: hidden; }
+.file-manager-transfer-bar { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; padding: .35rem; }
+.file-manager-status { flex: 1 1 18rem; font-size: .78rem; padding: .25rem; }
+
+.file-manager-pane-menu { margin: 0; inset: auto; overflow: visible; min-width: 14rem; }
+.file-manager-pane-menu:not(:popover-open) { display: none; }
+
+/* Keep both workspaces mounted. Only their own modal or focused viewer
+   may appear above the separate Commander surface. */
+.file-manager.commander-mode { position:relative; isolation:isolate; }
+.commander-mode .file-manager-panes { position:absolute; inset:0; visibility:hidden; }
+.commander-mode .file-manager-pane ::deep .ui-modal-shell { visibility:visible; }
+.commander-mode .file-manager-pane:has(.commander-preview) {
+    position:absolute; inset:0; z-index:2; background:var(--color-panel-strong);
+}
+.commander-mode .file-manager-pane ::deep .commander-preview { visibility:visible; }
+.commander-mode .file-manager-pane ::deep .commander-preview .file-browser-shell { grid-template-rows:minmax(0,1fr); }
+.commander-mode .file-manager-pane ::deep .commander-preview .file-browser-header-slot { display:none; }
+
+/* Both the Commander surface and its two host panes open shared UiModals.
+   Scope the terminal skin to those dialogs while Commander is mounted. */
+.file-manager.commander-mode ::deep .ui-modal-shell {
+    --dialog-paper: #c5c8cd;
+    --dialog-ink: #080810;
+    --dialog-title: #00008b;
+    --dialog-focus: #00b7b7;
+    background: transparent;
+    backdrop-filter: none;
+    padding: 1ch;
+    color-scheme: light;
+    font: normal .9rem/1.35 "Courier New", Courier, "Liberation Mono", monospace;
+}
+.file-manager.commander-mode ::deep .host-file-delete-modal {
+    --dialog-paper: #a40000;
+    --dialog-ink: white;
+    --dialog-title: #ffff54;
+    --dialog-focus: #d1d6e4;
+}
+.file-manager.commander-mode ::deep .ui-modal-shell > .ui-modal-panel {
+    position: relative;
+    box-sizing: border-box;
+    width: min(68ch, 100%);
+    max-width: 100%;
+    max-height: calc(100dvh - 2em);
+    padding: .2em 1ch .75em;
+    color: var(--dialog-ink);
+    background: var(--dialog-paper);
+    border: 0;
+    border-radius: 0;
+    box-shadow: 1.5ch .8em 0 #0009;
+    overflow-wrap: anywhere;
+}
+.file-manager.commander-mode ::deep .ui-modal-shell.mc-help > .ui-modal-panel {
+    width: min(84ch, 100%);
+}
+.file-manager.commander-mode ::deep .ui-modal-panel::before {
+    content: "";
+    position: absolute;
+    inset: .85em 1ch .75em;
+    border: 1px solid currentColor;
+    pointer-events: none;
+}
+.file-manager.commander-mode ::deep .ui-modal-header {
+    position: relative;
+    display: block;
+    border: 0;
+    padding: 0 2ch;
+    text-align: center;
+    max-height: 30dvh;
+    overflow: auto;
+}
+.file-manager.commander-mode ::deep .ui-modal-title-block h2 {
+    background: var(--dialog-paper);
+    color: var(--dialog-title);
+    font: inherit;
+    font-weight: bold;
+    letter-spacing: normal;
+    width: fit-content;
+    max-width: calc(100% - 9ch);
+    padding: 0 1ch;
+    margin: auto;
+}
+.file-manager.commander-mode ::deep .ui-modal-header-right {
+    position: absolute;
+    top: 0;
+    left: 1.5ch;
+}
+.file-manager.commander-mode ::deep .ui-modal-body {
+    padding: .8em 2ch;
+    scrollbar-color: var(--dialog-ink) var(--dialog-paper);
+}
+.file-manager.commander-mode ::deep .ui-modal-shell :is(.ui-modal-footer, .host-file-rename-actions) {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: .25em 2ch;
+    border-top: 1px solid currentColor;
+    padding: .4em 1ch;
+}
+/* app.css enforces the standard toolbar button dimensions globally. Keep
+   its colour hooks, replacing the geometry only inside these dialogs. */
+.file-manager.commander-mode ::deep .ui-modal-shell button.ui-button {
+    --lms-action-background: var(--dialog-paper);
+    --lms-action-color: var(--dialog-ink);
+    --lms-action-shadow: none;
+    --radius-button: 0;
+    border: 0 !important;
+    font: inherit !important;
+    gap: 1ch !important;
+    min-height: 0 !important;
+    padding: .12em .5ch !important;
+    height: auto;
+    width: auto;
+    letter-spacing: normal;
+    transition: none;
+}
+.file-manager.commander-mode ::deep .ui-modal-shell .ui-button .ui-button-icon { display: none; }
+.file-manager.commander-mode ::deep .ui-modal-shell .ui-button .ui-button-label { font: inherit; color: inherit; }
+.file-manager.commander-mode ::deep .ui-modal-shell .ui-command-button::before { content: "["; }
+.file-manager.commander-mode ::deep .ui-modal-shell .ui-command-button::after { content: "]"; }
+.file-manager.commander-mode ::deep .ui-modal-header-right button.ui-icon-button { padding: 0 .5ch !important; }
+.file-manager.commander-mode ::deep .ui-modal-header-right button.ui-icon-button::before { content: "[×]"; }
+.file-manager.commander-mode ::deep .ui-modal-shell button.ui-button:enabled:is(:focus, :hover) {
+    --lms-action-background: var(--dialog-focus);
+    --lms-action-color: #000;
+    outline: none;
+}
+.file-manager.commander-mode ::deep .ui-modal-shell button.ui-button:focus-visible .ui-button-label {
+    font-weight: bold;
+}
+
+/* Preserve the existing prompts, fields, validation and confirmation steps. */
+.file-manager.commander-mode ::deep .ui-modal-shell :is(.ui-modal-title-block p, .meta-text, .callout,
+    .ui-field-label, .ui-field-helper, .host-file-delete-item-name, .host-file-delete-item-kind) {
+    font: inherit;
+    color: inherit;
+    letter-spacing: normal;
+    text-transform: none;
+    margin: 0;
+}
+.file-manager.commander-mode ::deep .ui-modal-shell :is(.surface-subcard, .callout) {
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: none;
+    box-shadow: none;
+    min-width: 0;
+}
+.file-manager.commander-mode ::deep .ui-modal-shell :is(.host-file-rename-card-header, .host-file-delete-card-header) h3 {
+    display: none;
+}
+.file-manager.commander-mode ::deep .ui-modal-shell .callout.error {
+    padding: .25em 1ch;
+    color: white;
+    background: #a40000;
+}
+.file-manager.commander-mode ::deep .host-file-rename-modal .ui-modal-body { padding-bottom: 0; }
+.file-manager.commander-mode ::deep .host-file-rename-actions { margin: 0 -2ch; }
+.file-manager.commander-mode ::deep .host-file-rename-modal input.ui-control-input {
+    border: 0;
+    border-radius: 0;
+    background: var(--dialog-focus);
+    color: black;
+    caret-color: black;
+    font: inherit;
+    min-height: 0;
+    padding: .2em .5ch;
+    box-shadow: none;
+}
+.file-manager.commander-mode ::deep .host-file-rename-modal input.ui-control-input:focus {
+    outline: 1px solid var(--dialog-title);
+    outline-offset: 1px;
+}
+.file-manager.commander-mode ::deep .host-file-rename-modal input::selection {
+    color: var(--dialog-focus);
+    background: black;
+}

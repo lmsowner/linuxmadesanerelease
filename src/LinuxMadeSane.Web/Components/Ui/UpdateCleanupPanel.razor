@@ -1,0 +1,96 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+@using LinuxMadeSane.Infrastructure.Services
+@inject UpdateCleanupService Cleanup
+
+<section class="surface-subcard cleanup">
+    <div class="section-heading">
+        <div>
+            <h2>Update cleanup</h2>
+            <p class="meta-text">Review downloaded packages and old kernels. Nothing is removed during the check.</p>
+        </div>
+        <UiCommandButton Label="@(busy ? "Working…" : "Check for cleanup")" Glyph="UiIconGlyph.Search" OnClick="CheckAsync" Disabled="@(busy || HostBusy)" />
+    </div>
+    @if (message is not null) { <p role="status" class="@(error ? "callout warning" : "meta-text")">@message</p> }
+    @if (plan is not null)
+    {
+        <div class="cleanup-options">
+            <div>
+                <h3>Downloaded updates</h3>
+                <strong>@Size(plan.CacheBytes)</strong>
+                <p class="meta-text">Clear cached APT downloads. Installed applications and updates stay in place.</p>
+                <UiCommandButton Label="Clear downloads" Glyph="UiIconGlyph.Delete" Disabled="@(HostBusy || busy || plan.CacheBytes == 0)" OnClick="@(() => confirm = CleanupTarget.Downloads)" />
+            </div>
+            <div>
+                <h3>Old kernels</h3>
+                <strong>@Size(plan.KernelBytes) · @plan.Packages.Length packages</strong>
+                <p class="meta-text">Running <b>@plan.Running</b> · Fallback <b>@(plan.Fallback ?? "Unavailable")</b></p>
+                @if (plan.Packages.Length > 0)
+                {
+                    <UiCommandButton Label="Review removal" Glyph="UiIconGlyph.Delete" Disabled="@(HostBusy || busy)" OnClick="@(() => confirm = CleanupTarget.OldKernels)" />
+                }
+                else
+                {
+                    <p>@(plan.Fallback is null ? "No matching fallback found. All kernels are protected." : "No older kernels marked unused by APT.")</p>
+                }
+            </div>
+        </div>
+        <p class="meta-text">Space estimates exclude generated boot files. Newer kernels, unrelated packages and system logs are left alone.</p>
+    }
+</section>
+
+@if (plan is not null && confirm is { } target)
+{
+    <UiModal IsOpen="true" Title="@(target == CleanupTarget.Downloads ? "Clear APT downloads?" : "Remove old kernels?")" OnClose="Cancel">
+        <p>@(target == CleanupTarget.Downloads
+            ? "APT will clear its local package cache. Downloads may be needed again for future installations."
+            : $"Keep the running kernel {plan.Running}, fallback {plan.Fallback} and newer versions. Only the packages below will be purged. This cannot be undone.")</p>
+        @if (target == CleanupTarget.OldKernels)
+        {
+            <ul>@foreach (var item in plan.Packages) { <li><code>@item</code></li> }</ul>
+        }
+        <div class="toolbar-row">
+            <UiCommandButton Label="Cancel" OnClick="Cancel" />
+            <UiCommandButton Label="@(target == CleanupTarget.Downloads ? "Clear downloads" : "Remove listed packages")"
+                             Glyph="UiIconGlyph.Delete" Variant="UiButtonVariant.Danger" OnClick="ApplyAsync" Disabled="@(HostBusy || busy)" />
+        </div>
+    </UiModal>
+}
+
+@code {
+    [Parameter] public bool HostBusy { get; set; }
+    private UpdateCleanupPlan? plan;
+    private CleanupTarget? confirm;
+    private string? message;
+    private bool busy, error;
+    private static string Size(long bytes) => SystemInfoValueFormatter.FormatRateSize(bytes);
+    private void Cancel() => confirm = null;
+    private Task CheckAsync() => RunAsync(null);
+    private Task ApplyAsync() => RunAsync(confirm);
+
+    private async Task RunAsync(CleanupTarget? target)
+    {
+        if (busy || HostBusy) return;
+        busy = true;
+        error = false;
+        confirm = null;
+        message = target is null ? "Checking APT and installed kernels…" : "Rechecking and applying cleanup…";
+        var approved = plan;
+        plan = null;
+        try
+        {
+            if (target is null)
+            {
+                plan = await Cleanup.PreviewAsync();
+                message = null;
+            }
+            else if (approved is not null) message = await Cleanup.ApplyAsync(approved, target.Value);
+        }
+        catch (Exception ex)
+        {
+            error = true;
+            message = ex is InvalidOperationException or UnauthorizedAccessException ? ex.Message : "Cleanup could not finish. Check APT and try again.";
+        }
+        finally { busy = false; }
+    }
+}

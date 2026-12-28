@@ -1,0 +1,85 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+
+@* Copyright (c) 2026 LMS Developer. All rights reserved. *@
+@inject HostBranding Branding
+@inject LinuxMadeSane.Core.Abstractions.ISavedCredentialAccessContext Access
+@inject NavigationManager Navigation
+
+<section class="surface-card login-design-picker">
+    <div class="login-design-heading">
+        <div>
+            <h2>Login design</h2>
+            <p class="meta-text">Choose how this machine looks before anyone signs in. Your sign-in methods stay the same.</p>
+        </div>
+        @if (Branding.Managed is null)
+        {
+            <div class="login-design-heading">
+            <UiSelectField TValue="string" Compact="true" aria-label="Filter login designs" @bind-Value="audience">
+                <option value="">All designs</option>
+                @foreach (var group in LoginBrand.Styles.Select(s => s.Audience).Distinct())
+                {
+                    <option value="@group">@group</option>
+                }
+            </UiSelectField>
+            <UiCommandButton Label="Save design" Glyph="UiIconGlyph.Save" Variant="UiButtonVariant.Primary"
+                             Disabled="@(busy || selected == Branding.Local.Style)" OnClick="SaveAsync" />
+            </div>
+        }
+    </div>
+    @if (message.Length > 0) { <p role="status" class="meta-text">@message</p> }
+    @if (Branding.Managed is { } managed)
+    {
+        <p class="callout info">Managed by @managed.Name. Change this design in Portal under Customer account → Branding.</p>
+        <div class="managed-design"><LoginIdentity Brand="managed" /></div>
+    }
+    else
+    {
+        <div class="design-grid" role="group" aria-label="Login designs">
+            @foreach (var style in LoginBrand.Styles.Where(s => string.IsNullOrEmpty(audience) || s.Audience == audience))
+            {
+                <div class="design-choice" @key="style.Id">
+                    <div class="design-sample" aria-hidden="true"><LoginIdentity Brand="@LoginBrand.Preset(style.Id)" /></div>
+                    <UiButton Class="design-button" Disabled="@busy" OnClick="@(() => Select(style.Id))"
+                              aria-pressed="@(selected == style.Id ? "true" : "false")">
+                        @style.Label
+                        @if (selected == style.Id) { <span aria-hidden="true"> ✓</span> }
+                    </UiButton>
+                </div>
+            }
+        </div>
+    }
+</section>
+
+@code {
+    private string selected = "classic", message = "";
+    private string audience = "";
+    private bool busy;
+    protected override void OnInitialized()
+    {
+        selected = Branding.Local.Style;
+        if (new Uri(Navigation.Uri).Query == "?saved=" + selected) message = "Login design saved.";
+    }
+
+    private void Select(string style)
+    {
+        selected = style;
+        message = selected == Branding.Local.Style ? "" : $"Save {LoginBrand.Styles.First(s => s.Id == selected).Label} to apply it to everyone on this machine.";
+    }
+
+    private async Task SaveAsync()
+    {
+        if (busy) return;
+        busy = true;
+        message = "Saving login design…";
+        try
+        {
+            await Branding.SaveAsync(selected, Access);
+            Navigation.NavigateTo("/system/appearance?saved=" + selected, forceLoad: true, replace: true);
+        }
+        catch (UnauthorizedAccessException) { message = "Sign in as a host administrator to change this design."; }
+        catch (InvalidOperationException ex) { message = ex.Message; }
+        catch (Exception) { message = "Could not save the design. Check write access to the LMS data directory."; }
+        finally { busy = false; }
+    }
+}

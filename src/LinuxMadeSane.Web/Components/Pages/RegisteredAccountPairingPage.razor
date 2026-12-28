@@ -1,0 +1,94 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+
+@page "/hosts/pair-account/{Id:guid}"
+@layout PopupLayout
+@using System.Security.Claims
+@using LinuxMadeSane.Core.Abstractions
+@inject ISecurityUserStore Users
+@inject BrowserRegistrationState State
+@using LinuxMadeSane.Application.Contracts.EdgeGateway
+@using Microsoft.AspNetCore.WebUtilities
+
+<PageTitle>Share LMS account</PageTitle>
+<main class="surface-card stack-list" aria-labelledby="pair-heading">
+    <h1 id="pair-heading">Share LMS account</h1>
+    @if (request == null)
+    {
+        <p role="status">This pairing request has expired or the connection was revoked. Choose Connect on the source LMS to start again.</p>
+    }
+    else if (Denied == "1")
+    {
+        <p role="alert">This account cannot be shared on this address. The destination may require its own passkey, or the source account may already have a different link.</p>
+        <div class="toolbar-row"><UiCommandButton Label="Continue with destination sign-in" Glyph="UiIconGlyph.Connect" Href="@request.Assertion.Path" /></div>
+    }
+    else
+    {
+        <p><strong>@request.Assertion.AccountName</strong> on <strong>@request.Assertion.Origin</strong> wants to use your LMS account on <strong>@request.Assertion.Host</strong>.</p>
+        @if (RegisteredAccountPairing.Approver(Context.User) == null)
+        {
+            <p>Sign in on this server to choose the account to share.</p>
+            <div class="toolbar-row"><UiCommandButton Label="Sign in to share account" Glyph="UiIconGlyph.Key" Variant="UiButtonVariant.Primary" Href="@Login" /></div>
+        }
+        else if (pending?.Challenge.OtpUri is { } otp)
+        {
+            <p>Scan the QR code for <strong>@request.Assertion.AccountName</strong> in an authenticator. The six-digit code confirms the new account on this server.</p>
+            <UiQrCode Payload="@otp" AriaLabel="Authenticator setup for the new destination account" />
+            <details><summary>Enter the setup key manually</summary><code>@QueryHelpers.ParseQuery(new Uri(otp).Query)["secret"]</code></details>
+            <form class="stack-list" method="post" action="@ApprovalUrl">
+                <AntiforgeryToken />
+                <input type="hidden" name="operation" value="verify" />
+                <UiOtpDigits Label="Authenticator code" Name="code" Required="true" FocusFirst="true" />
+                @if (Setup == "code") { <p role="alert">That code did not verify. Enter the current six-digit code.</p> }
+                <div class="toolbar-row">
+                    <UiCommandButton Type="submit" Label="Verify and connect" Glyph="UiIconGlyph.Connect" Variant="UiButtonVariant.Primary" />
+                    <UiCommandButton Label="Cancel" Href="/" />
+                </div>
+            </form>
+        }
+        else
+        {
+            @if (Setup == "expired") { <p role="alert">Setup expired. Start again to get a fresh QR code.</p> }
+            @if (Setup == "existing") { <p role="status">This account already exists. Choose Use another account to sign in and share it.</p> }
+            @if (Setup == "unlinked") { <p role="alert">The account was created, but the connection changed. Choose Connect again and sign in with the new account.</p> }
+            <p>Share <strong>@Context.User.FindFirstValue(ClaimTypes.Email)</strong> once to open this server directly on future connections.</p>
+            <form class="toolbar-row" method="post" action="@ApprovalUrl">
+                <AntiforgeryToken />
+                <UiCommandButton Type="submit" Label="Share account and continue" Glyph="UiIconGlyph.Connect" Variant="UiButtonVariant.Primary" />
+                <UiCommandButton Label="Use another account" Href="@Login" />
+                <UiCommandButton Label="Cancel" Href="/" />
+            </form>
+            @if (canCreate)
+            {
+                <form class="stack-list" method="post" action="@ApprovalUrl">
+                    <AntiforgeryToken />
+                    <input type="hidden" name="operation" value="create" />
+                    <p>To give <strong>@request.Assertion.AccountName</strong> a separate LMS account on this server, create one with its own authenticator.</p>
+                    <div class="toolbar-row"><UiCommandButton Type="submit" Label="Create and share a new account" Glyph="UiIconGlyph.Key" /></div>
+                </form>
+            }
+        }
+    }
+</main>
+
+@code {
+    [Parameter] public Guid Id { get; set; }
+    [SupplyParameterFromQuery(Name = "denied")] public string? Denied { get; set; }
+    [SupplyParameterFromQuery(Name = "setup")] public string? Setup { get; set; }
+    [CascadingParameter] private HttpContext Context { get; set; } = default!;
+    private RegisteredAccountRequest? request;
+    private RegisteredAccountEnrollment? pending;
+    private bool canCreate;
+    private string ApprovalUrl => RegisteredAccountPairing.Path(Id) + "/approve";
+    private string Login => QueryHelpers.AddQueryString(EdgeGatewayAuthenticationPaths.Login, "returnUrl", RegisteredAccountPairing.Path(Id));
+    protected override async Task OnParametersSetAsync()
+    {
+        Context.Response.Headers.CacheControl = "no-store";
+        Context.Response.Headers["Referrer-Policy"] = "same-origin";
+        request = RegisteredAccountPairing.Read(Context, Id);
+        var administrator = RegisteredAccountPairing.Approver(Context.User);
+        pending = RegisteredAccountPairing.Enrollment(State, Id, administrator);
+        canCreate = pending == null && administrator.HasValue && request?.Assertion.AccountName is { } email &&
+            RegisteredAccountPairing.IsAccountEmail(email) && await Users.FindByEmailAsync(email, Context.RequestAborted) == null;
+    }
+}

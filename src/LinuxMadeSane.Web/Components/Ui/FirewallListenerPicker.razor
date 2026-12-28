@@ -1,0 +1,68 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+
+@* Copyright (c) 2026 LMS Developer. All rights reserved. *@
+<div class="listener-picker">
+    <aside>
+        <div class="source">
+            <UiSelectField TValue="string" Label="Who can connect" Value="@source" ValueChanged="ChangeSource" Disabled="Disabled" Compact="true">
+                @if (client.Length > 0) { <option value="@client">This connection · @client</option> }
+                @foreach (var nic in networks.ClientNetworks)
+                {
+                    <option value="@nic.Network">@nic.Name · @nic.Network</option>
+                }
+                <option value="custom">Custom IP address or network</option>
+                <option value="any">Any client</option>
+            </UiSelectField>
+            @if (source == "custom")
+            {
+                <UiTextField Label="Client IP or network (CIDR)" @bind-Value="Selection.Source" Disabled="Disabled" Compact="true" />
+            }
+            @if (source == "any" || Selection.Source == "any")
+            {
+                <span class="callout warning">Anyone who can reach this server, including internet clients, can use the selected ports.</span>
+            }
+            else if (client.Length > 0)
+            {
+                <span>LMS sees this connection from <b>@client</b>. It’s the default so you can reconnect during the test. A VPN or proxy can change this address.</span>
+            }
+            else { <span>Enter the address your device uses to reach this server.</span> }
+        </div>
+        <div class="source">
+            <UiNetworkInterfaceIpPicker Label="Filter ports by server interface" Placeholder="All interfaces"
+                IncludeAllIpv4="false" IncludeLoopback="false" Disabled="Disabled" Value="@filter" ValueChanged="@(v => filter = v)" />
+            <span>Filters the list only. A rule for “All interfaces” applies to every server address.</span>
+        </div>
+        @ChildContent
+    </aside>
+    <ListeningServices Listeners="Listeners" Selection="Selection" Filter="@filter" Disabled="Disabled" />
+</div>
+@code {
+    [Parameter, EditorRequired] public IReadOnlyList<FirewallListeningPortViewModel> Listeners { get; set; } = [];
+    [Parameter, EditorRequired] public Choice Selection { get; set; } = new();
+    [Parameter] public RenderFragment? ChildContent { get; set; }
+    [Parameter] public bool Disabled { get; set; }
+    private readonly ProxyClientSelection networks = new();
+    private Choice? previous;
+    private string client = "", source = "", filter = "";
+    protected override void OnInitialized() => networks.LoadInterfaces();
+    protected override void OnParametersSet()
+    {
+        if (previous == Selection) return;
+        previous = Selection;
+        filter = "";
+        client = FirewallClientIpResolver.NormalizeBrowserAddress(Selection.Source) ?? "";
+        source = client.Length > 0 ? client : "custom";
+        Selection.Source = client;
+    }
+    private void ChangeSource(string value)
+    {
+        source = value;
+        Selection.Source = value == "custom" ? "" : value;
+    }
+    public sealed class Choice
+    {
+        public string Source { get; set; } = "";
+        public HashSet<FirewallListeningPortViewModel> Ports { get; } = [];
+    }
+}

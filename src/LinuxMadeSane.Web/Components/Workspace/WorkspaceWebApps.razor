@@ -1,0 +1,124 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+
+@* Copyright (c) 2026 LMS Developer. See LICENSE. *@
+@using LinuxMadeSane.Web.NativeWorkspace
+
+<link rel="stylesheet" href="/styles/application-workspace.css" />
+<link rel="stylesheet" href="/styles/workspace-web-apps.css?v=7" />
+<div class="page-tab-panel native-content" data-web-apps>
+    @if (Web.Error != null)
+    {
+        <p class="callout" role="status">@Web.Error</p>
+    }
+    @if (!Web.CanPublish)
+    {
+        <UiPanel Class="native-pair">
+            <h2 class="inventory-section-heading">Manage web apps</h2>
+            <p class="meta-text">Sign in with MFA or a passkey to manage web apps from this connection.</p>
+            <UiButton Href="/login?returnUrl=%2Fapplication-workspace%3Fweb">Sign in to LMS</UiButton>
+        </UiPanel>
+    }
+    else
+    {
+        <UiPanel Class="native-pair">
+            <h2 class="inventory-section-heading">Publish a web app</h2>
+            <p class="meta-text">Browser Mode opens the app through this LMS address. Use Compatibility Mode for apps that need their original URL or browser storage. The site keeps its own sign-in.</p>
+            @if (!Web.Installed)
+            {
+                <p class="callout">Compatibility Mode needs Docker. Open <a href="/home-lab/apps">Docker entries</a> to check installation. Browser Mode remains available.</p>
+            }
+            <details>
+                <summary>Optional dedicated hostname</summary>
+                <p class="meta-text">In <a href="/edge-gateway">Edge Gateway</a>, use a dedicated hostname with the Application Workspace access policy. Set the same protocol, private IP and port as the service, then apply the route. Choose that service here to see its matching hostname. Publishing here never creates a public route.</p>
+                <p class="meta-text">A dedicated hostname lets the app use normal browser storage and its own cookies. Use it only for trusted apps with a single service.</p>
+            </details>
+            @if (Web.Picker is { } access)
+            {
+                <WorkspaceServicePicker Access="access" />
+                <form id="web-publish" action="/application-workspace/web/publish" method="post" data-web-publish>
+                    <AntiforgeryToken />
+                    <div class="web-config" data-chromium="@(Web.Installed ? "yes" : "no")">
+                        <UiTextField @bind-Value="name" name="name" Compact="true" Label="Application name" aria-label="Application name" maxlength="80" required />
+                        <UiTextField @bind-Value="entry" name="entry" Compact="true" Label="Entry path, query and fragment" aria-label="Entry path" Placeholder="/ or /reports?view=week#today" maxlength="2048" required />
+                        <UiSelectField TValue="string" name="policy" Label="Who can open it" aria-label="Who can open it" Compact="true" Value="@("RequireMfa")">
+                            <option value="RequireMfa">MFA or passkey</option>
+                            <option value="RequirePasskey">Passkey only</option>
+                            <option value="RequireLogin">Signed-in LMS users</option>
+                            <option value="TemporaryIpApproval" disabled="@(Web.ChooseApprover && Web.Approvers.Count == 0)">@(Web.ChooseApprover ? "Temporary IP approval" : "Temporary IP approval · email me")</option>
+                            <option value="PassThrough">Everyone with Workspace access</option>
+                        </UiSelectField>
+                        <UiSelectField TValue="string" name="browser" Compact="true" Label="Opening mode" aria-label="Opening mode" Value="@string.Empty">
+                            <option value="">Compatibility Mode</option>
+                            <option value="local">Browser Mode</option>
+                            @foreach (var proxy in Web.Proxies)
+                            {
+                                <option value="@proxy.Key" data-target="@proxy.Target" hidden disabled>Browser Mode · @proxy.Host</option>
+                            }
+                        </UiSelectField>
+                        @if (Web.ChooseApprover && Web.Approvers.Count > 0)
+                        {
+                            <div data-web-approver hidden>
+                                <UiSelectField TValue="string" name="approver" Label="Send approval requests to" Compact="true" aria-label="Send approval requests to">
+                                    <option value="">Choose an LMS account</option>
+                                    @foreach (var user in Web.Approvers)
+                                    {
+                                        <option value="@user.Key">@user.Value</option>
+                                    }
+                                </UiSelectField>
+                            </div>
+                        }
+                        else if (Web.ChooseApprover)
+                        {
+                            <div class="meta-text">Temporary IP approval needs an enabled LMS account with an email address.</div>
+                        }
+                        <div class="meta-text">Use / only if the app opens at the root. Keep passwords and secret links out of the address.</div>
+                        <div class="meta-text" data-mode-hint>Browser Mode needs no public hostname.</div>
+                    </div>
+                    <div class="toolbar-row">
+                        <UiButton Type="submit" Disabled="@(!Web.Installed)">Publish web app</UiButton>
+                        <span class="meta-text" role="status">The tile will be visible to everyone in this CE Workspace.</span>
+                    </div>
+                </form>
+            }
+        </UiPanel>
+        <UiPanel Class="native-pair">
+            <h2 class="inventory-section-heading">Published web apps (@Web.Apps.Length)</h2>
+            @if (Web.Apps.Length == 0)
+            {
+                <p class="meta-text">Published web apps appear alongside Windows apps in Applications.</p>
+            }
+            @foreach (var app in Web.Apps)
+            {
+                <div class="web-row">
+                    <div><strong>@app.Name</strong><p class="meta-text">@app.Url</p>
+                    @foreach (var service in app.Additional)
+                    {
+                        <form class="toolbar-row" method="post" action="@($"/application-workspace/web/{app.Id}/remove-service")" data-remove-service>
+                            <AntiforgeryToken />
+                            <input type="hidden" name="service" value="@service.Key" />
+                            <span class="meta-text">Also allowed · @service.Address</span>
+                            <UiButton Type="submit" Variant="UiButtonVariant.Secondary" Title="@($"Remove access to {service.Address}")">Remove service</UiButton>
+                            <span class="meta-text" role="status"></span>
+                        </form>
+                    }
+                    </div>
+                    <span>@app.Policy</span>
+                    <WebAppMode Id="@app.Id" Name="@app.Name" BrowserKey="@app.OpeningKey" />
+                    <form method="post" action="@($"/application-workspace/web/{app.Id}/remove")" data-web-remove>
+                        <AntiforgeryToken />
+                        <UiButton Type="submit" Variant="UiButtonVariant.Secondary">Unpublish</UiButton>
+                        <span class="meta-text" role="status"></span>
+                    </form>
+                </div>
+            }
+        </UiPanel>
+    }
+</div>
+<script src="/scripts/workspace-web-apps.js?v=8"></script>
+
+@code {
+    [Parameter, EditorRequired] public LauncherData Model { get; set; } = default!;
+    private WebLauncher Web => Model.Web;
+    private string? name, entry;
+}

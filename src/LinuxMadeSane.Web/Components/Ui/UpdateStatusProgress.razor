@@ -1,0 +1,17 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+
+<div class="update-status-progress"
+     role="@(Active ? "progressbar" : null)"
+     aria-label="@(Active ? Label : null)"
+     aria-valuenow="@(Active ? Value : null)">
+    <div class="update-status-fill" style="@(Value is int percent ? $"width: {percent}%" : null)"></div>
+</div>
+
+@code {
+    [Parameter, EditorRequired] public string Label { get; set; } = "";
+    [Parameter] public bool Active { get; set; }
+    [Parameter] public int? Percent { get; set; }
+
+    private int? Value => Percent is int percent ? Math.Clamp(percent, 0, 100) : null;
+}

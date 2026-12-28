@@ -1,0 +1,59 @@
+/* Copyright (c) 2026 LMS Developer. All rights reserved.
+ * Applicable licence and release scope: see LICENSE.md for details. */
+
+.update-status-progress {
+    height: 0;
+    margin-top: 0;
+    opacity: 0;
+    overflow: hidden;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--color-accent) 14%, var(--color-line));
+    transition: height 180ms ease, margin-top 180ms ease, opacity 140ms ease;
+}
+
+.update-status-progress[role="progressbar"] {
+    height: 0.625rem;
+    margin-top: 0.75rem;
+    opacity: 1;
+}
+
+.update-status-fill {
+    height: 100%;
+    border-radius: inherit;
+    background: linear-gradient(90deg, var(--color-accent), var(--color-accent-bright));
+    transition: width 200ms ease;
+}
+
+/* Checks report milestones, not the fraction of work completed. Skip the bar on quick replies. */
+.update-status-progress[role="progressbar"]:not([aria-valuenow]) {
+    transition-delay: 600ms;
+}
+
+.update-status-progress[role="progressbar"]:not([aria-valuenow]) .update-status-fill {
+    background: linear-gradient(90deg,
+        var(--color-accent) 25%,
+        var(--color-accent-bright) 45%,
+        color-mix(in srgb, var(--color-accent-bright) 62%, white) 50%,
+        var(--color-accent-bright) 55%,
+        var(--color-accent) 75%);
+    background-size: 240% 100%;
+    animation: update-check 2.4s linear infinite;
+}
+
+@keyframes update-check {
+    from { background-position: 100% 0; }
+    to { background-position: 0 0; }
+}
+
+@starting-style {
+    .update-status-progress[role="progressbar"] {
+        height: 0;
+        margin-top: 0;
+        opacity: 0;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .update-status-progress, .update-status-fill { transition-duration: 0s; }
+    .update-status-progress[role="progressbar"]:not([aria-valuenow]) .update-status-fill { animation: none; }
+}

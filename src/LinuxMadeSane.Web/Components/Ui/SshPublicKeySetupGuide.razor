@@ -1,0 +1,67 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+@inject IJSRuntime JSRuntime
+@using LinuxMadeSane.Web.Services
+
+<details class="ssh-key-setup-guide">
+    <summary>Create a key on your device</summary>
+    <div class="stack-list ssh-key-setup-body">
+        <SshHelpLink Section="keys" Label="New to SSH? Start with the simple guide" />
+        <p>Create the key on the device you’ll sign in from. Keep the private key there. Copy only the public key into LMS.</p>
+        <div class="toolbar-row" aria-label="Your device's operating system">
+            @foreach (var platform in Platforms)
+            {
+                <button type="button" class="glass-button @(selectedPlatform == platform ? "glass-button-primary" : "glass-button-ghost")"
+                        aria-pressed="@(selectedPlatform == platform)" @onclick="@(() => ChoosePlatformAsync(platform))">@platform</button>
+            }
+        </div>
+        @if (selectedPlatform == "SSH app")
+        {
+            <ol>
+                <li>Create an Ed25519 key pair in your SSH app and protect it with a passphrase or the device's secure storage.</li>
+                <li>Export the OpenSSH public key, normally one line starting with <code>ssh-ed25519</code>.</li>
+                <li>Paste that line into Public key / certificate entries or import its <code>.pub</code> file. Never upload the private key.</li>
+            </ol>
+        }
+        else
+        {
+            <p>Open @(selectedPlatform == "Windows" ? "PowerShell" : "Terminal") as your normal user on your own device. Run each line:</p>
+            <pre><code>@KeyGenerationCommands</code></pre>
+            <UiCommandButton Label="Copy commands" Glyph="UiIconGlyph.Copy" OnClick="CopyCommandsAsync" />
+            @if (!string.IsNullOrWhiteSpace(copyStatus))
+            {
+                <p class="meta-text" role="status">@copyStatus</p>
+            }
+            <p class="meta-text">The filename includes this server and Linux user. Choose a passphrase when prompted. Existing key files are preserved; a complete existing pair is reused and only its public key is displayed.</p>
+        }
+        @if (IncludeConnectionGuide)
+        {
+            <SshClientConnectionGuide UserName="@UserName" MachineName="@MachineName" Windows="@(selectedPlatform == "Windows")" ShowCommand="@(selectedPlatform != "SSH app")" />
+        }
+    </div>
+</details>
+
+@code {
+    [Parameter] public string UserName { get; set; } = "username";
+    [Parameter] public string MachineName { get; set; } = Environment.MachineName;
+    private static readonly string[] Platforms = ["Windows", "macOS", "Linux", "SSH app"];
+    [Parameter] public bool IncludeConnectionGuide { get; set; } = true;
+    [Parameter] public string Platform { get; set; } = "Windows";
+    [Parameter] public EventCallback<string> PlatformChanged { get; set; }
+    private string selectedPlatform = "Windows";
+    protected override void OnInitialized() => selectedPlatform = Platform;
+    private async Task ChoosePlatformAsync(string platform)
+    {
+        selectedPlatform = platform;
+        copyStatus = null;
+        await PlatformChanged.InvokeAsync(platform);
+    }
+    private string? copyStatus;
+    private string KeyGenerationCommands => ClientSshKeyCommands.Generate(MachineName, UserName, selectedPlatform == "Windows");
+
+    private async Task CopyCommandsAsync()
+    {
+        var copied = await JSRuntime.InvokeAsync<bool>("lmsClipboard.writeText", KeyGenerationCommands);
+        copyStatus = copied ? "Commands copied. Run them on your own device." : "Select the commands and copy them manually.";
+    }
+}

@@ -1,0 +1,69 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+
+@using LinuxMadeSane.Infrastructure.Persistence
+<!DOCTYPE html>
+<html lang="en" data-lms-static-page><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Workspace | Linux Made Sane</title><script src="/scripts/theme.js"></script>
+<link rel="stylesheet" href="/styles/theme.css" /><link rel="stylesheet" href="/styles/ui.css" />
+<link rel="stylesheet" href="/app.css" /><link rel="stylesheet" href="/LinuxMadeSane.Web.styles.css" />
+<link rel="stylesheet" href="/styles/consumer-workspace.css" /></head>
+<body><main class="workspace-launcher inventory-copy">
+<header><h1 class="compact-page-heading">LMS Workspace</h1>
+@if (SignedIn)
+{
+    <form method="post" action="/apps/logout"><AntiforgeryToken /><UiButton Type="submit" Variant="UiButtonVariant.Secondary">Sign out</UiButton></form>
+}
+</header>
+@if (PortalSession)
+{
+    <p>Open applications and desktops from your organisation’s Portal Workspace.</p>
+}
+else if (!SignedIn)
+{
+    <section class="surface-subcard"><h2 class="inventory-section-heading">Sign in</h2>
+    <UiButton id="workspace-signin">Sign in with a passkey</UiButton>
+    <p role="status" class="workspace-status">@Error</p>
+    <details open="@(!string.IsNullOrEmpty(Error))"><summary>Use an authenticator code</summary>
+    <form method="post" action="/apps/otp" class="workspace-login"><AntiforgeryToken />
+    <label>Email<input type="email" name="email" required autocomplete="username" /></label>
+    <label>Authenticator code<input name="otp" required pattern="[0-9]{6}" maxlength="6" inputmode="numeric" autocomplete="one-time-code" /></label>
+    <UiButton Type="submit">Sign in</UiButton></form></details></section>
+}
+else
+{
+    <section aria-label="Applications and desktops">
+    <div class="workspace-controls">
+    <label>Search<input id="workspace-search" type="search" placeholder="Applications and desktops" /></label>
+    <label>Show<select id="workspace-filter"><option value="all">All resources</option><option value="fav">Favourites</option><option value="recent">Recently opened</option></select></label>
+    </div>
+    @if (Resources.Length == 0) { <p>Your administrator hasn’t assigned any applications or desktops to you yet.</p> }
+    <div class="workspace-tiles">
+    @foreach (var r in Resources)
+    {
+        var visit = Visits.FirstOrDefault(v => v.ResourceId == r.Id);
+        <article class="surface-subcard" data-search="@($"{r.Category} {r.Name} {r.Description}")" data-fav="@(visit?.Favourite == true ? "yes" : "no")" data-opened="@(visit?.LastOpenedUtc?.ToUnixTimeSeconds() ?? 0)">
+        <div class="workspace-kind"><UiIcon Name="@(Enum.TryParse<UiIconName>(r.Icon, out var icon) ? icon : r.Desktop ? UiIconName.SystemInfo : UiIconName.Services)" />
+        <small>@(string.IsNullOrWhiteSpace(r.Category) ? r.Desktop ? "Desktop" : "Application" : r.Category)</small></div>
+        <h2 class="inventory-section-heading">@r.Name</h2>@if (r.Description.Length > 0) { <p>@r.Description</p> }
+        <div class="workspace-actions">
+        <form action="@($"/apps/{r.Id}/launch")" method="post" target="@(r.OpenNewTab ? "_blank" : "_self")" rel="noopener"><AntiforgeryToken />
+        <UiButton Type="submit">Open</UiButton></form>
+        <form action="@($"/apps/{r.Id}/favourite")" method="post"><AntiforgeryToken />
+        <UiButton Type="submit" Variant="UiButtonVariant.Secondary">@(visit?.Favourite == true ? "Remove favourite" : "Favourite")</UiButton></form>
+        </div></article>
+    }
+    </div><p id="workspace-empty" hidden>No matching resources.</p></section>
+    <details><summary>Sign-in settings</summary>
+    <CompactUIButton Label="Add a passkey" id="workspace-enrol" Glyph="UiIconGlyph.Lock" />
+    <p class="workspace-status" role="status"></p></details>
+}
+</main><script src="/scripts/passkeys.js"></script><script src="/scripts/consumer-workspace.js"></script></body></html>
+
+@code {
+    [Parameter] public bool PortalSession { get; set; }
+    [Parameter] public bool SignedIn { get; set; }
+    [Parameter] public string Error { get; set; } = "";
+    [Parameter] public WorkspaceResource[] Resources { get; set; } = [];
+    [Parameter] public WorkspaceVisit[] Visits { get; set; } = [];
+}

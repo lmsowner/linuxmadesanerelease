@@ -1,0 +1,61 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+@inject IJSRuntime JS
+
+<section class="stack-list install-commands" aria-labelledby="install-commands-title">
+    <header>
+        <h2 id="install-commands-title" class="inventory-section-heading">Install or uninstall LMS Community Edition</h2>
+        <p>Copy a command and run it in a terminal on the target Linux machine with sudo access.</p>
+    </header>
+    <div class="install-channels">
+        @foreach (var channel in Channels)
+        {
+            var url = ApplicationReleaseChannel.Url(AboutCredits.WebsiteUrl + "/install.sh", channel.Id);
+            var install = $"curl -fsSL '{url}' | sudo bash";
+            <section class="surface-subcard" aria-label="@channel.Name">
+                <header class="toolbar-row">
+                    <h3 class="inventory-section-heading">@channel.Name</h3>
+                    <span class="status-pill neutral">@channel.Description</span>
+                </header>
+                @Command(channel.Name, "Install", install)
+                @Command(channel.Name, "Uninstall", install + " -s -- --uninstall")
+            </section>
+        }
+    </div>
+    <p>Both uninstall commands remove the LMS service and application from that machine. Your data and settings are kept.</p>
+</section>
+
+@code {
+    private static readonly (string Id, string Name, string Description)[] Channels =
+    [
+        ("stable", "Stable", "Approved releases"),
+        ("development", "Development", "Latest builds")
+    ];
+    private string? activeCommand;
+    private string? feedback;
+    private bool copying;
+
+    private RenderFragment Command(string channel, string action, string text) => @<div class="install-command">
+        <div class="toolbar-row">
+            <strong>@action</strong>
+            <span role="status">@(text == activeCommand ? feedback : null)</span>
+            <UiIconButton Label="@($"Copy {channel} {action.ToLowerInvariant()} command")"
+                          Glyph="UiIconGlyph.Copy" Variant="UiButtonVariant.Toolbar"
+                          data-copy-on-click="true" data-copy-text="@text" Disabled="@copying"
+                          OnClick="@(() => CopyAsync(text))" />
+        </div>
+        <code>@text</code>
+    </div>;
+
+    private async Task CopyAsync(string text)
+    {
+        activeCommand = text;
+        copying = true;
+        feedback = "Copying…";
+        var copied = false;
+        try { copied = await JS.InvokeAsync<bool>("lmsClipboard.finishCopy", text); }
+        catch (Exception ex) when (ex is JSException or OperationCanceledException) { }
+        finally { copying = false; }
+        feedback = copied ? "Copied" : "Select the command and copy it manually.";
+    }
+}

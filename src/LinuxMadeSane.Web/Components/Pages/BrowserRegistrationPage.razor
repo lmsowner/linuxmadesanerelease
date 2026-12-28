@@ -1,0 +1,74 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+
+@page "/hosts/approve-registration/{Id:guid}"
+@page "/hosts/repair-error"
+@rendermode InteractiveServer
+@using Microsoft.AspNetCore.Components.Authorization
+@using System.Security.Claims
+@inject NavigationManager Navigation
+@inject BrowserRegistration Registration
+@using LinuxMadeSane.Application.Contracts.EdgeGateway
+
+<PageTitle>Repair connection</PageTitle>
+@if (invitation != null || failed)
+{
+    <section class="surface-card stack-list">
+        <h2>Repair connection</h2>
+        @if (invitation != null && !failed)
+        {
+            <p>Allow <strong>@invitation.Account</strong> on <strong>@invitation.Source</strong> to connect as <strong>@actor?.Identity?.Name</strong>?</p>
+            <div class="toolbar-row"><UiCommandButton Label="Approve repair" Disabled="@busy" OnClick="AcceptAsync" /><UiCommandButton Label="Cancel" Href="/" /></div>
+        }
+        @if (failed) { <p role="alert">@message</p><a href="/hosts">Back to hosts</a> }
+    </section>
+}
+else
+{
+    <p role="status" class="meta-text">Opening LMS…</p>
+}
+@code {
+    [Parameter] public Guid Id { get; set; }
+    [SupplyParameterFromQuery] public string? Message { get; set; }
+    [SupplyParameterFromQuery(Name="source")] public string? Source { get; set; }
+    [CascadingParameter] private Task<AuthenticationState>? Authentication { get; set; }
+    private ClaimsPrincipal? actor;
+    private RegistrationInvitation? invitation;
+    private string message = "";
+    private bool busy, failed;
+    private string Origin => new Uri(Navigation.BaseUri).GetLeftPart(UriPartial.Authority);
+    protected override async Task OnAfterRenderAsync(bool first)
+    {
+        if (!first) return;
+        await RunAsync(async () =>
+        {
+            actor = Authentication == null ? null : (await Authentication).User;
+            var path = new Uri(Navigation.Uri).AbsolutePath;
+            if (path == "/hosts/repair-error")
+            {
+                failed = true;
+                message = Message ?? "The connection could not be repaired.";
+                return;
+            }
+            if (actor == null || BrowserRegistration.SignedInAccount(actor) == null ||
+                !long.TryParse(actor.FindFirstValue("auth_time"), out var time) || !DirectLmsConnect.Fresh(time))
+            {
+                Navigation.NavigateTo(EdgeGatewayAuthenticationPaths.Login + "?returnUrl=" +
+                    Uri.EscapeDataString(new Uri(Navigation.Uri).PathAndQuery), forceLoad: true, replace: true);
+                return;
+            }
+            invitation = await Registration.InspectAsync(Id, Source ?? "", Origin, actor);
+        });
+        StateHasChanged();
+    }
+    private Task AcceptAsync() => RunAsync(async () =>
+        Navigation.NavigateTo(await Registration.AcceptAsync(invitation!, actor!), forceLoad: true, replace: true));
+    private async Task RunAsync(Func<Task> action)
+    {
+        if (busy) return;
+        busy = true;
+        try { await action(); }
+        catch (Exception ex) { failed = true; message = ex.Message; }
+        finally { busy = false; }
+    }
+}

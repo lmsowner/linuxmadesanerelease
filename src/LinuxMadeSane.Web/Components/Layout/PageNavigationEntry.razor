@@ -1,0 +1,19 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+@using LinuxMadeSane.Web.Services
+<div data-navigation-destination="@Item.Href">
+@if (Item.Children is { Count: > 0 })
+{
+    <UiContextSubmenu Label="@Item.Label" Glyph="UiIconGlyph.FolderOpen">
+        <UiContextMenuButton Label="@($"Open {Item.Label}")" Href="@Item.Href" Glyph="UiIconGlyph.FolderOpen" />
+        @foreach (var child in Item.Children) { <PageNavigationEntry Item="child" /> }
+    </UiContextSubmenu>
+}
+else
+{
+    <UiContextMenuButton Label="@Item.Label" Href="@Item.Href" Glyph="UiIconGlyph.FolderOpen" />
+}
+</div>
+@code {
+    [Parameter, EditorRequired] public PageNavigationItem Item { get; set; } = default!;
+}
