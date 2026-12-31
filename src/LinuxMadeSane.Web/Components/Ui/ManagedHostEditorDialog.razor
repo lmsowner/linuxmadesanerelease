@@ -14,18 +14,23 @@
 @if (IsOpen)
 {
     <div class="page-shell managed-host-editor-page">
-        <UiHeroPanel Compact="true" Title="@(IsEditMode ? $"Edit {Editor.Name}" : "Add host")" />
+        <div class="managed-host-editor-title">
+            <h2>@(IsEditMode ? $"Edit {Editor.Name}" : "Add host")</h2>
+            @if (!IsEditMode && !GuestLogin)
+            {
+                <UiCommandButton Label="Register LMS device" Href="/hosts/register-lms" Variant="UiButtonVariant.Ghost" />
+            }
+        </div>
         <section class="surface-card stack-list">
         <EditForm id="@formId" Model="@Editor" OnValidSubmit="HandleSaveAsync" class="managed-host-editor-form">
             <DataAnnotationsValidator />
-            <SavedCredentialPicker @key="Editor" @ref="credentialPicker" ShowAddButton="true" AddRequested="OpenCredentialEditorAsync" SavedOnly="true" Cleared="ClearSavedCredentialAsync" Selected="ApplySavedCredentialAsync" Disabled="@(IsBusy || IsTestingConnection)" />
+
 
             <div class="managed-host-editor-grid managed-host-editor-grid-primary">
                     <UiComboboxField TValue="ManagedHostKind"
                                    @bind-Value="Editor.HostKind"
                                    Label="Host type"
-                                   Helper="Mark this as an LMS host only when that machine also runs Linux Made Sane."
-                                   Disabled="@IsLocalManagedHost"
+                                   Disabled="@(IsLocalManagedHost || GuestLogin)"
                                    Compact="true"
                                    data-testid="managed-host-kind">
                         <option value="@ManagedHostKind.SshHost">SSH host</option>
@@ -47,13 +52,14 @@
                                        ValueChanged="HandleHostnameChangedAsync"
                                        ValueExpression="() => Editor.Hostname"
                                        class="ui-control-input managed-host-editor-hostname-input"
+                                       disabled="@(GuestLogin || SelectedLoginHasServer)"
                                        data-testid="managed-host-hostname"
                                        placeholder="server01.example.net" />
                             <UiIconButton Label="Lookup SSH hosts"
                                           Title="Lookup SSH hosts on the LMS LAN or tailnet"
                                           Glyph="UiIconGlyph.Search"
                                           Class="managed-host-editor-input-suffix-button"
-                                          Disabled="@(IsBusy || IsTestingConnection || IsDiscoveringHosts)"
+                                          Disabled="@(GuestLogin || SelectedLoginHasServer || IsBusy || IsTestingConnection || IsDiscoveringHosts)"
                                           OnClick="OpenHostLookupDialog" />
                         </div>
                     </ChildContent>
@@ -75,14 +81,60 @@
                                step="1"
                                inputmode="numeric"
                                Compact="true"
+                               Disabled="@(GuestLogin || SelectedLoginHasServer)"
                                data-testid="managed-host-port" />
 
             </div>
 
-            @if (!string.IsNullOrWhiteSpace(Editor.Username))
+            <div class="managed-host-login">
+                <h3>SSH login</h3>
+                <SavedCredentialPicker InlineManageButton="true" HostLogin="@(!GuestLogin)" @key="Editor" @ref="credentialPicker" ShowAddButton="true" AddRequested="OpenCredentialEditorAsync" SavedOnly="@GuestLogin" Cleared="ClearSavedCredentialAsync" Selected="ApplySavedCredentialAsync" Disabled="@(IsBusy || IsTestingConnection)" />
+            @if (GuestLogin)
             {
-                <p class="meta-text">This LMS connects to <strong>@Editor.Hostname</strong> as <strong>@Editor.Username</strong> · @GetAuthenticationOptionLabel(Editor.PrimaryAuthenticationType)@(selectedCredentialId.HasValue ? " · from saved credentials" : " · existing host login")</p>
+                <UiTextField Value="@Editor.Username" ValueChanged="HandleUsernameChangedAsync" ValueExpression="() => Editor.Username"
+                             Label="Guest username" Helper="Enter the user you created on this machine. The saved key stays unchanged."
+                             Disabled="@(IsBusy || IsTestingConnection)" Compact="true" data-testid="guest-username" />
             }
+            @if (!GuestLogin && !IsLocalManagedHost && !selectedCredentialId.HasValue)
+            {
+                <div class="managed-host-editor-grid managed-host-editor-grid-auth">
+                    <UiTextField Label="Username" Value="@Editor.Username" ValueChanged="HandleUsernameChangedAsync" ValueExpression="() => Editor.Username"
+                                 Placeholder="SSH username" Autocomplete="username" Compact="true" />
+                    <UiComboboxField TValue="AuthenticationType" Label="Authentication" Value="@Editor.PrimaryAuthenticationType"
+                                     ValueChanged="ChangeLoginModeAsync" ValueExpression="() => Editor.PrimaryAuthenticationType" Compact="true">
+                        @foreach (var method in PrimaryAuthenticationOptions)
+                        {
+                            <option value="@method">@GetAuthenticationOptionLabel(method)</option>
+                        }
+                    </UiComboboxField>
+                    @if (ManagedHostAuthenticationPolicy.UsesPassword(Editor.PrimaryAuthenticationType))
+                    {
+                        <UiTextField Label="Password" Type="password" Autocomplete="new-password" @bind-Value="Editor.Password"
+                                     Placeholder="@(Editor.HasStoredPassword && !Editor.ClearStoredPassword ? "Keep saved password" : "SSH password")" Compact="true" />
+                    }
+                    @if (ManagedHostAuthenticationPolicy.UsesPrivateKeyMaterial(Editor.PrimaryAuthenticationType))
+                    {
+                        <UiTextField Label="Key passphrase" Type="password" Autocomplete="new-password" @bind-Value="Editor.PrivateKeyPassphrase"
+                                     Placeholder="@(Editor.HasStoredPrivateKeyPassphrase && !Editor.ClearStoredPrivateKeyPassphrase ? "Keep saved passphrase" : "Optional")" Compact="true" />
+                    }
+                </div>
+                @if (ManagedHostAuthenticationPolicy.UsesPrivateKeyMaterial(Editor.PrimaryAuthenticationType))
+                {
+                    <UiTextAreaField Label="Private key" Value="@Editor.PrivateKey" ValueChanged="HandlePrivateKeyChangedAsync"
+                                     ValueExpression="() => Editor.PrivateKey" Rows="4" Compact="true"
+                                     Placeholder="@(Editor.HasStoredPrivateKey && !Editor.ClearStoredPrivateKey ? "Keep saved key" : "Paste SSH private key")" />
+                }
+            }
+            else if (selectedCredentialId.HasValue)
+            {
+                @if (selectedKeyNeedsUsername)
+                {
+                    <UiTextField Label="Username" Value="@Editor.Username" ValueChanged="HandleUsernameChangedAsync"
+                                 ValueExpression="() => Editor.Username" Placeholder="SSH username" Autocomplete="username" Compact="true" />
+                }
+                <p class="meta-text">@Editor.Username · @GetAuthenticationOptionLabel(Editor.PrimaryAuthenticationType)</p>
+            }
+            </div>
             @if (!string.IsNullOrWhiteSpace(credentialNotice)) { <p class="callout info">@credentialNotice</p> }
 
             <details class="managed-host-editor-advanced">
@@ -155,22 +207,19 @@
                                  Variant="UiButtonVariant.ActionSubtle"
                                  Disabled="@(IsBusy || IsTestingConnection || !HasConnectionCredentials)"
                                  OnClick="HandleTestConnectionAsync" />
-                <UiCommandButton Label="Close"
+                <UiCommandButton Label="Cancel"
                                  Glyph="UiIconGlyph.Clear"
                                  Variant="UiButtonVariant.Ghost"
                                  Disabled="@(IsBusy || IsTestingConnection)"
                                  OnClick="OnClose" />
-                <UiCommandButton Label="@(IsBusy ? "Saving..." : "Save host")"
+                <UiCommandButton Label="@(IsBusy ? "Saving..." : GuestLogin ? "Test and save host" : "Save host")"
                                  Glyph="UiIconGlyph.Save"
                                  Disabled="@(IsBusy || IsTestingConnection || !HasConnectionCredentials)"
                                  Type="submit"
                                  form="@formId" />
             </div>
         </div>
-        @if (!IsEditMode)
-        {
-            <details><summary>Other connection options</summary><a href="/hosts/register-lms">Use an existing device registration</a></details>
-        }
+
         </section>
     </div>
 }
@@ -286,10 +335,13 @@
 @code {
     private SavedCredentialPicker? credentialPicker;
     private SavedCredentialsPanel? credentialEditor;
-    private Task OpenCredentialEditorAsync() => credentialEditor?.OpenCreateAsync(Editor.Name, Editor.Hostname, Editor.Port) ?? Task.CompletedTask;
+    private Task OpenCredentialEditorAsync() => credentialEditor?.OpenCreateAsync(Editor.Name, Editor.Hostname, Editor.Port, username: Editor.Username) ?? Task.CompletedTask;
     private Task SelectCreatedCredentialAsync(SavedConnectionCredentialSummary saved) => credentialPicker?.SelectCreatedAsync(saved.Id) ?? Task.CompletedTask;
 
     private Guid? selectedCredentialId;
+    private bool reusableKey;
+    private bool selectedKeyNeedsUsername;
+    private bool SelectedLoginHasServer => Editor.BoundSshLoginId.HasValue && !reusableKey;
     private string? credentialDefaultName;
     private string? credentialDefaultHostname;
     private int? credentialDefaultPort;
@@ -298,9 +350,23 @@
     private string originalUsername = "";
     private AuthenticationType originalAuthentication;
     private AuthenticationType? originalFallback;
-    private bool HasConnectionCredentials => IsEditMode || selectedCredentialId.HasValue && !string.IsNullOrWhiteSpace(Editor.Username);
+    private bool HasConnectionCredentials => IsLocalManagedHost ||
+        !string.IsNullOrWhiteSpace(Editor.Username) && (selectedCredentialId.HasValue ||
+            (!ManagedHostAuthenticationPolicy.UsesPassword(Editor.PrimaryAuthenticationType) || Editor.HasStoredPassword && !Editor.ClearStoredPassword || !string.IsNullOrEmpty(Editor.Password)) &&
+            (!ManagedHostAuthenticationPolicy.UsesPrivateKeyMaterial(Editor.PrimaryAuthenticationType) || Editor.HasStoredPrivateKey && !Editor.ClearStoredPrivateKey || !string.IsNullOrWhiteSpace(Editor.PrivateKey)));
+
+    private Task ChangeLoginModeAsync(AuthenticationType mode)
+    {
+        Editor.FallbackAuthenticationType = null;
+        Editor.ClearStoredPassword = !ManagedHostAuthenticationPolicy.UsesPassword(mode);
+        Editor.ClearStoredPrivateKey = Editor.ClearStoredPrivateKeyPassphrase = !ManagedHostAuthenticationPolicy.UsesPrivateKeyMaterial(mode);
+        if (Editor.ClearStoredPassword) Editor.Password = "";
+        if (Editor.ClearStoredPrivateKey) Editor.PrivateKey = Editor.PrivateKeyPassphrase = "";
+        return HandlePrimaryAuthenticationTypeChangedAsync(mode);
+    }
     private Task ClearSavedCredentialAsync()
     {
+        Editor.BoundSshLoginId = null;
         selectedCredentialId = null;
         credentialNotice = null;
         Editor.Password = ""; Editor.PrivateKey = ""; Editor.PrivateKeyPassphrase = "";
@@ -316,13 +382,16 @@
     {
         var saved = credential.Summary;
         selectedCredentialId = saved.Id;
-        credentialNotice = string.IsNullOrWhiteSpace(saved.Username) && !IsEditMode ? "Add a username to this entry in Manage saved credentials before using it for a new host." : null;
+        reusableKey = saved.Kind == ConnectionCredentialKind.SshKeyPair && string.IsNullOrWhiteSpace(saved.Server);
+        selectedKeyNeedsUsername = saved.Kind == ConnectionCredentialKind.SshKeyPair && string.IsNullOrWhiteSpace(saved.Username);
+        Editor.BoundSshLoginId = credentialPicker?.RestrictedHostLogin == true ? saved.Id : null;
+        credentialNotice = saved.Kind != ConnectionCredentialKind.SshKeyPair && string.IsNullOrWhiteSpace(saved.Username) && !IsEditMode && !GuestLogin ? "Add a username to this entry in Manage saved credentials before using it for a new host." : null;
         if (string.IsNullOrWhiteSpace(Editor.Name) || Editor.Name == credentialDefaultName)
         {
             Editor.Name = saved.Name;
             credentialDefaultName = Editor.Name;
         }
-        if (!string.IsNullOrWhiteSpace(saved.Server))
+        if (!GuestLogin && !string.IsNullOrWhiteSpace(saved.Server))
         {
             if (string.IsNullOrWhiteSpace(Editor.Hostname) || Editor.Hostname == credentialDefaultHostname)
             {
@@ -335,8 +404,13 @@
                 credentialDefaultPort = Editor.Port;
             }
         }
+        if (Editor.BoundSshLoginId.HasValue && !string.IsNullOrWhiteSpace(saved.Server))
+        {
+            Editor.Hostname = saved.Server;
+            Editor.Port = saved.Port;
+        }
         if (!string.IsNullOrWhiteSpace(saved.Username)) Editor.Username = saved.Username;
-        else if (!IsEditMode) Editor.Username = "";
+        else if (!IsEditMode && !GuestLogin && saved.Kind != ConnectionCredentialKind.SshKeyPair) Editor.Username = "";
         if (workingDirectoryFollowsUserHome) Editor.DefaultWorkingDirectory = SuggestedHomeDirectory;
         Editor.Password = credential.Password;
         Editor.PrivateKey = credential.PrivateKey;
@@ -362,6 +436,8 @@
     [Parameter] public string StatusTone { get; set; } = "info";
     [Parameter] public EventCallback OnClose { get; set; }
     [Parameter] public EventCallback OnSave { get; set; }
+    [Parameter] public Func<Task<HostConnectionTestResult>>? TestGuestLogin { get; set; }
+    private bool GuestLogin => TestGuestLogin != null;
 
     private SshKeyGenerationProfile SelectedKeyGenerationProfile { get; set; } = SshKeyGenerationProfile.Ed25519;
 
@@ -631,7 +707,7 @@
 
         try
         {
-            var result = await HostService.TestConnectionAsync(Editor);
+            var result = TestGuestLogin != null ? await TestGuestLogin() : await HostService.TestConnectionAsync(Editor);
             ConnectionTestMessage = string.IsNullOrWhiteSpace(result.Detail)
                 ? result.Summary
                 : $"{result.Summary} {result.Detail}";
@@ -800,8 +876,8 @@
         }
 
         HostDiscoveryMessage = host.IsLinuxMadeSaneHost
-            ? $"Using {host.Target} as an LMS host. Choose a saved credential entry, then test and save the host."
-            : $"Using {host.Target}. Choose a saved credential entry, then test and save the host.";
+            ? $"Using {host.Target} as an LMS host. Enter or select the SSH login."
+            : $"Using {host.Target}. Enter or select the SSH login.";
         HostDiscoveryTone = "success";
         ShowHostLookupDialog = false;
         ClearConnectionTestState();

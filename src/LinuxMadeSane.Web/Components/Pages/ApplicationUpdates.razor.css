@@ -83,7 +83,6 @@
 
 /* TabControl renders the panel element, outside this page's CSS scope. */
 .application-updates-shell ::deep .updates-tab-panel {
-    container-type: inline-size;
     display: grid;
     grid-template-columns: minmax(0, 1fr);
     align-content: start;
@@ -97,7 +96,7 @@
 
 .updates-package-pair {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(100%, 22.5rem), 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 34rem), 1fr));
     gap: var(--space-4);
     margin-top: var(--space-4);
 }
@@ -219,10 +218,7 @@
 }
 
 .updates-package-table {
-    /* The table can be half the width of the tab that contains it. */
-    container-type: inline-size;
     display: grid;
-    grid-template-columns: minmax(0, 1fr);
     gap: 0.35rem;
 }
 
@@ -409,33 +405,9 @@
 }
 
 @container (max-width: 34rem) {
-    .updates-package-head,
     .updates-package-row {
-        grid-template-columns: minmax(0, 1.4fr) repeat(3, minmax(0, 1fr));
-        gap: 0.45rem;
-        padding-inline: 0.4rem;
+        grid-template-columns: 1fr;
     }
-}
-
-@container (max-width: 26rem) {
-    .updates-package-row {
-        grid-template-columns: minmax(0, 1fr);
-        padding-inline: 0.7rem;
-    }
-
-    .updates-package-row > span:not(:first-child) {
-        display: grid;
-        grid-template-columns: 5rem minmax(0, 1fr);
-    }
-
-    .updates-package-row > span::before {
-        color: var(--color-text-muted);
-        font-size: 0.78rem;
-    }
-
-    .updates-package-row > span:nth-child(2)::before { content: "Installed"; }
-    .updates-package-row > span:nth-child(3)::before { content: "Available"; }
-    .updates-package-row > span:nth-child(4)::before { content: "Channel"; }
 
     .updates-package-head {
         display: none;

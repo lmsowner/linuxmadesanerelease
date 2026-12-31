@@ -1,0 +1,239 @@
+@* Copyright (c) 2026 LMS Developer. See LICENSE.md. *@
+@using LinuxMadeSane.Web.Services.Virtualisation
+@using LinuxMadeSane.Application.Interfaces
+@using LinuxMadeSane.Core.Abstractions
+@inject ISavedConnectionCredentialService Credentials
+@inject ISavedCredentialAccessContext Access
+@inject Provisioner Provisioning
+
+<h2>Create virtual machine</h2>
+<p class="meta-text">@Stage</p>
+<div class="vm-steps">
+    @if (images.Length == 0)
+    {
+        <p>There are no approved images for @Host.Architecture yet. Open Images &amp; ISOs to paste an image URL.</p>
+        <UiCommandButton Label="Images &amp; ISOs" Href="/virtualisation/images" Glyph="UiIconGlyph.Download" />
+    }
+    else if (step == 1)
+    {
+        <UiSelectField TValue="string" Label="Operating system or installer" @bind-Value="imageId" @bind-Value:after="Suggest">
+            @foreach (var item in images)
+            {
+                <option value="@item.Id">@item.Name · @Kind(item)</option>
+            }
+        </UiSelectField>
+        <p>@(Image.Kind switch
+            {
+                "cloud" => "LMS sets up your administrator account and SSH key on first boot.",
+                "iso" => "Use the console to install the operating system on a new blank disk.",
+                "appliance" => "Follow the appliance’s own setup instructions after it starts.",
+                _ => "LMS copies the disk. Sign in using its existing account."
+            })</p>
+        <p class="meta-text">LMS checks the local image before creating the machine.</p>
+    }
+    else if (step == 2)
+    {
+        <p><strong>@Image.Name</strong> · @Kind(Image)</p>
+        <VmResourcePicker Sizing="sizing" @bind-Value="allocation" Disabled="@busy" />
+        @if (Image.Download?.Size is { } savedSize && !sizing.Fits(savedSize))
+        {
+            <p role="status">The saved size no longer fits this host. Check the new values before continuing.</p>
+        }
+        <p>Disks grow as you use them. Keep free space for other machines.</p>
+    }
+    else
+    {
+        <p><strong>@Image.Name</strong> · @VmSizing.Summary(allocation)</p>
+        @if (Image.Kind == "iso")
+        {
+            <p class="meta-text">After the VM starts, open its console to finish the installation.</p>
+        }
+        <div class="vm-fields">
+            <UiTextField Label="Machine name" @bind-Value="name" maxlength="63" Placeholder="web-01" />
+            @if (Image.Kind == "cloud")
+            {
+                <UiTextField Label="Hostname" @bind-Value="hostname" maxlength="63" Placeholder="@name" />
+            }
+        </div>
+        <UiSelectField TValue="string" Label="Network" @bind-Value="network" @bind-Value:after="() => offline = false">
+            <option value="">@(Image.RequiresNetwork ? "Choose a network" : "No adapter · offline")</option>
+            @foreach (var item in Host.Networks.Where(n => n.Active && !PrivateSwitch.Reserved(n)))
+            {
+                <option value="@item.Name">@item.Name · @item.Access @(string.Join(", ", item.Subnets))</option>
+            }
+        </UiSelectField>
+        @if (network == "")
+        {
+            <div class="vm-fields">
+                <UiCommandButton Label="Virtual Networking" Glyph="UiIconGlyph.Connection" Href="/virtualisation/networks" Target="_blank" Rel="noopener noreferrer" />
+                <UiCommandButton Label="Refresh networks" Glyph="UiIconGlyph.Refresh" OnClick="RefreshNetworks" Disabled="@busy" />
+            </div>
+            <p class="meta-text">Start or create a network there, then refresh networks here to choose it.</p>
+            @if (!Image.RequiresNetwork)
+            {
+                <UiCheckboxField Label="Create this VM without a network adapter" @bind-Value="offline" />
+            }
+        }
+        @if (Image.HomeAssistant)
+        {
+            <p class="meta-text">Choose a network with internet access. Open the guest address on port 8123 to finish Home Assistant setup. A LAN bridge helps with device discovery.</p>
+        }
+        @if (network != "")
+        {
+            <p class="meta-text">Existing network rules apply. Even NAT can allow access to the host, local network and other guests.</p>
+        }
+        @if (Image.Kind == "cloud")
+        {
+            <div class="vm-fields">
+                <UiTextField Label="Administrator" @bind-Value="username" maxlength="31" />
+                @if (saved.Length > 0)
+                {
+                    <UiSelectField TValue="string" Label="SSH key" @bind-Value="keyId">
+                        <option value="">Paste a public key</option>
+                        @foreach (var item in saved)
+                        {
+                            <option value="@item.Id">@item.Name</option>
+                        }
+                    </UiSelectField>
+                }
+            </div>
+            @if (keyId == "")
+            {
+                <UiTextAreaField Label="SSH public key" @bind-Value="publicKey" Rows="2" maxlength="8192" Placeholder="ssh-ed25519 …" />
+            }
+            <p class="meta-text">Only the holder of the matching private key can sign in as this administrator. They can run commands as root without a password.</p>
+        }
+        <p class="meta-text">Once the machine has an address, open its details to add it to Hosts or publish a service through Edge Gateway.</p>
+        <UiCheckboxField Label="Start automatically with the host" @bind-Value="autostart" />
+        <details>
+            <summary>Advanced settings</summary>
+            <div class="vm-fields">
+                @if (Image.Kind == "iso" && Image.Architecture == "x86_64" && !Image.Uefi)
+                {
+                    <UiSelectField TValue="string" Label="Firmware" @bind-Value="firmware">
+                        <option value="bios">Legacy BIOS</option>
+                        <option value="efi">UEFI · Secure Boot off</option>
+                    </UiSelectField>
+                }
+                <UiSelectField TValue="string" Label="Processor mode" @bind-Value="cpuMode">
+                    <option value="host-passthrough">Use the host CPU directly</option>
+                    <option value="host-model">Match the host CPU model</option>
+                </UiSelectField>
+                <UiSelectField TValue="string" Label="Network adapter" @bind-Value="nic" Disabled="@(network == "")">
+                    <option value="virtio">VirtIO</option>
+                    <option value="e1000e">Intel E1000e</option>
+                </UiSelectField>
+            </div>
+            <UiCheckboxField Label="Enable the serial console" @bind-Value="serial" />
+            <UiCheckboxField Label="Connect the QEMU guest agent" @bind-Value="agent" Helper="@(Image.Kind == "cloud" ? "The guest will try to install the agent on first boot." : "The guest must have the agent installed.")" />
+        </details>
+    }
+    @if (!string.IsNullOrEmpty(error)) { <p role="alert">@error</p> }
+</div>
+<div class="vm-wizard-actions">
+<UiCommandButton Label="Cancel" HideIcon="true" OnClick="Cancelled" Disabled="@busy" />
+@if (step > 1) { <UiCommandButton Label="Back" Glyph="UiIconGlyph.ArrowLeft" OnClick="Previous" Disabled="@busy" /> }
+<UiCommandButton Label="@(step == 3 ? "Review machine" : "Next")" Glyph="UiIconGlyph.ArrowRight" Variant="UiButtonVariant.Primary" Disabled="@(images.Length == 0 || busy || (step == 2 && !sizing.Fits(allocation)) || (step == 3 && network == "" && (Image.RequiresNetwork || !offline)))" OnClick="NextAsync" />
+</div>
+
+@code {
+    [Parameter, EditorRequired] public HostInventory Host { get; set; } = default!;
+    [Parameter] public IReadOnlyList<ProvisionImage>? Images { get; set; }
+    [Parameter] public Guid? ContinueDownload { get; set; }
+    [Parameter] public string? InitialImage { get; set; }
+    [Parameter] public EventCallback<ProvisionRequest> Requested { get; set; }
+    [Parameter] public EventCallback RefreshNetworks { get; set; }
+    [Parameter] public EventCallback Cancelled { get; set; }
+
+    [Parameter] public ProvisionSize? SearchSize { get; set; }
+    private ProvisionSize[] presets = [];
+    private ProvisionImage[] images = [];
+    private SavedConnectionCredentialSummary[] saved = [];
+    private string imageId = "", network = "", keyId = "";
+    private string? name, hostname, username = "adminuser", publicKey, error;
+    private string firmware = "bios", cpuMode = "host-passthrough", nic = "virtio";
+    private int step = 1;
+    private VmSizing sizing = default!;
+    private ProvisionSize allocation = default!;
+    private bool offline, autostart, busy, agent = true, serial = true;
+    private ProvisionImage Image => images.First(i => i.Id == imageId);
+    private string Stage => step switch { 1 => "1 of 3 · Operating system", 2 => "2 of 3 · Machine size", _ => "3 of 3 · Networking and access" };
+    private static string Kind(ProvisionImage i) => i.Kind switch { "cloud" => "Cloud image", "iso" => "Installer ISO", "appliance" => "Appliance", _ => "Existing disk" };
+    protected override async Task OnInitializedAsync()
+    {
+        try
+        {
+            presets = Provisioning.Sizes();
+            images = (Images ?? await Provisioning.ImagesAsync(default)).Where(i => i.Architecture == Host.Architecture).ToArray();
+            if (images.Length == 0) return;
+            imageId = InitialImage ?? images[0].Id;
+            if (!images.Any(i => i.Id == imageId))
+            {
+                images = [];
+                error = "The selected image is no longer available. Refresh the catalogue.";
+                return;
+            }
+            network = Host.Networks.FirstOrDefault(n => n.Active && n.Name == "default" && n.Mode == "nat")?.Name ?? "";
+            Suggest();
+            if (InitialImage != null) step = 2;
+            if (ContinueDownload is Guid id && Image.Download?.DownloadId == id &&
+                Image.Download.Size is { } previous && sizing.Fits(previous)) await NextAsync();
+        }
+        catch { error = "The image catalogue could not be read. Check the image and machine size settings."; }
+    }
+
+    private void Suggest()
+    {
+        firmware = "bios";
+        sizing = new VmSizing(Host, Image, presets, imageId == InitialImage ? SearchSize : null);
+        allocation = sizing.Initial;
+    }
+
+    private void Previous() { error = null; step--; }
+
+    private async Task NextAsync()
+    {
+        if (busy) return;
+        busy = true;
+        error = null;
+        try
+        {
+            if (step == 1) { step++; return; }
+            if (step == 2)
+            {
+                if (!sizing.Fits(allocation))
+                {
+                    error = $"Choose a size that fits this host and provides at least {Image.MinimumMiB} MiB RAM and {Image.MinimumGiB} GiB disk.";
+                    return;
+                }
+                saved = [];
+                if (Image.Kind == "cloud")
+                {
+                    try
+                    {
+                        if (await Access.GetAuthenticatedUserIdAsync() is Guid actor && actor != Guid.Empty)
+                            saved = (await Credentials.ListAsync(actor)).Where(c => c.Kind.IsSshLogin() && !string.IsNullOrWhiteSpace(c.PublicKey)).ToArray();
+                    }
+                    catch { error = "Saved SSH keys are unavailable. Paste a public key instead."; }
+                }
+                if (!saved.Any(c => c.Id.ToString() == keyId)) keyId = "";
+                step++;
+                return;
+            }
+            if (network == "" && (Image.RequiresNetwork || !offline))
+                throw new InvalidOperationException("Choose a network or confirm offline installation.");
+            var guest = name?.Trim() ?? "";
+            var key = keyId == "" ? publicKey : saved.FirstOrDefault(c => c.Id.ToString() == keyId)?.PublicKey;
+            var request = new ProvisionRequest(imageId, guest, string.IsNullOrWhiteSpace(hostname) ? guest.ToLowerInvariant() : hostname.Trim(),
+                username?.Trim() ?? "", Image.Kind == "cloud" ? key?.Trim() ?? "" : "", network, allocation.Cpu, allocation.Ram, allocation.Disk, autostart, agent, serial, cpuMode, nic)
+            {
+                UseUefi = firmware == "efi",
+                NetworkId = Host.Networks.FirstOrDefault(n => n.Name == network)?.Id
+            };
+            await Provisioning.ReviewAsync(request, Host, default);
+            await Requested.InvokeAsync(request);
+        }
+        catch (InvalidOperationException ex) { error = ex.Message; }
+        finally { busy = false; }
+    }
+}

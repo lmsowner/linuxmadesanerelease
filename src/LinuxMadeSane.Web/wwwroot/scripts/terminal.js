@@ -43,7 +43,11 @@ window.lmsTerminal = (() => {
         return Math.round(baseTerminalFontSize * getCurrentFontScale() * 100) / 100;
     }
 
-    function buildTerminalTheme() {
+    function buildTerminalTheme(serial = false) {
+        if (serial) {
+            return { background: "#121820", foreground: "#e5edf6", cursor: "#8ed6ff",
+                cursorAccent: "#121820", selectionBackground: "#355474", brightBlack: "#96a4b6" };
+        }
         const accentRgb = getCssValue("--color-accent-rgb") || "125, 60, 255";
 
         return {
@@ -75,7 +79,7 @@ window.lmsTerminal = (() => {
             return;
         }
 
-        state.terminal.options.theme = buildTerminalTheme();
+        state.terminal.options.theme = buildTerminalTheme(state.serial);
         state.terminal.options.fontSize = getTerminalFontSize();
         state.terminal.options.lineHeight = 1.25;
         state.terminal.refresh(0, Math.max(state.terminal.rows - 1, 0));
@@ -194,7 +198,7 @@ window.lmsTerminal = (() => {
         }));
     }
 
-    function createTerminal(id, elementId, dotNetRef) {
+    function createTerminal(id, elementId, dotNetRef, serial = false) {
         disposeTerminal(id);
 
         const element = document.getElementById(elementId);
@@ -210,8 +214,8 @@ window.lmsTerminal = (() => {
             fontFamily: '"SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace',
             fontSize: getTerminalFontSize(),
             lineHeight: 1.25,
-            scrollback: 5000,
-            theme: buildTerminalTheme()
+            scrollback: serial ? 1000 : 5000,
+            theme: buildTerminalTheme(serial)
         });
 
         const fitAddon = new FitAddon.FitAddon();
@@ -286,6 +290,7 @@ window.lmsTerminal = (() => {
         element.addEventListener("mouseup", terminalPointerUpHandler);
 
         terminals.set(id, {
+            serial,
             terminal,
             fitAddon,
             resizeObserver,
@@ -307,6 +312,21 @@ window.lmsTerminal = (() => {
 
         reportTerminalSize(terminals.get(id));
         return true;
+    }
+
+    function createTransientTerminal(id, elementId, dotNetRef) {
+        if (!createTerminal(id, elementId, dotNetRef, true)) return false;
+        const state = getState(id);
+        // Clear the browser copy even when a disconnected circuit can no longer call dispose.
+        state.expiry = window.setTimeout(() => disposeTerminal(id), 10 * 60 * 1000);
+        return true;
+    }
+
+    function writeTransient(id, chunk) {
+        const state = getState(id);
+        if (!state?.expiry) return;
+        // Back-pressure the stream. Never append guest text to the SSH replay buffer.
+        return new Promise(resolve => state.terminal.write(chunk, resolve));
     }
 
     function writeDelta(id, fullOutput, outputRevision, usesTmux = false) {
@@ -620,6 +640,7 @@ window.lmsTerminal = (() => {
             return;
         }
 
+        if (state.expiry) window.clearTimeout(state.expiry);
         state.dataSubscription?.dispose?.();
         state.selectionSubscription?.dispose?.();
         state.resizeObserver?.disconnect?.();
@@ -693,6 +714,8 @@ window.lmsTerminal = (() => {
         createTerminal,
         writeDelta,
         appendChunk,
+        createTransientTerminal,
+        writeTransient,
         focus,
         revealUpgradePrompt,
         paste,
@@ -918,6 +941,29 @@ window.lmsTerminalWindow = (() => {
     document.addEventListener("click", event => {
         const control = event.target.closest?.("[data-lms-prepare-popup]");
         if (control && !control.disabled) preparePopup(control.dataset.lmsPreparePopup);
+    }, true);
+
+    // Open synchronously on submit (mouse or keyboard). Keep the native POST
+    // and its one-use redirect inside the tool window. A blocked popup leaves
+    // the original target=_blank submission available to the browser.
+    document.addEventListener("submit", event => {
+        const form = event.target;
+        if (event.defaultPrevented || !form.matches?.("form[data-lms-desktop-popup]") ||
+            form.method !== "post" || new URL(form.action).origin !== location.origin) return;
+        const popup = openPopupWindow("about:blank", "_blank", 1180, 860);
+        if (!popup) return;
+        try {
+            popup.opener = null;
+            const post = popup.document.importNode(form, true);
+            post.action = form.action;
+            post.target = "_self";
+            post.hidden = true;
+            popup.document.body.appendChild(post);
+            post.submit();
+            event.preventDefault();
+        } catch {
+            popup.close();
+        }
     }, true);
 
     function closePreparedPopup(name) {

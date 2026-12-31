@@ -47,10 +47,9 @@ public static partial class Endpoints
         "lms.workspace.size." + Wire.Hash($"{Session(c).Owner:N}/{app:N}");
 
     internal static bool AllowsDirectManagement(TrustedNetworkAccessResult rule) =>
-        rule is { IsTrusted: true, IsAllowed: true, IsTrustedAccessEnabled: true, RequiresAuthentication: false };
+        rule is { IsTrusted: true, IsAllowed: true, IsTrustedAccessEnabled: true, IsAuthenticationEnabled: false, RequiresAuthentication: false };
 
-    // A tunnel, paired machine or recovery session can also have an empty owner.
-    // Only the ordinary network policy on the native HTTPS listener grants local management.
+    // Record the original rule before overrides. Require final direct LAN admission as well.
     internal static void RecordDirectNetworkAccess(HttpContext c, TrustedNetworkAccessResult rule)
     {
         if (AllowsDirectManagement(rule) &&
@@ -60,7 +59,9 @@ public static partial class Endpoints
             c.Items[DirectNetworkAccess] = true;
     }
 
-    internal static bool HasDirectNetworkAccess(HttpContext c) => c.Items[DirectNetworkAccess] is true;
+    internal static bool HasDirectNetworkAccess(HttpContext c) =>
+        c.Items[DirectNetworkAccess] is true && ManagementAccess.TrustedLan(c) &&
+        !ManagementAccess.Delegated(c) && !ManagementAccess.ExplicitSession(c);
 
     private static bool CanPublish(HttpContext c) =>
         HasDirectNetworkAccess(c) ||

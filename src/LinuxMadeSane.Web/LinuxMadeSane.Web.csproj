@@ -7,6 +7,7 @@
 
   <ItemGroup>
     <PackageReference Include="Microsoft.Playwright" Version="1.64.1" />
+    <PackageReference Include="Semver" Version="3.0.0" />
     <PackageReference Include="Markdig" Version="0.44.0" />
     <PackageReference Include="Fido2" Version="4.0.1" />
     <PackageReference Include="QRCoder" Version="1.8.0" />
@@ -17,12 +18,19 @@
 
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
+    <!-- CE shares the managed host with its workloads. Allow high-concurrency builds
+         to restore the SDK server profile with -p:ServerGarbageCollection=true. -->
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <!-- Keep tiered compilation, without retaining dynamic profiling data on small hosts. -->
+    <TieredPGO Condition="'$(TieredPGO)' == '' and '$(ServerGarbageCollection)' == 'false'">false</TieredPGO>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <BlazorDisableThrowNavigationException>true</BlazorDisableThrowNavigationException>
   </PropertyGroup>
 
   <ItemGroup>
+    <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="5"
+                                    Condition="'$(ServerGarbageCollection)' == 'false'" />
     <None Update="appsettings*.json">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
@@ -39,7 +47,11 @@
     <Content Include="Resources/Security/*.py" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="Always" />
     <Content Include="Resources/DesktopSharing/*.py" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="Always" />
     <EmbeddedResource Include="../../LICENSE.md" LogicalName="Lms.About.LICENSE" />
-    <ProjectReference Include="../LinuxMadeSane.AccountEnrollment/LinuxMadeSane.AccountEnrollment.csproj" GlobalPropertiesToRemove="RuntimeIdentifier;SelfContained;PublishSelfContained" />
+    <!-- This worker is copied to another host which may use a different architecture. -->
+    <PublishReadyToRunExclude Include="LinuxMadeSane.AccountEnrollment.dll" />
+    <ProjectReference Include="../LinuxMadeSane.AccountEnrollment/LinuxMadeSane.AccountEnrollment.csproj" GlobalPropertiesToRemove="RuntimeIdentifier;SelfContained;PublishSelfContained;PublishReadyToRun" />
+    <EmbeddedResource Include="Services/Virtualisation/disks.py" LogicalName="Lms.Virtualisation.Disks" />
+    <EmbeddedResource Include="Services/Virtualisation/activate.py" LogicalName="Lms.Virtualisation.Activate" />
     <EmbeddedResource Include="Resources/account-enrollment.py" LogicalName="Lms.AccountEnrollment.Transport" />
     <EmbeddedResource Include="Resources/repair-lms-access.py" LogicalName="Lms.Repair.Access" />
     <EmbeddedResource Include="Resources/sftp-api-files.py" LogicalName="Lms.SftpApi.Files" />

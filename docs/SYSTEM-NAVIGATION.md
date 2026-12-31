@@ -57,3 +57,7 @@ When both servers support SSH browser sign-in, **Connect** checks the published 
 The saved SSH login must already have administrator access to the LMS private socket as root or through non-interactive sudo. LMS does not change sudo rules. Personal sign-in to an MFA-protected destination needs a valid source passkey or authenticator session. Network access alone does not count as MFA. A passkey-only destination keeps its own sign-in requirement. Existing account selections still apply. The SSH relay remains available when direct sign-in is unavailable.
 
 If setup times out, select **Retry connection** in the new tab. To reopen an interrupted connection, use **Connect** on Hosts. Avoid copying or sharing sign-in links.
+
+## Virtualisation
+
+In the upcoming Preview, **Virtualisation** opens the virtual machine list. **Docker Containers** keeps the existing Docker and Home Lab tabs, permissions and bookmarks. See [Virtualisation](VIRTUALISATION.md).

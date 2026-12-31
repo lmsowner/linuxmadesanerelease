@@ -34,7 +34,8 @@ public sealed partial class EdgeGatewayService(
     IEdgeGatewayTemporaryIpApprovalService temporaryIpApprovalService,
     EdgeGatewayOptions options,
     ILocalHttpServiceProxyCompatibilityService? proxyCompatibility = null,
-    EdgeGatewayZoneDirectory? zoneDirectory = null, ICloudflareZoneService? zoneReader = null, INetworkAddressLists? addressLists = null) : IEdgeGatewayService
+    EdgeGatewayZoneDirectory? zoneDirectory = null, ICloudflareZoneService? zoneReader = null, INetworkAddressLists? addressLists = null,
+    IEdgeGatewayGuestLease? guestLease = null) : IEdgeGatewayService
 {
     private const int StatusOk = 200;
     private const int StatusFound = 302;
@@ -432,6 +433,7 @@ public sealed partial class EdgeGatewayService(
             : new EdgeGatewayRouteEditor
             {
                 Id = route.Id,
+                VirtualMachineId = route.VirtualMachineId,
                 Enabled = route.Enabled,
                 DisplayName = route.DisplayName,
                 Hostname = route.Hostname,
@@ -502,7 +504,12 @@ public sealed partial class EdgeGatewayService(
             existing?.LastTestMessage ?? string.Empty,
             editor.UpstreamSourceAddress?.Trim() ?? string.Empty,
             editor.StripPathPrefix,
-            editor.ForwardPathPrefix);
+            editor.ForwardPathPrefix,
+            existing?.VirtualMachineId ?? editor.VirtualMachineId);
+
+        if (existing?.VirtualMachineId != null && (existing.TargetHost != route.TargetHost ||
+            editor.VirtualMachineId != null && existing.VirtualMachineId != editor.VirtualMachineId))
+            throw new InvalidOperationException("Remove this route and publish the new address from Virtualisation.");
 
         EdgeGatewayRouteValidator.ValidateRoute(route);
         var otherRoutes = await store.ListRoutesAsync(cancellationToken);
@@ -514,6 +521,9 @@ public sealed partial class EdgeGatewayService(
             if (listeners.Length == 0 || listeners.Any(endpoint => !IPAddress.IsLoopback(endpoint.Address)))
                 throw new InvalidOperationException("Bind the running application to loopback only before publishing it to Workspace.");
         }
+        if (route.Enabled && route.VirtualMachineId is Guid guest &&
+            (guestLease == null || !await guestLease.MatchesAsync(guest, route.TargetHost, cancellationToken)))
+            throw new InvalidOperationException("The machine’s address could not be verified. Refresh Virtualisation and check the guest.");
         await store.SaveRouteAsync(route, cancellationToken);
         return route.Id;
     }
@@ -1694,6 +1704,8 @@ public sealed partial class EdgeGatewayService(
         }
 
         // A stale proxy configuration must not pick up a new route's policy, or vice versa.
+        if (context.GuestRoute != EdgeGatewayCaddyfileGenerator.GuestRouteKey(route))
+            return new EdgeGatewayAuthCheckResult(StatusForbidden, EdgeGatewayDecision.Denied, "Virtual machine route changed.");
         if (context.BrowserRoute != null && (route.AuthMode != EdgeGatewayAuthMode.ApplicationWorkspace ||
             context.BrowserRoute != EdgeGatewayCaddyfileGenerator.BrowserRouteKey(route)))
             return new EdgeGatewayAuthCheckResult(StatusForbidden, EdgeGatewayDecision.Denied, "Workspace route changed.");
@@ -1886,6 +1898,12 @@ public sealed partial class EdgeGatewayService(
             return await RedirectToLoginAsync(route, requestedHost, requestedPath, sourceIp, "MFA/passkey required.", isLocalLmsBackend, cancellationToken);
         }
 
+        // Recheck the lease after sign-in so a recycled address cannot silently receive future requests.
+        if (route.VirtualMachineId is Guid guest &&
+            (guestLease == null || !await guestLease.MatchesAsync(guest, route.TargetHost, cancellationToken)))
+            return await AuditAndReturnAsync(route, requestedHost, requestedPath, sourceIp, userEmail,
+                EdgeGatewayDecision.Denied, StatusForbidden, "The virtual machine address could not be verified.",
+                route.AuthMode, cancellationToken);
         return await AllowAsync(route, requestedHost, requestedPath, sourceIp, userEmail, context.User, "Policy allowed.", cancellationToken);
     }
 

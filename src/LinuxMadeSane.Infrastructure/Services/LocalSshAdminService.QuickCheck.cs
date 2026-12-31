@@ -10,11 +10,8 @@ namespace LinuxMadeSane.Infrastructure.Services;
 
 public sealed partial class LocalSshAdminService
 {
-    private sealed record QuickSshChange(string User, IPAddress Address, DateTimeOffset Since, bool RequireKey);
-
-    public Task<SshAdminOperationResult> StartQuickCheckAsync(string user, IPAddress address, DateTimeOffset since,
-        bool requireKey, CancellationToken token) =>
-        StartTrialAsync(null, user, new QuickSshChange(user, address, since, requireKey), token);
+    public Task<SshAdminOperationResult> StartQuickCheckAsync(ConsoleProof proof, CancellationToken token) =>
+        StartTrialAsync(null, proof.User, proof, token);
 
     internal static bool CanRestrictToKeys(SshEffectiveSettings settings) =>
         settings.PublicKeyAuthentication && settings.AuthenticationMethods is "any" or "publickey";
@@ -29,7 +26,7 @@ public sealed partial class LocalSshAdminService
         return root + (keys ? publicKey : "") + baseline;
     }
 
-    private async Task VerifyQuickPolicyAsync(QuickSshChange change, CancellationToken token)
+    private async Task VerifyQuickPolicyAsync(ConsoleProof change, CancellationToken token)
     {
         foreach (var context in new[] { "", "root", change.User })
         {
@@ -45,21 +42,29 @@ public sealed partial class LocalSshAdminService
         }
     }
 
+    // journalctl --since is inclusive. Begin at the next microsecond, not the next whole second.
+    internal static string JournalAfter(DateTimeOffset since)
+    {
+        var micros = (since.UtcTicks - DateTimeOffset.UnixEpoch.UtcTicks) / TimeSpan.TicksPerMicrosecond + 1;
+        return FormattableString.Invariant($"@{micros / 1000000}.{micros % 1000000:D6}");
+    }
+
     public async Task VerifyClientLoginAsync(string user, IPAddress address, DateTimeOffset since,
-        bool requireKey, CancellationToken token)
+        bool requireKey, CancellationToken token, int? leader = null)
     {
         if (!UserNamePattern.IsMatch(user) || user == "root" || IPAddress.IsLoopback(address))
             throw new InvalidOperationException("Use a named administrator from a separate computer.");
         var floor = timeProvider.GetUtcNow().AddMinutes(-3);
         if (since < floor) since = floor;
-        var result = await RunAsync("journalctl",
-            ["--since", $"@{since.ToUnixTimeSeconds() + 1}", "-u", "ssh.service", "-u", "sshd.service",
-             "-n", "200", "--no-pager", "-o", "cat", "_UID=0", "_COMM=sshd", "_COMM=sshd-session"],
+        List<string> args = ["--since", JournalAfter(since), "-u", "ssh.service", "-u", "sshd.service",
+             "-n", "200", "--no-pager", "-o", "cat", "_UID=0", "_COMM=sshd", "_COMM=sshd-session"];
+        if (leader.HasValue) args.Add($"_PID={leader.Value}");
+        var result = await RunAsync("journalctl", args,
             true, "Check a new SSH login from the administrator's device", token);
         if (result.ExitCode != 0)
             throw new InvalidOperationException("Cannot verify the SSH journal. No change can be kept without login evidence.");
         if (!AcceptedClient(result.StandardOutput, user, address, requireKey))
-            throw new InvalidOperationException($"Open a new {(requireKey ? "key-based " : "")}SSH connection as {user} from {address}, then try again.");
+            throw new InvalidOperationException($"Open a new {(requireKey ? "key-based " : "")}SSH connection as {user} from the same SSH device, then try again.");
     }
 
     internal static bool AcceptedClient(string journal, string user, IPAddress address, bool requireKey)

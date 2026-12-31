@@ -1,0 +1,201 @@
+@* Copyright (c) 2026 LMS Developer. See LICENSE.md. *@
+@using LinuxMadeSane.Web.Services.Virtualisation
+
+@if (Guest.State != "shut off" && Guest.Adapters.Length > 0)
+{
+    <div class="adapter-choice">
+        @foreach (var card in Guest.Adapters)
+        {
+            <span><strong>@Label(Host.Networks.FirstOrDefault(n => n.Name == card.Network), card.Network)</strong> · @card.Mac</span>
+        }
+        @if (Guest.State == "running")
+        {
+            <UiCommandButton Label="Shut down VM" Glyph="UiIconGlyph.Stop" Disabled="@Disabled"
+                OnClick="() => Requested.InvokeAsync(new GuestRequest(Guest.Id, GuestAction.Shutdown))" />
+        }
+    </div>
+    <p class="meta-text">Shut down this VM to switch networks or add an adapter. The host stays online.</p>
+}
+else
+{
+    <div class="adapter-choice">
+        @if (Guest.Adapters.Length > 1 || Guest.Adapters.Length == 1 && Card == null)
+        {
+            <UiSelectField TValue="string" Label="Adapter" aria-label="Adapter" @bind-Value="mac" @bind-Value:after="SelectCard" Disabled="@Disabled">
+                @foreach (var card in Guest.Adapters)
+                {
+                    <option value="@card.Mac">@card.Network · @card.Mac</option>
+                }
+                @if (CanAdd) { <option value="">New adapter</option> }
+            </UiSelectField>
+        }
+        @if (options.Length > 0 || ports.Length > 0)
+        {
+            <UiSelectField TValue="string" Label="Network" aria-label="Network" @bind-Value="selection" Disabled="@Disabled">
+                <option value="">Choose a network</option>
+                @foreach (var n in options)
+                {
+                    <option value="@n.Id.ToString()">@Label(n, n.Name)@(n.Active ? "" : " · Stopped")</option>
+                }
+                @foreach (var port in ports)
+                {
+                    <option value="@("lan:" + port.Name)">LAN via @port.Name</option>
+                }
+            </UiSelectField>
+        }
+        @if (SelectedPort != null || Selected is { } target && (!target.Active || target.Name != Card?.Network))
+        {
+            <UiCommandButton Label="@ConnectLabel" Glyph="UiIconGlyph.Connection" Variant="UiButtonVariant.Primary"
+                             Disabled="@Disabled" OnClick="Choose" />
+        }
+        @if (CanAddLan)
+        {
+            <UiCommandButton Label="Add LAN adapter" Glyph="UiIconGlyph.Plus" Disabled="@Disabled" OnClick="AddLan" />
+        }
+        else if (CanAdd && Card != null)
+        {
+            <UiCommandButton Label="Add adapter" Glyph="UiIconGlyph.Plus" Disabled="@Disabled" OnClick="NewCard" />
+        }
+        @if (Card != null && Selected?.Name == Card.Network && Current is { } source && ActionFor(Host, Guest, source) is { Add: false } remove)
+        {
+            <UiCommandButton Label="Remove adapter" Glyph="UiIconGlyph.Delete" Disabled="@Disabled" OnClick="() => Requested.InvokeAsync(remove)" />
+        }
+        @if (options.Length == 0 && ports.Length == 0)
+        {
+            <UiCommandButton Label="Create network" Glyph="UiIconGlyph.Plus" Href="@($"/virtualisation/networks?machine={Guest.Id:D}")" />
+        }
+    </div>
+    @if (SelectedPort != null || Selected?.Uplink != null)
+    {
+        <p class="meta-text">Your router supplies the IP. Other LAN devices can reach this VM. The host usually cannot reach it directly.</p>
+    }
+    else if (Selected is { } network)
+    {
+        <p class="meta-text">@Description(network)</p>
+    }
+    @if (CanAddLan)
+    {
+        <p class="meta-text">Switch keeps the same MAC address. Add keeps both connections. Use one default route in the VM.</p>
+    }
+    else if (Card == null && Guest.Adapters.Length > 0)
+    {
+        <p class="meta-text">Both adapters will stay connected. Choose one default route in the VM.</p>
+    }
+}
+@code {
+    [Parameter, EditorRequired] public HostInventory Host { get; set; } = default!;
+    [Parameter, EditorRequired] public GuestInfo Guest { get; set; } = default!;
+    [Parameter] public bool Disabled { get; set; }
+    [Parameter] public EventCallback<object> Requested { get; set; }
+    [Parameter] public EventCallback Refresh { get; set; }
+
+    private WiredUplink[] ports = [];
+    private WiredUplink? SelectedPort => ports.FirstOrDefault(p => "lan:" + p.Name == selection);
+    private string ConnectLabel => Selected is { Active: false } ? "Start network" :
+        Card != null ? SelectedPort != null || Selected?.Uplink != null ? "Switch to LAN" : "Switch network" :
+        Guest.Adapters.Length == 0 ? "Connect" : "Connect new adapter";
+
+    internal static string Label(NetworkInfo? n, string fallback) => n switch
+    {
+        { Uplink: { } nic } => $"LAN via {nic.Name}",
+        { Mode: "nat", Name: "default" } => "NAT",
+        { Mode: "nat" } => $"NAT · {n.Name}",
+        { Mode: "bridge" } => $"LAN · {n.Name}",
+        _ => fallback
+    };
+
+    internal static string Summary(HostInventory host, GuestInfo guest)
+    {
+        if (guest.Adapters.Length == 0) return "No adapter";
+        var name = guest.Adapters[0].Network;
+        var label = Label(host.Networks.FirstOrDefault(n => n.Name == name), name);
+        return guest.Adapters.Length == 1 ? label : $"{label} +{guest.Adapters.Length - 1}";
+    }
+
+    private string selection = "";
+    private NetworkInfo[] options = [];
+    private NetworkInfo? Selected => options.FirstOrDefault(n => n.Id.ToString() == selection);
+
+    private string mac = "";
+    private GuestAdapter? Card => Guest.Adapters.FirstOrDefault(c => c.Mac == mac);
+    private NetworkInfo? Current => Host.Networks.FirstOrDefault(n => n.Name == Card?.Network);
+    private bool CanAdd => Guest.State == "shut off" && Guest.Adapters.Length < 4 &&
+        !Host.Networks.Any(n => Guest.Networks.Contains(n.Name) && PrivateSwitch.Reserved(n));
+
+    protected override void OnInitialized() => mac = Guest.Adapters.FirstOrDefault()?.Mac ?? "";
+    private void NewCard() { mac = ""; SelectCard(); }
+    private void SelectCard() { selection = ""; Populate(); }
+    protected override void OnParametersSet() => Populate();
+
+    private void Populate()
+    {
+        options = Host.Networks.Where(n => Eligible(n)).ToArray();
+        ports = Host.GuestInventoryComplete && (Guest.State == "shut off" || Guest.State == "running" && Guest.Adapters.Length == 0) &&
+            !Host.Networks.Any(n => Guest.Networks.Contains(n.Name) && PrivateSwitch.Reserved(n))
+            ? Host.WiredUplinks.Where(p => !Host.Networks.Any(n => n.Uplink?.Name == p.Name)).ToArray() : [];
+        if (Selected == null && SelectedPort == null)
+        {
+            var initial = Card != null ? options.FirstOrDefault(n => n.Name == Card.Network) :
+                options.FirstOrDefault(n => n.Name == "default" && n.Mode == "nat")
+                    ?? (options.Length == 1 && ports.Length == 0 ? options[0] : null);
+            selection = initial?.Id.ToString() ?? "";
+        }
+    }
+
+    private bool Eligible(NetworkInfo n)
+    {
+        if (!Host.GuestInventoryComplete || n.Id == Guid.Empty ||
+            Guest.Adapters.Length > 0 && Guest.State != "shut off") return false;
+        if (Card?.Network == n.Name) return true;
+        if (Guest.Networks.Contains(n.Name)) return false;
+        if (NetworkPlanner.DefaultCandidate(n, Host)) return true;
+        if (Card == null) return ActionFor(Host, Guest, n) is { Add: true, Move: false };
+        if (Current == null || !n.Active || n.Uplink != null && !Host.WiredUplinks.Contains(n.Uplink)) return false;
+        if (PrivateSwitch.Reserved(Current)) return Guest.Adapters.Length == 1 && n.Mode == "nat";
+        if (PrivateSwitch.Reserved(n)) return Guest.Adapters.Length == 1 && Current.Mode is "nat" or "bridge";
+        return n.InternalLan || n.Mode is "nat" or "bridge";
+    }
+
+    private static string Description(NetworkInfo n) => n.InternalLan
+        ? "Use the firewall VM for DHCP or set the address inside the guest."
+        : PrivateSwitch.Reserved(n) ? "Private DHCP assigns an address. Only guests on this network can communicate."
+        : n.Mode == "nat" ? "The host gives the VM a private IP and shares its internet connection."
+        : $"The VM joins the network through {n.Uplink?.Name ?? n.Bridge}. Use the existing DHCP server or set a static address.";
+
+    private bool CanAddLan => CanAdd && Card != null && (SelectedPort != null ||
+        Selected is { Active: true, Uplink: not null } target && target.Name != Card.Network);
+    private Task AddLan() => CanAddLan ? Connect(null) : Task.CompletedTask;
+    private Task Choose() => Connect(Card);
+    private Task Connect(GuestAdapter? card)
+    {
+        if (Disabled) return Task.CompletedTask;
+        if (SelectedPort is { } port)
+            return Requested.InvokeAsync(new AdapterRequest(Guest.Id, Guid.NewGuid(), true, card != null, card?.Mac)
+                { NewLan = port, QuickConnect = true });
+        if (Selected is not { } net) return Task.CompletedTask;
+        var quick = net.Mode == "nat" || net.Uplink != null;
+        if (Current != null && PrivateSwitch.Reserved(Current)) quick = false;
+        if (NetworkPlanner.DefaultCandidate(net, Host))
+            return Requested.InvokeAsync(new NetworkRequest(net.Name, net.Bridge, net.Id));
+        if (card != null && card.Network != net.Name)
+            return Requested.InvokeAsync(new AdapterRequest(Guest.Id, net.Id, true, true, card.Mac) { QuickConnect = quick });
+        return ActionFor(Host, Guest, net) is { Add: true, Move: false } action
+            ? Requested.InvokeAsync(action with { QuickConnect = quick }) : Task.CompletedTask;
+    }
+
+    internal static AdapterRequest? ActionFor(HostInventory host, GuestInfo guest, NetworkInfo net)
+    {
+        if (!host.GuestInventoryComplete || net.Id == Guid.Empty) return null;
+        var attached = guest.Networks.Contains(net.Name);
+        var restricted = PrivateSwitch.Reserved(net);
+        if (!net.InternalLan && net.Mode is not ("nat" or "bridge") && !restricted) return null;
+        if (guest.State != "shut off" && !(guest.State == "running" && guest.Adapters.Length == 0 && !restricted)) return null;
+        if (attached) return new(guest.Id, net.Id, false);
+        if (net.Uplink != null && !host.WiredUplinks.Contains(net.Uplink)) return null;
+        if (!net.Active || guest.Adapters.Length >= 4) return null;
+        var leaving = host.Networks.Any(n => guest.Networks.Contains(n.Name) && PrivateSwitch.Reserved(n));
+        var move = guest.Adapters.Length > 0 && (restricted || leaving);
+        if (move && (net.InternalLan || guest.Adapters.Length != 1 || leaving && net.Mode != "nat")) return null;
+        return new(guest.Id, net.Id, true, move);
+    }
+}

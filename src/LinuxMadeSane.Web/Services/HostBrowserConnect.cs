@@ -23,6 +23,16 @@ internal static class HostBrowserConnect
     internal const string ConnectTitle = "Connect locally using your verified account. If the host is unreachable, you can choose a temporary SSH relay.";
     internal static readonly TimeSpan Limit = TimeSpan.FromSeconds(75);
 
+    // Opening inventory is separate from reading personal credentials or granting a target session.
+    internal static bool CanLaunch(HttpContext context) =>
+        !ManagementAccess.Delegated(context) && (ManagementAccess.Named(context.User) ||
+            ManagementAccess.TrustedLan(context) || ManagementAccess.ExplicitSession(context));
+
+    internal static bool MachineSource(HttpContext context) =>
+        !ManagementAccess.Delegated(context) && ManagementAccess.TrustedLan(context) &&
+        context.User.Identity?.IsAuthenticated != true && HttpMethods.IsPost(context.Request.Method) &&
+        context.Request.IsHttps && context.Request.Headers.Origin.ToString() == $"https://{context.Request.Host}";
+
     internal static async Task<IResult> OpenAsync(HttpContext context, Guid hostId, IAntiforgery csrf,
         IManagedHostStore hosts, RemoteLmsSshTunnelService relay, LmsManagementStore management,
         LmsWebUiProbe web, ILoggerFactory logs)
@@ -34,7 +44,7 @@ internal static class HostBrowserConnect
         var token = deadline.Token;
         try
         {
-            RemoteDesktopEndpointExtensions.RequestUserId(context);
+            if (!CanLaunch(context)) return Results.Unauthorized();
             await csrf.ValidateRequestAsync(context);
             var host = await hosts.GetAsync(hostId, token);
             if (host is null || host.Kind != ManagedHostKind.LmsHost) return Results.NotFound();
@@ -97,9 +107,14 @@ internal static class HostBrowserConnect
         var origin = $"{context.Request.Scheme}://{context.Request.Host}";
         try
         {
-            return await relay.ConnectBrowserCoreAsync(host.Id, context.User, origin, path, hasSsh, token,
-                trustedSource: context.Items[typeof(PairedMachineAccess)] is true,
+            var result = await relay.ConnectBrowserCoreAsync(host.Id, context.User, origin, path, hasSsh, token,
+                trustedSource: MachineSource(context),
                 requestChoice: true, relayOnly: relayOnly, localRegistration: privateRegistration ? registration : null);
+            // Let a verified private peer apply its own network policy. No account handoff here.
+            if (privateRegistration && ManagementAccess.TrustedLan(context) &&
+                context.User.Identity?.IsAuthenticated != true && result.LocalSignIn == "source")
+                return result with { LocalSignIn = null };
+            return result;
         }
         catch (Exception error) when (privateRegistration && !external && hasSsh && TransportUnavailable(error, token))
         {
@@ -124,7 +139,7 @@ internal static class HostBrowserConnect
         var token = deadline.Token;
         try
         {
-            RemoteDesktopEndpointExtensions.RequestUserId(context);
+            if (!CanLaunch(context)) return Results.Unauthorized();
             await csrf.ValidateRequestAsync(context);
             var request = context.Request;
             var origin = $"https://{request.Host}";
@@ -137,7 +152,7 @@ internal static class HostBrowserConnect
                 if (!Guid.TryParse(form["account"],out var account) || account == Guid.Empty) return Results.BadRequest();
                 selected = account;
             }
-            if (context.Items[typeof(PairedMachineAccess)] is true &&
+            if (MachineSource(context) &&
                 PairedMachineAccess.Destination(config,hostId,origin) != null)
                 return Results.Json(new { step = "machine" });
             if (LmsAccountPairings.Account(context.User) == null) return Results.Json(new { step = "signin" });
@@ -175,7 +190,7 @@ internal static class HostBrowserConnect
             return selected.HasValue ? Results.Json(new { step = "saved" })
                 : Results.Json(new { step = "accounts", result.Accounts, result.Selected });
         }
-        catch (PersonalSshRequired ex) { return Results.Json(new { step = "login", options = ex.Options, message = ex.Message }); }
+        catch (PersonalSshRequired ex) { return Results.Json(new { step = "login", options = ex.Options, message = ex.Message, failed = ex.Failed }); }
         catch (AntiforgeryValidationException) { return Results.BadRequest(); }
         catch (UnauthorizedAccessException) { return Results.Unauthorized(); }
         catch (OperationCanceledException) { return Results.StatusCode(504); }

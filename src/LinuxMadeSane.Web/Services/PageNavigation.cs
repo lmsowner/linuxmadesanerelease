@@ -74,12 +74,17 @@ public static class PageNavigation
             new("Diagnostics", "/edge-gateway?nav-edgegateway-1=diagnostics"),
             new("Caddy", "/edge-gateway?nav-edgegateway-1=caddy")
         ]),
-        new("Docker entries", "/home-lab/apps", [
+        new("Virtualisation", "/virtualisation", [
+            new("Virtual Machines", "/virtualisation"),
+            new("Networks", "/virtualisation/networks"),
+            new("Disks", "/virtualisation/disks"),
+            new("Images & ISOs", "/virtualisation/images"),
+            new("Settings", "/virtualisation/settings"),
             new("Docker containers", "/home-lab/apps?tab=containers"),
             new("Home Lab", "/home-lab/apps?tab=apps", [
-                new("Managed containers", "/home-lab/apps?tab=apps&nav-homelabapps-2=apps"),
-                new("Storage", "/home-lab/apps?tab=apps&nav-homelabapps-2=storage"),
-                new("Recipes", "/home-lab/apps?tab=apps&nav-homelabapps-2=prompts")
+                new("Managed containers", "/home-lab/apps?tab=apps"),
+                new("Storage", "/home-lab/apps?tab=storage"),
+                new("Recipes", "/home-lab/apps?tab=prompts")
             ])
         ]),
         new("Updates", "/updates", [

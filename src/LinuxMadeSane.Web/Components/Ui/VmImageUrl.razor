@@ -1,0 +1,41 @@
+@* Copyright (c) 2026 LMS Developer. See LICENSE.md. *@
+@using LinuxMadeSane.Web.Services.Virtualisation
+
+<div class="import-media">
+    <form class="link-row" @onsubmit="Review" @onsubmit:preventDefault>
+        <UiTextField Type="url" Label="Image URL" aria-label="Image URL" Placeholder="https://…/installer.iso" Autocomplete="off"
+                     Compact="true" maxlength="4096" @bind-Value="url" Disabled="@Disabled" />
+        <UiCommandButton Type="submit" Label="Review URL" Glyph="UiIconGlyph.Paste" Disabled="@Disabled" />
+    </form>
+    <p class="meta-text">Paste a direct HTTPS link to an @Host.Architecture installer ISO or QCOW2 disk. The server downloads it only after you confirm. Unused downloads expire after 30 days.</p>
+    @if (error != null) { <p role="alert">@error</p> }
+    <details>
+        <summary>Verification and image type</summary>
+        <div class="options">
+            <UiTextField Label="Publisher’s SHA-256" aria-label="Publisher’s SHA-256" Autocomplete="off" Compact="true" maxlength="64"
+                         Placeholder="Leave blank to look up the checksum" @bind-Value="sha" Disabled="@Disabled" />
+            <UiSelectField TValue="string" Label="Image type" aria-label="Image type" Compact="true" @bind-Value="kind" Disabled="@Disabled">
+                <option value="auto">Detect from filename</option>
+                <option value="iso">Installer ISO</option>
+                <option value="disk">QCOW2 disk</option>
+                <option value="cloud">Cloud disk with cloud-init</option>
+            </UiSelectField>
+        </div>
+        <p class="meta-text">LMS checks for a published checksum when you review a link. For temporary links, paste the checksum yourself. Choose cloud-init for automatic SSH setup on a compatible disk.</p>
+    </details>
+</div>
+
+@code {
+    [Parameter, EditorRequired] public HostInventory Host { get; set; } = default!;
+    [Parameter] public bool Disabled { get; set; }
+    [Parameter] public EventCallback<MediaLink> Import { get; set; }
+    private string? url, sha, error;
+    private string kind = "auto";
+    private async Task Review()
+    {
+        if (Disabled) return;
+        error = null;
+        if (string.IsNullOrWhiteSpace(url)) { error = "Paste a direct image URL first."; return; }
+        await Import.InvokeAsync(new(url, sha ?? "", kind));
+    }
+}

@@ -181,12 +181,14 @@ public sealed class SqliteEdgeGatewayStore(LinuxMadeSaneDbContext dbContext) : I
             entity.LastTestMessage,
             entity.UpstreamSourceAddress,
             entity.StripPathPrefix,
-            entity.ForwardPathPrefix);
+            entity.ForwardPathPrefix,
+            entity.VirtualMachineId);
 
     private static EdgeGatewayRouteEntity Map(EdgeGatewayRoute route) =>
         new()
         {
             Id = route.Id,
+            VirtualMachineId = route.VirtualMachineId,
             Enabled = route.Enabled,
             DisplayName = route.DisplayName,
             Hostname = route.Hostname,
@@ -220,6 +222,7 @@ public sealed class SqliteEdgeGatewayStore(LinuxMadeSaneDbContext dbContext) : I
 
     private static void Apply(EdgeGatewayRouteEntity entity, EdgeGatewayRoute route)
     {
+        entity.VirtualMachineId = route.VirtualMachineId;
         entity.Enabled = route.Enabled;
         entity.DisplayName = route.DisplayName;
         entity.Hostname = route.Hostname;

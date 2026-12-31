@@ -1,0 +1,41 @@
+@using LinuxMadeSane.Web.Services.Virtualisation
+@inject VirtualOperations Operations
+@implements IDisposable
+<details>
+    <summary>Disk snapshots</summary>
+    <p class="meta-text">Quick recovery on the same disk. Keep a separate backup in case the drive fails.</p>
+    <div class="toolbar-row">
+        <UiCommandButton Label="Take snapshot" Glyph="UiIconGlyph.Plus" Disabled="busy" OnClick="() => Requested.InvokeAsync(new SnapshotRequest(Id))" />
+        <UiCommandButton Label="Show snapshots" Glyph="UiIconGlyph.ListView" Disabled="busy" OnClick="Show" />
+    </div>
+    @if (message != null) { <p role="status">@message</p> }
+    @foreach (var point in points)
+    {
+        <div class="toolbar-row" @key="point.Id">
+            <span>@point.Created.ToString("dd MMM yyyy HH:mm:ss 'UTC'")</span>
+            <UiCommandButton Label="Review restore" Glyph="UiIconGlyph.Repair" OnClick="() => Requested.InvokeAsync(new SnapshotRequest(Id, point.Id))" />
+        </div>
+    }
+</details>
+@code {
+    [Parameter] public Guid Id { get; set; }
+    [Parameter] public EventCallback<SnapshotRequest> Requested { get; set; }
+    private bool busy;
+    private string? message;
+    private DiskPoint[] points = [];
+    private readonly CancellationTokenSource lifetime = new();
+    private async Task Show()
+    {
+        busy = true;
+        points = [];
+        try
+        {
+            points = await Operations.SnapshotsAsync(Id, lifetime.Token);
+            message = points.Length == 0 ? "No snapshots yet." : null;
+        }
+        catch (InvalidOperationException ex) { message = ex.Message; }
+        catch (Exception) { message = "Unable to check this disk. Refresh the machine list."; }
+        finally { busy = false; }
+    }
+    public void Dispose() { lifetime.Cancel(); lifetime.Dispose(); }
+}

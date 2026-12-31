@@ -3,7 +3,7 @@
 Copyright (c) 2026 LMS Developer. All rights reserved.
 
 LMS source code is available under the **Linux Made Sane licence**. You can read,
-build and modify it on the terms in [LICENSE](LICENSE). It stays our licence:
+build and modify it on the terms in [LICENSE](LICENSE.md). It stays our licence:
 there is no automatic conversion after four years or any other period.
 LMS Developer personally owns and licenses LMS.
 
@@ -68,7 +68,7 @@ subscription. No Portal purchase is required or preselected. Portal infrastructu
 and billing are proprietary and excluded from the public software grant; no live
 hosted service is promised by this licence.
 
-See [full licence](LICENSE), [FAQ](docs/licensing-faq.md) and
+See [full licence](LICENSE.md), [FAQ](docs/licensing-faq.md) and
 [commercial terms](COMMERCIAL-LICENSE.md).
 
 Professional and Enterprise deployments use the Pro edition. CE is available

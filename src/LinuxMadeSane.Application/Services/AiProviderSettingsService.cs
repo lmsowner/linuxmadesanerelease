@@ -50,22 +50,21 @@ public sealed class AiProviderSettingsService(
 
     public async Task<AiProviderSettingsEditorContextViewModel> GetEditorAsync(
         string? providerKey = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, string? newProviderType = null)
     {
         var existingProviders = await providerRegistry.ListConfiguredProvidersAsync(cancellationToken);
         var supportedProviders = providerRegistry.ListSupportedProviders();
-        var modelCatalog = providerRegistry.ListModelCatalog();
         var mappedProviders = AiProviderViewModelMapper.Map(
             existingProviders,
             provider => supportedProviders.FirstOrDefault(item => item.ProviderType == provider.ProviderType)?.RequiresApiKey != false);
 
         if (string.IsNullOrWhiteSpace(providerKey))
         {
-            var editor = BuildDefaultEditor(existingProviders, modelCatalog);
+            var editor = BuildDefaultEditor(existingProviders, newProviderType);
             return new AiProviderSettingsEditorContextViewModel(
                 editor,
                 supportedProviders,
-                EnsureCurrentModelIsListed(editor, modelCatalog),
+                InitialModels(editor),
                 mappedProviders,
                 true);
         }
@@ -73,22 +72,22 @@ public sealed class AiProviderSettingsService(
         var provider = await providerSettingsStore.GetAsync(providerKey.Trim(), cancellationToken);
         if (provider is null)
         {
-            var editor = BuildDefaultEditor(existingProviders, modelCatalog);
+            var editor = BuildDefaultEditor(existingProviders);
             return new AiProviderSettingsEditorContextViewModel(
                 editor,
                 supportedProviders,
-                EnsureCurrentModelIsListed(editor, modelCatalog),
+                InitialModels(editor),
                 mappedProviders,
                 false);
         }
 
         if (supportedProviders.All(item => item.ProviderType != provider.ProviderType))
         {
-            var editor = BuildDefaultEditor(existingProviders, modelCatalog);
+            var editor = BuildDefaultEditor(existingProviders);
             return new AiProviderSettingsEditorContextViewModel(
                 editor,
                 supportedProviders,
-                EnsureCurrentModelIsListed(editor, modelCatalog),
+                InitialModels(editor),
                 mappedProviders,
                 false);
         }
@@ -98,7 +97,7 @@ public sealed class AiProviderSettingsService(
         return new AiProviderSettingsEditorContextViewModel(
             existingEditor,
             supportedProviders,
-            EnsureCurrentModelIsListed(existingEditor, modelCatalog),
+            InitialModels(existingEditor),
             mappedProviders,
             true);
     }
@@ -160,18 +159,16 @@ public sealed class AiProviderSettingsService(
             now);
 
         var context = GetValidationContext(editor, existing);
+        liveCatalog = null;
+        successfulTest = null;
         var discoveredModels = await modelDiscoveryService.DiscoverAsync(settings, editor.ApiKeyInput, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
         var selectableModels = discoveredModels
-            .Where(model => model.ProviderType == editor.ProviderType && !IsAuxiliaryModelArtifact(model.ModelId))
+            .Where(model => model.ProviderType == editor.ProviderType && !string.IsNullOrWhiteSpace(model.ModelId) && !IsAuxiliaryModelArtifact(model.ModelId))
             .DistinctBy(model => model.ModelId, StringComparer.OrdinalIgnoreCase)
             .ToArray();
         liveCatalog = new(context, selectableModels, DateTimeOffset.UtcNow + ValidationLifetime);
-        // A refresh is authoritative. Do not re-add retired bundled or configured models.
-        successfulTest = null;
-        return providerRegistry.ListModelCatalog()
-            .Where(model => model.ProviderType != editor.ProviderType)
-            .Concat(selectableModels)
-            .ToArray();
+        return selectableModels;
     }
 
     public async Task<string> SaveAsync(AiProviderSettingsEditor editor, CancellationToken cancellationToken = default)
@@ -202,7 +199,7 @@ public sealed class AiProviderSettingsService(
 
         await DiscoverLinuxMadeSaneAiServiceModelAsync(editor, existing, allProviders, cancellationToken);
 
-        var supportedModels = providerRegistry.ListModelCatalog(editor.ProviderType);
+        var supportedModels = InitialModels(editor);
         var selectedModelId = editor.DefaultModelId.Trim();
         var selectedModelIsSupported = editor.ProviderType == AiProviderType.LinuxMadeSaneAiService ||
             await IsSelectedModelSupportedAsync(
@@ -405,28 +402,22 @@ public sealed class AiProviderSettingsService(
 
     private AiProviderSettingsEditor BuildDefaultEditor(
         IReadOnlyList<AiProviderSettings> providers,
-        IReadOnlyList<AiProviderModelOption> modelCatalog)
+        string? newProviderType = null)
     {
-        const AiProviderType defaultProviderType = AiProviderType.OpenAi;
-        var defaultDefinition = providerRegistry.FindDefinition(defaultProviderType);
-        var defaultModelId = modelCatalog
-            .Where(model => model.ProviderType == defaultProviderType)
-            .OrderByDescending(model => model.IsRecommendedDefault)
-            .ThenBy(model => model.DisplayName, StringComparer.OrdinalIgnoreCase)
-            .Select(model => model.ModelId)
-            .FirstOrDefault()
-            ?? string.Empty;
-
+        // A type choice always starts a fresh draft. Saved records keep their API and credentials.
+        var defaultDefinition = providerRegistry.ListSupportedProviders()
+            .FirstOrDefault(p => p.ProviderType.ToString() == newProviderType)
+            ?? providerRegistry.FindDefinition(AiProviderType.OpenAi);
+        var defaultProviderType = defaultDefinition?.ProviderType ?? AiProviderType.OpenAi;
         return new AiProviderSettingsEditor
         {
             ProviderType = defaultProviderType,
-            DisplayName = "OpenAI",
-            StreamingEnabled = true,
+            DisplayName = defaultDefinition?.DisplayName ?? "OpenAI",
+            StreamingEnabled = defaultProviderType != AiProviderType.LinuxMadeSaneAiService,
             ToolUseEnabled = true,
             RequiresApiKey = defaultDefinition?.RequiresApiKey != false,
             IsEnabled = true,
-            IsDefault = providers.Count == 0,
-            DefaultModelId = defaultModelId
+            IsDefault = providers.Count == 0
         };
     }
 
@@ -446,32 +437,11 @@ public sealed class AiProviderSettingsService(
             HasApiKeyConfigured = !string.IsNullOrWhiteSpace(provider.ApiKeySecretReference)
         };
 
-    private static IReadOnlyList<AiProviderModelOption> EnsureCurrentModelIsListed(
-        AiProviderSettingsEditor editor,
-        IReadOnlyList<AiProviderModelOption> modelCatalog)
-    {
-        if (string.IsNullOrWhiteSpace(editor.DefaultModelId) ||
-            IsAuxiliaryModelArtifact(editor.DefaultModelId) ||
-            modelCatalog.Any(model =>
-                model.ProviderType == editor.ProviderType &&
-                model.ModelId.Equals(editor.DefaultModelId, StringComparison.OrdinalIgnoreCase)))
-        {
-            return modelCatalog;
-        }
-
-        return modelCatalog
-            .Concat(
-            [
-                new AiProviderModelOption(
-                    editor.ProviderType,
-                    editor.DefaultModelId,
-                    editor.DefaultModelId,
-                    "Existing configured model.",
-                    true,
-                    false)
-            ])
-            .ToArray();
-    }
+    // Only remote LMS engines lack discovery. All other choices come from the current connection.
+    private IReadOnlyList<AiProviderModelOption> InitialModels(AiProviderSettingsEditor editor) =>
+        editor.ProviderType == AiProviderType.RemoteLmsAiEngine
+            ? providerRegistry.ListModelCatalog(editor.ProviderType)
+            : [];
 
     private async Task<bool> IsSelectedModelSupportedAsync(
         AiProviderSettingsEditor editor,

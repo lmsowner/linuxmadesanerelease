@@ -20,7 +20,8 @@ public sealed class ManagedHostService(
     IManagedHostHealthProbe healthProbe,
     ISecretStore secretStore,
     ISshHostDiscoveryService sshHostDiscoveryService,
-    ICommandExecutionService commandExecutionService) : IManagedHostService
+    ICommandExecutionService commandExecutionService,
+    ISavedConnectionCredentialService? savedCredentials = null) : IManagedHostService
 {
     private static readonly IReadOnlyList<SshCredentialType> CredentialTypes =
     [
@@ -38,12 +39,22 @@ public sealed class ManagedHostService(
         return host is null || host.Kind == ManagedHostKind.SftpHost ? null : MapEditor(host);
     }
 
+    private async Task<ManagedHostEditor> BindLoginAsync(ManagedHostEditor editor, CancellationToken token)
+    {
+        if (editor.BoundSshLoginId is not Guid id) return editor;
+        if (savedCredentials == null || editor.HostKind is not (ManagedHostKind.SshHost or ManagedHostKind.LmsHost))
+            throw new InvalidOperationException("Choose a saved SSH login for this host.");
+        var login = await savedCredentials.ResolveHostLoginAsync(id, editor.Hostname, editor.Port, editor.Username, token);
+        return editor.WithLogin(login);
+    }
+
     public async Task<Guid> SaveHostAsync(ManagedHostEditor editor, CancellationToken cancellationToken = default)
     {
         var hostId = editor.Id ?? Guid.NewGuid();
         var existing = editor.Id.HasValue ? await hostStore.GetAsync(hostId, cancellationToken) : null;
         if (existing?.Kind == ManagedHostKind.SftpHost || editor.HostKind == ManagedHostKind.SftpHost)
             throw new InvalidOperationException("Manage saved SFTP hosts in the SFTP Hosts tab or credential vault.");
+        editor = await BindLoginAsync(editor, cancellationToken);
         var normalizedUsername = editor.Username.Trim();
         var passwordSecretReference = await ResolveSecretReferenceAsync(
             editor.Password,
@@ -106,6 +117,7 @@ public sealed class ManagedHostService(
         CancellationToken cancellationToken = default)
     {
         ValidateConnectionEditor(editor);
+        editor = await BindLoginAsync(editor, cancellationToken);
 
         var existing = editor.Id.HasValue
             ? await hostStore.GetAsync(editor.Id.Value, cancellationToken)
@@ -252,8 +264,9 @@ public sealed class ManagedHostService(
         }
 
         var capabilities = ManagedHostCapabilities.Describe(host);
-        var isExistingLmsUpdate = capabilities.IsLmsHost && options.UpdateExistingInstall;
-        if (!capabilities.SupportsLmsInstall && !isExistingLmsUpdate)
+        if (capabilities.IsLmsHost || options.UpdateExistingInstall)
+            throw new InvalidOperationException("Use signed managed updates on an existing LMS host.");
+        if (!capabilities.SupportsLmsInstall)
         {
             throw new InvalidOperationException(capabilities.LmsInstallSupportMessage);
         }
@@ -281,7 +294,7 @@ public sealed class ManagedHostService(
 
         progress?.Report(new ManagedHostLmsInstallProgressUpdate(
             ManagedHostLmsInstallProgressState.Starting,
-            "Connecting over SSH and running the public installer.",
+            "Connecting over SSH and checking the verified Stable installer.",
             DateTimeOffset.UtcNow));
 
         CommandExecutionResult result;
@@ -371,7 +384,7 @@ public sealed class ManagedHostService(
         if (detection.Success || !detection.InstallationMissing) return detection;
         cancellationToken.ThrowIfCancellationRequested();
         progress?.Report(new(ManagedHostLmsInstallProgressState.Starting,
-            "LMS is not installed. Running the installer with the saved SSH connection.", DateTimeOffset.UtcNow));
+            "LMS is not installed. Checking the verified Stable installer on this host.", DateTimeOffset.UtcNow));
         return await InstallLmsAsync(id, new ManagedHostLmsInstallOptions(), progress, cancellationToken);
     }
 
@@ -854,13 +867,7 @@ public sealed class ManagedHostService(
         ManagedHostLmsInstallOptions options,
         bool canUseStoredSudoPassword)
     {
-        var installUrl = NormalizeInstallUrl(options.InstallUrl);
         var installerArguments = new List<string>();
-        if (options.UpdateExistingInstall)
-        {
-            installerArguments.Add("--install");
-        }
-
         if (options.StartService)
         {
             installerArguments.Add("--start");
@@ -879,12 +886,34 @@ public sealed class ManagedHostService(
             installerArguments.Add("--no-local-sudo");
         }
 
-        return BuildRemoteLmsInstallerCommand(
-            installUrl,
-            "lms-host-conversion",
-            installerArguments,
-            canUseStoredSudoPassword,
-            options.StartService);
+        // A fresh host has no LMS trust store yet. The administrator must stage
+        // an authenticated Stable export and keys out of band before SSH setup.
+        var sudo = canUseStoredSudoPassword ? "sudo -S -p ''" : "sudo -n";
+        const string bootstrap = """
+            set -euo pipefail
+            cd /
+            root=/opt/linuxmadesane/ce-bootstrap
+            /usr/bin/python3 -I -c '
+            import pathlib,stat,sys
+            root = pathlib.Path(sys.argv[1])
+            def trusted(path):
+                meta = path.lstat()
+                if meta.st_uid != 0 or meta.st_mode & 0o022 or not (stat.S_ISREG(meta.st_mode) or stat.S_ISDIR(meta.st_mode)):
+                    sys.exit("Use a root-owned Stable export without links or group/world write permissions.")
+            for path in reversed(root.parents): trusted(path)
+            if not root.exists():
+                sys.exit("Place a verified Stable source export in /opt/linuxmadesane/ce-bootstrap and install trusted Stable release keys first.")
+            trusted(root)
+            for path in root.rglob("*"): trusted(path)
+            ' "$root"
+            if [[ -e /opt/linuxmadesane/ce/current || -L /opt/linuxmadesane/ce/current ]]; then
+                echo "Use managed updates on an existing host." >&2
+                exit 1
+            fi
+            exec /bin/bash "$root/install.sh" --channel stable --signed-version "$(cat "$root/VERSION")" "$@"
+            """;
+        var execute = $"/usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root /bin/bash -c {QuoteShellArgument(bootstrap)} install {string.Join(" ", installerArguments.Select(QuoteShellArgument))}";
+        return $"if [ \"$(id -u)\" = 0 ]; then {execute}; else {sudo} {execute}; fi";
     }
 
     private static string BuildLmsUninstallCommand(
@@ -1028,9 +1057,6 @@ public sealed class ManagedHostService(
             "  return 1",
             "}",
             $"REMOTE_LMS_INSTALL_URL={QuoteShellArgument(installUrl)}",
-            source == "lms-host-conversion" && installerArguments.Contains("--install")
-                ? "REMOTE_LMS_INSTALL_URL=$(" + "$SUDO python3 -c " + QuoteShellArgument("import json,pathlib,sys,urllib.parse; p=pathlib.Path('/var/lib/linuxmadesane/ce/update-channel.json'); url=sys.argv[1]; channel=json.loads(p.read_text()).get('channel','stable') if p.exists() else None; assert channel in (None,'stable','development'), 'Invalid saved LMS release channel'; u=urllib.parse.urlsplit(url); q=[(k,v) for k,v in urllib.parse.parse_qsl(u.query,keep_blank_values=True) if k!='channel']+[('channel',channel)] if channel else None; print(urllib.parse.urlunsplit((u.scheme,u.netloc,u.path,urllib.parse.urlencode(q),u.fragment)) if q is not None else url)") + " \"$REMOTE_LMS_INSTALL_URL\")"
-                : ":",
             $"if ! curl -fsSL \"$REMOTE_LMS_INSTALL_URL\" | $SUDO env LMS_SOURCE={source} bash -s -- {quotedInstallerArguments}; then",
             "  rollback_remote_lms 'installer returned a non-zero exit code'",
             "  exit 1",

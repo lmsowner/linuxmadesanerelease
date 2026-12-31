@@ -8,4 +8,7 @@ public sealed record AiProviderTurnResult(
     string? ConversationReference,
     string? ModelId,
     IReadOnlyList<AiProviderAssistantOutput> AssistantOutputs,
-    IReadOnlyList<AiProviderToolCallRequest> ToolCalls);
+    IReadOnlyList<AiProviderToolCallRequest> ToolCalls)
+{
+    public IReadOnlyList<Uri> SearchSources { get; init; } = [];
+}

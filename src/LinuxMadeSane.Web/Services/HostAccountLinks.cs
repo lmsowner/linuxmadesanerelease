@@ -17,8 +17,9 @@ public sealed record HostAccountChoices(HostLoginAccount[] Accounts, Guid? Selec
 internal sealed record HostLinkOperation(string Request, Guid? Select, bool CreateOnly = false);
 
 public sealed record PairingLoginOption(Guid Id, string Name, string Username);
-internal sealed class PersonalSshRequired(string message, PairingLoginOption[] options) : InvalidOperationException(message)
+internal sealed class PersonalSshRequired(string message, PairingLoginOption[] options, bool failed = false) : InvalidOperationException(message)
 {
+    public bool Failed { get; } = failed;
     public PairingLoginOption[] Options { get; } = options;
 }
 
@@ -35,11 +36,11 @@ public sealed class HostAccountLinks(RemoteLmsSshTunnelService connections, IUse
         var host = await hosts.GetAsync(hostId, token);
         if (host?.Kind != ManagedHostKind.LmsHost || ManagedHostCapabilities.Describe(host).IsLocalLmsHost)
             throw new InvalidOperationException("Choose a registered remote LMS host.");
-        async Task<PersonalSshRequired> ChooseAsync(string message)
+        async Task<PersonalSshRequired> ChooseAsync(string message, bool failed = false)
         {
             var available = await credentialsService.ListAsync(actor.Value, hostId, token);
             return new(message, available.Where(p => p.HasStoredPassword || p.HasStoredPrivateKey)
-                .Select(p => new PairingLoginOption(p.Id, p.Name, p.Username)).ToArray());
+                .Select(p => new PairingLoginOption(p.Id, p.Name, p.Username)).ToArray(), failed);
         }
 
         if (chooseLogin) throw await ChooseAsync("Choose a saved SSH login or enter one for this pairing.");
@@ -62,7 +63,7 @@ public sealed class HostAccountLinks(RemoteLmsSshTunnelService connections, IUse
         if (enableAccess) await ssh.EnableAsync(host, credentials, token);
         string json;
         try { json = await ssh.SendAsync(host, credentials, JsonSerializer.Serialize(new HostLinkOperation(request.Encode(), select)), token); }
-        catch (AccountLinkSshException ex) { throw await ChooseAsync(ex.Message); }
+        catch (AccountLinkSshException ex) { throw await ChooseAsync(ex.Message, failed: true); }
         var reply = JsonSerializer.Deserialize<HostAccountChoices>(json, JsonSerializerOptions.Web) ?? throw new InvalidOperationException("No response from the destination.");
         if (select.HasValue)
         {

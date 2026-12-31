@@ -19,6 +19,13 @@ internal static class FileBrowserPath
             return path;
         }
 
+        // Common local and SFTP entries are already canonical. Preserve names
+        // containing whitespace and dot-prefixed files exactly.
+        if (path != ".." && !path.EndsWith('/') && !path.StartsWith("./", StringComparison.Ordinal) &&
+            !path.StartsWith("../", StringComparison.Ordinal) && !path.Contains("//", StringComparison.Ordinal) &&
+            !path.Contains("/.", StringComparison.Ordinal))
+            return path;
+
         var hasLeadingSlash = path.StartsWith("/", StringComparison.Ordinal);
         var parts = path.Split('/', StringSplitOptions.RemoveEmptyEntries);
         var normalizedParts = new List<string>();

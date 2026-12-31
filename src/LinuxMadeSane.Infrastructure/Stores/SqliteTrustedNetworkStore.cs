@@ -2,14 +2,16 @@
 // Applicable licence and release scope: see LICENSE.md for details.
 
 using LinuxMadeSane.Core.Abstractions;
+using LinuxMadeSane.Application.Services;
 using LinuxMadeSane.Core.Models;
 using LinuxMadeSane.Infrastructure.Persistence;
 using LinuxMadeSane.Infrastructure.Persistence.Entities;
 using Microsoft.EntityFrameworkCore;
+using LinuxMadeSane.Core.Security;
 
 namespace LinuxMadeSane.Infrastructure.Stores;
 
-public sealed class SqliteTrustedNetworkStore(LinuxMadeSaneDbContext dbContext) : ITrustedNetworkStore
+public sealed class SqliteTrustedNetworkStore(LinuxMadeSaneDbContext dbContext, TrustedNetworkAccessTrialService? policy = null) : ITrustedNetworkStore
 {
     public async Task<IReadOnlyList<TrustedNetworkEntry>> ListAsync(CancellationToken cancellationToken = default) =>
         await dbContext.TrustedNetworkEntries
@@ -30,6 +32,7 @@ public sealed class SqliteTrustedNetworkStore(LinuxMadeSaneDbContext dbContext) 
 
     public async Task SaveAsync(TrustedNetworkEntry entry, CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.TrustedNetworkChange);
         var entity = await dbContext.TrustedNetworkEntries
             .SingleOrDefaultAsync(existing => existing.Id == entry.Id, cancellationToken);
 
@@ -65,10 +68,12 @@ public sealed class SqliteTrustedNetworkStore(LinuxMadeSaneDbContext dbContext) 
         }
 
         await dbContext.SaveChangesAsync(cancellationToken);
+        policy?.PolicyChanged();
     }
 
     public async Task DeleteAsync(Guid id, CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.TrustedNetworkChange);
         var entity = await dbContext.TrustedNetworkEntries
             .SingleOrDefaultAsync(entry => entry.Id == id, cancellationToken);
 
@@ -79,6 +84,7 @@ public sealed class SqliteTrustedNetworkStore(LinuxMadeSaneDbContext dbContext) 
 
         dbContext.TrustedNetworkEntries.Remove(entity);
         await dbContext.SaveChangesAsync(cancellationToken);
+        policy?.PolicyChanged();
     }
 
     private static TrustedNetworkEntry Map(TrustedNetworkEntryEntity entity) =>

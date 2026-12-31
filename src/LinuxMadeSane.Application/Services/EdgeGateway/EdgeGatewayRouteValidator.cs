@@ -139,6 +139,12 @@ public static partial class EdgeGatewayRouteValidator
         }
 
         _ = NormalizeTargetHost(route.TargetHost);
+        if (route.VirtualMachineId is Guid guest &&
+            (guest == Guid.Empty || route.AuthMode != EdgeGatewayAuthMode.RequireMfa ||
+             !IPAddress.TryParse(route.TargetHost, out var target) || !IsPrivateWebAddress(target) ||
+             IPAddress.IsLoopback(target) || target.IsIPv4MappedToIPv6 || target.ToString() != route.TargetHost ||
+             route.TargetPort == 22 || route.TargetScheme == EdgeGatewayTargetScheme.Https && route.SkipUpstreamTlsVerification))
+            throw new InvalidOperationException("VM services require a private guest address, MFA or passkey and verified HTTPS when selected. SSH cannot be published.");
         if (route.AuthMode == EdgeGatewayAuthMode.ApplicationWorkspace &&
             (hostname != route.Hostname || !hostname.Contains('.') || IPAddress.TryParse(hostname, out _) ||
              !IPAddress.TryParse(route.TargetHost, out var ip) || !IsPrivateWebAddress(ip) || ip.ToString() != route.TargetHost ||
@@ -175,7 +181,7 @@ public static partial class EdgeGatewayRouteValidator
     public static string BuildTargetUrl(EdgeGatewayRoute route)
     {
         var scheme = route.TargetScheme == EdgeGatewayTargetScheme.Https ? "https" : "http";
-        if (route.AuthMode == EdgeGatewayAuthMode.ApplicationWorkspace)
+        if (route.VirtualMachineId.HasValue || route.AuthMode == EdgeGatewayAuthMode.ApplicationWorkspace)
             return new UriBuilder(scheme, route.TargetHost, route.TargetPort).Uri.GetLeftPart(UriPartial.Authority);
         return $"{scheme}://{NormalizeTargetHost(route.TargetHost)}:{NormalizeTargetPort(route.TargetPort)}";
     }

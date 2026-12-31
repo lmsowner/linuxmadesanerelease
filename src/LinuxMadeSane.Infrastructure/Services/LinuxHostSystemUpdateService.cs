@@ -1188,6 +1188,7 @@ public sealed partial class LinuxHostSystemUpdateService(
 
     internal static bool HasActionableAptDiagnostics(LinuxCommandResult result)
     {
+        if (result.StreamingOutputTruncated) return true;
         var output = $"{result.StandardOutput}\n{result.StandardError}";
         return output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .Any(line =>

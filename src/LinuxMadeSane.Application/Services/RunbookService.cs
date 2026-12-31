@@ -4,6 +4,7 @@
 using LinuxMadeSane.Application.Contracts;
 using LinuxMadeSane.Application.Interfaces;
 using LinuxMadeSane.Core.Abstractions;
+using LinuxMadeSane.Core.Security;
 using LinuxMadeSane.Core.Models;
 using LinuxMadeSane.Core.Models.Ai;
 
@@ -80,6 +81,7 @@ public sealed class RunbookService(
         IProgress<RunbookExecutionProgressUpdate>? progress = null,
         CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.TerminalCommand);
         var commands = await savedCommandStore.ListAsync(cancellationToken);
         var primary = commands.FirstOrDefault(command => command.Id == runbookId);
         if (primary is null)
@@ -126,6 +128,7 @@ public sealed class RunbookService(
         IReadOnlyList<string> paths, bool isFolder, IProgress<RunbookExecutionProgressUpdate>? progress = null,
         CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.TerminalCommand);
         return await RunSelectionAsync(runbookId, hostId, paths, Enumerable.Repeat(isFolder, paths.Count).ToArray(), progress, cancellationToken);
     }
 
@@ -133,6 +136,7 @@ public sealed class RunbookService(
         IReadOnlyList<string> paths, IReadOnlyList<bool> folderFlags, IProgress<RunbookExecutionProgressUpdate>? progress = null,
         CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.TerminalCommand);
         if (paths.Count != folderFlags.Count) throw new InvalidOperationException("Each selected path must have its file or folder type.");
         var commands = await savedCommandStore.ListAsync(cancellationToken);
         var primary = commands.FirstOrDefault(x => x.Id == runbookId) ?? throw new InvalidOperationException("Runbook not found.");
@@ -149,6 +153,7 @@ public sealed class RunbookService(
 
     public async Task<Guid> SaveRunbookAsync(RunbookEditor editor, CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.TerminalCommand);
         if (!Enum.IsDefined(editor.TargetKind)) throw new InvalidOperationException("Choose a valid runbook target.");
         var hosts = await hostStore.ListAsync(cancellationToken);
         var hostsById = hosts.ToDictionary(host => host.Id);
@@ -212,6 +217,7 @@ public sealed class RunbookService(
 
     public async Task DeleteRunbookAsync(Guid runbookId, CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.TerminalCommand);
         var allCommands = await savedCommandStore.ListAsync(cancellationToken);
         var existing = allCommands.FirstOrDefault(command => command.Id == runbookId);
         if (existing is null)
@@ -227,6 +233,7 @@ public sealed class RunbookService(
 
     public async Task SetRunbookHostsAsync(Guid runbookId, IReadOnlyList<Guid> hostIds, CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.TerminalCommand);
         var normalizedHostIds = hostIds
             .Where(hostId => hostId != Guid.Empty)
             .Distinct()
@@ -282,6 +289,7 @@ public sealed class RunbookService(
 
     public async Task SetHostRunbookAssignmentsAsync(Guid hostId, IReadOnlyList<Guid> runbookIds, CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.TerminalCommand);
         var host = await hostStore.GetAsync(hostId, cancellationToken);
         if (host is null)
         {
@@ -356,6 +364,7 @@ public sealed class RunbookService(
 
     public async Task<StarterRunbookImportResult> ImportStarterRunbooksAsync(CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.TerminalCommand);
         var hosts = await hostStore.ListAsync(cancellationToken);
         var targetHost = hosts
             .OrderBy(host => AiLocalMachine.IsLocalMachine(host.Id) ? 0 : 1)

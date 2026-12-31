@@ -34,8 +34,8 @@ This is intended to make a fresh Community install usable without asking for a Q
 Disable those behaviours during install when you want to configure access manually:
 
 ```bash
-curl -fsSL https://www.linuxmadesane.com/install.sh | sudo bash -s -- --no-local-ssh
-curl -fsSL https://www.linuxmadesane.com/install.sh | sudo bash -s -- --no-local-sudo
+sudo ./install.sh --signed-version "$(cat VERSION)" --no-local-ssh
+sudo ./install.sh --signed-version "$(cat VERSION)" --no-local-sudo
 ```
 
 For remote managed hosts, use deliberate key-based access. Avoid shared human passwords, avoid broad root credentials, and only grant passwordless sudo where you are comfortable allowing LMS to automate privileged work.

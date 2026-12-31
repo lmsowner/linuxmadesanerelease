@@ -1,16 +1,37 @@
 /* Copyright (c) 2026 LMS Developer. All rights reserved.
  * Applicable licence and release scope: see LICENSE.md for details. */
 
-.managed-host-editor-page { width: min(100%, 72rem); }
+.managed-host-editor-page { container-type: inline-size; width: min(100%, 67rem); margin-inline: auto; }
 
 .managed-host-lookup-modal :deep(.ui-modal-panel) {
     max-width: min(94vw, 60rem);
 }
 
-.managed-host-editor-form {
+.managed-host-editor-page ::deep .managed-host-editor-form {
     display: grid;
-    gap: 0.72rem;
+    gap: .85rem;
+    min-width: 0;
 }
+
+.managed-host-editor-title {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: .75rem;
+    flex-wrap: wrap;
+}
+.managed-host-editor-title h2, .managed-host-login h3 { margin: 0; font-size: var(--lms-section-size, .92rem); }
+.managed-host-login {
+    display: grid;
+    min-width: 0;
+    gap: .65rem;
+    border-top: 1px solid var(--color-line, var(--border-color));
+    padding-top: .8rem;
+}
+.managed-host-login p { margin: 0; }
+.managed-host-editor-footer { padding-top: .8rem; border-top: 1px solid var(--color-line, var(--border-color)); }
+.managed-host-editor-actions ::deep button { white-space: nowrap; }
+
 
 .managed-host-editor-grid {
     display: grid;
@@ -19,7 +40,7 @@
 }
 
 .managed-host-editor-grid-primary {
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) 5.5rem;
+    grid-template-columns: minmax(10rem, 1fr) minmax(10rem, 1fr) minmax(14rem, 1.4fr) 5.5rem;
 }
 
 .managed-host-editor-grid-auth,
@@ -34,7 +55,7 @@
 }
 
 .managed-host-editor-field-workdir {
-    grid-column: 1 / 4;
+    grid-column: 1 / -1;
 }
 
 .managed-host-editor-field-port {
@@ -42,9 +63,24 @@
     width: 100%;
 }
 
-.managed-host-editor-grid-primary :deep(.ui-field-copy) {
+.managed-host-editor-grid-primary ::deep .ui-field-copy {
+    min-width: 0;
+}
+
+.managed-host-editor-grid-primary ::deep .ui-field-shell {
+    min-width: 0;
     align-content: start;
-    min-height: 1.95rem;
+}
+
+@container (max-width: 54rem) {
+    .managed-host-editor-grid-primary {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+}
+
+@container (max-width: 35rem) {
+    .managed-host-editor-grid-auth { grid-template-columns: minmax(0, 1fr); }
+    .managed-host-editor-grid-primary, .managed-host-editor-grid-auth { grid-template-columns: minmax(0, 1fr); }
 }
 
 .managed-host-editor-grid-auth :deep(.ui-field-copy),
@@ -124,7 +160,7 @@
 
 .managed-host-editor-discovery-notes {
     background: var(--surface-soft-1);
-    border: 1px solid var(--color-line);
+    border: 1px solid var(--color-line, var(--border-color));
     border-radius: var(--radius-sm);
     padding: 0.42rem 0.58rem 0.54rem;
 }
@@ -148,7 +184,7 @@
 .managed-host-editor-discovery-row {
     align-items: center;
     background: var(--surface-soft-1);
-    border: 1px solid var(--color-line);
+    border: 1px solid var(--color-line, var(--border-color));
     border-radius: var(--radius-md);
     display: grid;
     font-family: var(--font-sans);
@@ -207,27 +243,12 @@
     margin: 0;
 }
 
-.managed-host-editor-advanced {
-    background: var(--surface-soft-1);
-    border: 1px solid var(--color-line);
-    border-radius: var(--radius-md);
-    display: grid;
-    gap: 0.62rem;
-    padding: 0.18rem 0.72rem 0.72rem;
-}
-
 .managed-host-editor-advanced summary {
-    color: var(--color-text);
     cursor: pointer;
-    font-size: 0.74rem;
-    font-weight: 800;
-    list-style: none;
-    margin: 0.48rem 0 0;
+    font-size: var(--lms-body-size, .78rem);
+    font-weight: 650;
 }
-
-.managed-host-editor-advanced summary::-webkit-details-marker {
-    display: none;
-}
+.managed-host-editor-advanced[open] summary { margin-bottom: .65rem; }
 
 .managed-host-editor-footer {
     display: grid;
@@ -300,6 +321,5 @@
     }
 }
 
-.managed-host-editor-grid ::deep(.ui-field-shell) { min-width: 0; }
-.managed-host-editor-grid ::deep(input), .managed-host-editor-grid ::deep(select) { min-width: 0; width: 100%; max-width: 100%; box-sizing: border-box; }
-.managed-host-editor-form { min-width: 0; }
+.managed-host-editor-grid ::deep .ui-field-shell { min-width: 0; }
+.managed-host-editor-grid ::deep input, .managed-host-editor-grid ::deep select { min-width: 0; width: 100%; max-width: 100%; box-sizing: border-box; }

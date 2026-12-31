@@ -1,68 +1,37 @@
-// Copyright (c) 2026 LMS Developer. All rights reserved.
-// Applicable licence and release scope: see LICENSE.md for details.
+// Copyright (c) 2026 LMS Developer. See LICENSE.md.
+using System.Text.RegularExpressions;
 
 namespace LinuxMadeSane.Web.Services;
 
 public static class ApplicationUpdateVersionComparer
 {
+    private static readonly Regex DateVersion = new(@"\Av[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]{2}\.[0-9]{2}\z", RegexOptions.CultureInvariant);
+    private static readonly Regex LegacyVersion = new(@"\A[0-9]{4}(\.[0-9]{1,9}){3,4}\z", RegexOptions.CultureInvariant);
+
     public static bool IsNewer(string? candidateVersion, string? currentVersion)
     {
-        var candidate = Parse(candidateVersion);
-        var current = Parse(currentVersion);
-        if (candidate.Count == 0 || current.Count == 0)
-        {
-            return false;
-        }
-
-        var length = Math.Max(candidate.Count, current.Count);
-        for (var index = 0; index < length; index++)
-        {
-            var left = index < candidate.Count ? candidate[index] : 0;
-            var right = index < current.Count ? current[index] : 0;
-            if (left > right)
-            {
-                return true;
-            }
-
-            if (left < right)
-            {
-                return false;
-            }
-        }
-
-        return false;
+        var candidate = Clean(candidateVersion);
+        var current = Clean(currentVersion);
+        if (!IsComparable(candidate) || !IsComparable(current)) return false;
+        var left = candidate.Split('.').Select(long.Parse).ToArray();
+        var right = current.Split('.').Select(long.Parse).ToArray();
+        return left.AsSpan().SequenceCompareTo(right) > 0;
     }
 
-    private static IReadOnlyList<int> Parse(string? version)
-    {
-        if (string.IsNullOrWhiteSpace(version))
-        {
-            return [];
-        }
+    public static string BuildType(string version) =>
+        IsDateVersion(version) || IsLegacy(Clean(version)) ? "Release" : "Development";
 
-        var normalized = version.Trim().Split('+', 2, StringSplitOptions.TrimEntries)[0];
-        if (normalized.StartsWith('v') || normalized.StartsWith('V'))
-        {
-            normalized = normalized[1..];
-        }
+    public static bool IsDateVersion(string? version) =>
+        version is { Length: > 0 and <= 96 } && DateVersion.IsMatch(version);
 
-        var parts = normalized.Split('.', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
-        if (parts.Length == 0)
-        {
-            return [];
-        }
+    public static bool IsRelease(string version, CeChannel channel) =>
+        channel is CeChannel.Stable or CeChannel.Preview && IsDateVersion(version);
 
-        var values = new List<int>(parts.Length);
-        foreach (var part in parts)
-        {
-            if (!int.TryParse(part, out var value) || value < 0)
-            {
-                return [];
-            }
+    public static string SourceTreeUrl(string version) =>
+        "https://github.com/lmsowner/linuxmadesanerelease/tree/" +
+        (version.StartsWith('v') || version.StartsWith('V') ? version : "v" + version);
 
-            values.Add(value);
-        }
-
-        return values;
-    }
+    private static string Clean(string? version) => (version ?? "").Trim().TrimStart('v', 'V');
+    private static bool IsLegacy(string version) => LegacyVersion.IsMatch(version);
+    private static bool IsComparable(string version) => IsLegacy(version);
 }

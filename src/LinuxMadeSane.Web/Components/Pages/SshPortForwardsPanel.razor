@@ -4,6 +4,13 @@
 @using LinuxMadeSane.Application.Interfaces
 @implements IAsyncDisposable
 @inject ISshPortForwardService Forwards
+@inject LinuxMadeSane.Core.Abstractions.ISavedCredentialAccessContext CredentialAccess
+
+@if (requiresSignIn)
+{
+    <p class="callout info"><a href="/login?returnUrl=/network/ssh-forwards" data-enhance-nav="false">Sign in</a> to view and manage SSH forwards that use saved credentials.</p>
+    return;
+}
 
 <div class="ssh-forwards">
     <header class="section-heading">
@@ -74,7 +81,7 @@
     <UiModal IsOpen="showEditor" Title="@(editing ? "Edit SSH forward" : "Add SSH forward")" Class="ssh-forward-editor" OnClose="CloseEditor">
         <EditForm Model="editor" OnSubmit="SaveAsync" class="stack-form">
             @if (error && message is not null) { <p class="callout error" role="alert">@message</p> }
-            <SavedCredentialPicker ShowLabel="false" @ref="picker" @key="editor.Id" SavedOnly="true" ShowAddButton="true" Disabled="busy" Selected="SelectCredentialAsync" Cleared="ClearCredentialAsync" AddRequested="AddCredentialAsync">
+            <SavedCredentialPicker ReferenceOnly="true" ShowLabel="false" @ref="picker" @key="editor.Id" SavedOnly="true" ShowAddButton="@canEditSecrets" Disabled="busy" Selected="SelectCredentialAsync" Cleared="ClearCredentialAsync" AddRequested="AddCredentialAsync">
                 <Actions><UiCommandButton Label="@(busy ? "Working…" : "Test SSH login")" Glyph="UiIconGlyph.Connect" OnClick="TestLoginAsync" Disabled="@(busy || editor.CredentialId == Guid.Empty)" /></Actions>
             </SavedCredentialPicker>
             @if (loginTestMessage is not null) { <p class="callout info" role="status">@loginTestMessage</p> }
@@ -173,7 +180,15 @@
     private EdgeGatewayAuthMode caddyAuth = EdgeGatewayAuthMode.RequireMfa;
     private readonly CancellationTokenSource lifetime = new();
     private Task? polling;
-    protected override async Task OnInitializedAsync() { await LoadAsync(); polling = PollAsync(); }
+    private bool requiresSignIn, canEditSecrets;
+    protected override async Task OnInitializedAsync()
+    {
+        requiresSignIn = await CredentialAccess.GetInventoryActorAsync(lifetime.Token) is null;
+        if (requiresSignIn) return;
+        canEditSecrets = await CredentialAccess.GetAuthenticatedUserIdAsync(lifetime.Token) != null;
+        await LoadAsync();
+        if (!requiresSignIn) polling = PollAsync();
+    }
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
         if (selectExisting && picker is not null) { selectExisting = false; await picker.SelectCreatedAsync(editor.CredentialId); }
@@ -183,7 +198,7 @@
         try
         {
             using var timer = new PeriodicTimer(TimeSpan.FromSeconds(5));
-            while (await timer.WaitForNextTickAsync(lifetime.Token))
+            while (!requiresSignIn && await timer.WaitForNextTickAsync(lifetime.Token))
                 await InvokeAsync(async () => { if (!busy && !showEditor && caddyForward is null && confirmation is null) { await LoadAsync(); StateHasChanged(); } });
         }
         catch (OperationCanceledException) { }
@@ -192,6 +207,7 @@
     {
         try { entries = await Forwards.ListAsync(lifetime.Token); }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+        catch (UnauthorizedAccessException) { requiresSignIn = true; entries = []; }
         catch (Exception ex) { message = ex.Message; error = true; }
         finally { loading = false; }
     }

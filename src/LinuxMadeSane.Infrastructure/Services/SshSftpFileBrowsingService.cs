@@ -18,7 +18,8 @@ namespace LinuxMadeSane.Infrastructure.Services;
 
 public sealed class SshSftpFileBrowsingService(
     ILogger<SshSftpFileBrowsingService> logger,
-    ManagedHostSshConnectionFactory sshConnectionFactory) : ISftpFileBrowsingService
+    ManagedHostSshConnectionFactory sshConnectionFactory,
+    IManagedHostStore? hosts = null) : ISftpFileBrowsingService
 {
     private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan KeepAliveInterval = TimeSpan.FromSeconds(15);
@@ -557,6 +558,83 @@ public sealed class SshSftpFileBrowsingService(
         return normalizedPath;
     }
 
+    public async Task ValidateTransferAsync(ManagedHost host, SftpItem? expected, string username, string? password,
+        string? privateKey, string? privateKeyPassphrase, bool preferStoredCredentials, CancellationToken cancellationToken = default)
+    {
+        await VerifyEndpointAsync(host, cancellationToken);
+        if (expected is null) return;
+        var credentials = await ResolveCredentialsAsync(host, username, password, privateKey, privateKeyPassphrase,
+            preferStoredCredentials, cancellationToken);
+        await RunBlockingRemoteOperationAsync(() =>
+        {
+            using var client = Connect(host, credentials);
+            var entry = FindSftpEntry(client, expected.FullPath)
+                ?? throw new FileNotFoundException("SFTP source was not found.", expected.FullPath);
+            VerifyListedItem(entry, expected);
+            return 0;
+        }, cancellationToken);
+    }
+
+    public async Task<string> TransferListedItemAsync(ManagedHost host, SftpItem expected, string destinationPath,
+        bool move, string username, string? password, string? privateKey, string? privateKeyPassphrase,
+        bool preferStoredCredentials, CancellationToken cancellationToken = default,
+        IProgress<FileTransferProgress>? progress = null)
+    {
+        await VerifyEndpointAsync(host, cancellationToken);
+        if (move) EnsureMutablePath(expected.FullPath);
+        var destination = NormalizePath(destinationPath);
+        EnsureDistinctPaths(expected.FullPath, destination);
+        EnsureDestinationNotWithinSource(expected.FullPath, destination);
+        var credentials = await ResolveCredentialsAsync(host, username, password, privateKey, privateKeyPassphrase,
+            preferStoredCredentials, cancellationToken);
+        return await RunBlockingRemoteOperationAsync(() =>
+        {
+            using var client = Connect(host, credentials);
+            if (move) MoveSftpPath(client, expected.FullPath, destination, expected);
+            else CopySftpPath(client, expected.FullPath, destination, progress, cancellationToken, expected);
+            return destination;
+        }, cancellationToken);
+    }
+
+    private async Task VerifyEndpointAsync(ManagedHost host, CancellationToken cancellationToken)
+    {
+        if (host.Kind != ManagedHostKind.SftpHost || hosts is null ||
+            await hosts.GetAsync(host.Id, cancellationToken) != host)
+            throw new InvalidOperationException("The SFTP connection changed. Reopen it and select the items again.");
+    }
+
+    private static void VerifyListedItem(ISftpFile item, SftpItem expected)
+    {
+        if (expected.SizeUnavailable || MapItem(item, new Dictionary<string, RemoteFileMetadata>()) != expected)
+            throw new IOException("The selected SFTP item changed. Refresh the directory and select it again.");
+    }
+
+    private static void MoveSftpPath(SftpClient client, string source, string destination, SftpItem? expected = null)
+    {
+        if (FindSftpEntry(client, destination) is not null)
+            throw new InvalidOperationException($"{destination} already exists.");
+        var entry = FindSftpEntry(client, source) ?? throw new FileNotFoundException("SFTP source was not found.", source);
+        if (expected is not null) VerifyListedItem(entry, expected);
+        entry.MoveTo(destination);
+    }
+
+    public async Task DeleteListedItemAsync(ManagedHost host, SftpItem expected, string username, string? password,
+        string? privateKey, string? privateKeyPassphrase, bool preferStoredCredentials,
+        CancellationToken cancellationToken = default)
+    {
+        EnsureMutablePath(expected.FullPath);
+        await VerifyEndpointAsync(host, cancellationToken);
+
+        var credentials = await ResolveCredentialsAsync(host, username, password, privateKey, privateKeyPassphrase,
+            preferStoredCredentials, cancellationToken);
+        await RunBlockingRemoteOperationAsync(() =>
+        {
+            using var client = Connect(host, credentials);
+            DeleteSftpPath(client, expected.FullPath, expected.ItemType == SftpItemType.Folder, cancellationToken, expected);
+            return 0;
+        }, cancellationToken);
+    }
+
     public async Task DeleteAsync(
         ManagedHost host,
         string path,
@@ -683,11 +761,7 @@ public sealed class SshSftpFileBrowsingService(
             await RunBlockingRemoteOperationAsync(() =>
             {
                 using var client = Connect(host, credentials);
-                if (FindSftpEntry(client, normalizedDestinationPath) is not null)
-                    throw new InvalidOperationException($"{normalizedDestinationPath} already exists.");
-                var source = FindSftpEntry(client, normalizedSourcePath)
-                    ?? throw new FileNotFoundException("SFTP source was not found.", normalizedSourcePath);
-                source.MoveTo(normalizedDestinationPath);
+                MoveSftpPath(client, normalizedSourcePath, normalizedDestinationPath);
                 return 0;
             }, cancellationToken);
             return normalizedDestinationPath;
@@ -1390,12 +1464,13 @@ public sealed class SshSftpFileBrowsingService(
         return client.ListDirectory(GetDirectoryName(path)).FirstOrDefault(item => item.Name == name);
     }
 
-    private static void DeleteSftpPath(SftpClient client, string path, bool recursive, CancellationToken token)
+    private static void DeleteSftpPath(SftpClient client, string path, bool recursive, CancellationToken token, SftpItem? expected = null)
     {
         token.ThrowIfCancellationRequested();
         // Directory entries preserve link attributes. Get/DeleteFile canonicalise the
         // path in SSH.NET and can act on a link's target instead of the link itself.
         var item = FindSftpEntry(client, path) ?? throw new FileNotFoundException("SFTP item was not found.", path);
+        if (expected is not null) VerifyListedItem(item, expected);
         if (item.IsDirectory && !item.IsSymbolicLink)
         {
             if (recursive)
@@ -1406,11 +1481,12 @@ public sealed class SshSftpFileBrowsingService(
     }
 
     private static void CopySftpPath(SftpClient client, string source, string destination,
-        IProgress<FileTransferProgress>? progress, CancellationToken token)
+        IProgress<FileTransferProgress>? progress, CancellationToken token, SftpItem? expected = null)
     {
         token.ThrowIfCancellationRequested();
         if (FindSftpEntry(client, destination) is not null) throw new InvalidOperationException($"{destination} already exists.");
         var item = FindSftpEntry(client, source) ?? throw new FileNotFoundException("SFTP source was not found.", source);
+        if (expected is not null) VerifyListedItem(item, expected);
         if (item.IsSymbolicLink)
         {
             throw new NotSupportedException("Copying symbolic links is unavailable over SFTP. Copy the target explicitly or move the link instead.");
@@ -1969,7 +2045,7 @@ public sealed class SshSftpFileBrowsingService(
 
     private static string FormatPermissions(SftpFileAttributes attributes)
     {
-        var chars = new char[10];
+        Span<char> chars = stackalloc char[10];
         chars[0] = attributes.IsDirectory
             ? 'd'
             : attributes.IsSymbolicLink

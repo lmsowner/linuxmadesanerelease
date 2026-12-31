@@ -4,33 +4,18 @@
 
 <section class="stack-list install-commands" aria-labelledby="install-commands-title">
     <header>
-        <h2 id="install-commands-title" class="inventory-section-heading">Install or uninstall LMS Community Edition</h2>
-        <p>Copy a command and run it in a terminal on the target Linux machine with sudo access.</p>
+        <h2 id="install-commands-title" class="inventory-section-heading">Install LMS Community Edition</h2>
+        <p>Use the verified Stable source checkout and trusted release keys. Choose Preview afterwards in Updates.</p>
+        <a href="https://github.com/lmsowner/linuxmadesanerelease#installation" target="_blank" rel="noopener noreferrer">Installation and removal instructions</a>
     </header>
-    <div class="install-channels">
-        @foreach (var channel in Channels)
-        {
-            var url = ApplicationReleaseChannel.Url(AboutCredits.WebsiteUrl + "/install.sh", channel.Id);
-            var install = $"curl -fsSL '{url}' | sudo bash";
-            <section class="surface-subcard" aria-label="@channel.Name">
-                <header class="toolbar-row">
-                    <h3 class="inventory-section-heading">@channel.Name</h3>
-                    <span class="status-pill neutral">@channel.Description</span>
-                </header>
-                @Command(channel.Name, "Install", install)
-                @Command(channel.Name, "Uninstall", install + " -s -- --uninstall")
-            </section>
-        }
-    </div>
-    <p>Both uninstall commands remove the LMS service and application from that machine. Your data and settings are kept.</p>
+    @if (ApplicationUpdateVersionComparer.IsRelease(Version, CeChannel.Stable))
+    {
+        @Command("Stable", "Install this version", $"sudo ./install.sh --signed-version {Version}")
+    }
 </section>
 
 @code {
-    private static readonly (string Id, string Name, string Description)[] Channels =
-    [
-        ("stable", "Stable", "Approved releases"),
-        ("development", "Development", "Latest builds")
-    ];
+    [Parameter] public string Version { get; set; } = "";
     private string? activeCommand;
     private string? feedback;
     private bool copying;

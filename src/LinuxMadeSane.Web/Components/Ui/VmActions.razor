@@ -1,0 +1,21 @@
+@* Copyright (c) 2026 LMS Developer. See LICENSE.md. *@
+@using LinuxMadeSane.Web.Services.Virtualisation
+
+@if (Guest.State == "shut off")
+{
+    <div class="vm-actions">
+        <UiNumberField TValue="int" Label="vCPUs" Compact="true" @bind-Value="cpu" />
+        <UiNumberField TValue="int" Label="Memory (MiB)" Compact="true" @bind-Value="ram" />
+        <UiCommandButton Label="Review changes" Disabled="@(cpu == Guest.Vcpus && ram == Guest.MemoryMiB)" Glyph="UiIconGlyph.Edit" OnClick="() => Requested.InvokeAsync(new GuestRequest(Guest.Id, GuestAction.Resize, cpu, ram))" />
+    </div>
+}
+else
+{
+    <p class="meta-text">Shut down this VM to change CPU or memory.</p>
+}
+@code {
+    [Parameter, EditorRequired] public GuestInfo Guest { get; set; } = default!;
+    [Parameter] public EventCallback<object> Requested { get; set; }
+    private int cpu, ram;
+    protected override void OnInitialized() { cpu = Guest.Vcpus; ram = (int)Guest.MemoryMiB; }
+}

@@ -3,6 +3,7 @@
 
 @* Copyright (c) 2026 LMS Developer. All rights reserved. *@
 @page "/desktop/view/{HostId:guid}"
+@layout PopupLayout
 @rendermode @(new InteractiveServerRenderMode(prerender: false))
 @implements IDisposable
 @using LinuxMadeSane.Web.Services.RemoteDesktop
@@ -12,13 +13,14 @@
 @inject NavigationManager Navigation
 <PageTitle>View desktop | Linux Made Sane</PageTitle>
 <HeadContent><meta name="referrer" content="no-referrer" /></HeadContent>
-<div class="page-shell"><section class="surface-card" style="max-width:42rem;margin:2rem auto">
-    <h2>View desktop</h2>
+<main style="display:grid;place-items:center;min-height:calc(100dvh - 1.3rem)">
+<section class="surface-card stack-list" style="width:min(100%,34rem);min-width:0;overflow-wrap:anywhere">
+    <h1 style="font-size:1.1rem;margin:0">View desktop</h1>
     <p role="status" aria-live="polite">@message</p>
     @if (failed && authorised)
     { <UiCommandButton Label="Retry" Glyph="UiIconGlyph.Refresh" Disabled="@busy" OnClick="OpenAsync" /> }
 
-</section></div>
+</section></main>
 @code {
     [Parameter] public Guid HostId { get; set; }
     [SupplyParameterFromQuery(Name = "intent")] public string? Intent { get; set; }

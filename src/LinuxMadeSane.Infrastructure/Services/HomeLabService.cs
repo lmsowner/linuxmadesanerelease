@@ -35,7 +35,8 @@ public sealed partial class HomeLabService(
     IEdgeGatewayRouteRegistrationService edgeGatewayRouteRegistrationService,
     ICaddyIntegrationService caddyIntegrationService,
     ISecretStore secretStore,
-    ILogger<HomeLabService> logger, ICloudflareExposureStore? proxyDns = null) : IHomeLabService
+    ILogger<HomeLabService> logger, ICloudflareExposureStore? proxyDns = null,
+    IHostAdministrationContext? administration = null) : IHomeLabService
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private static readonly TimeSpan DockerCommandTimeout = TimeSpan.FromMinutes(5);
@@ -130,7 +131,25 @@ public sealed partial class HomeLabService(
             HomeLabCatalog.Recipes,
             BuildStorageRoles(storageRoleEntities),
             deploymentEntities.Select(MapDeployment).ToArray(),
-            installationEntities.Select(MapInstallation).ToArray());
+            await MapWorkspaceInstallationsAsync(installationEntities, cancellationToken));
+    }
+
+    private async Task<HomeLabAppInstallation[]> MapWorkspaceInstallationsAsync(
+        IReadOnlyList<HomeLabInstallationEntity> installationEntities, CancellationToken cancellationToken)
+    {
+        // A short hostname can resolve to a different interface on VPN clients.
+        // Read the route in one batch, including edits made outside the recipe.
+        var routeIds = installationEntities.Where(i => i.CaddyRouteId.HasValue)
+            .Select(i => i.CaddyRouteId!.Value).ToArray();
+        var listeners = await dbContext.CaddyProxyRoutes.AsNoTracking()
+            .Where(r => routeIds.Contains(r.Id) && r.RouteKind == (int)CaddyProxyRouteKind.PortForward)
+            .Select(r => new { r.Id, r.SourceIp, r.SourcePort, r.UpdatedAtUtc })
+            .ToDictionaryAsync(r => r.Id, r => new HomeLabWebListener(r.SourceIp, r.SourcePort, true, r.UpdatedAtUtc), cancellationToken);
+
+        return installationEntities.Select(item => MapInstallation(item) with
+        {
+            WebListener = item.CaddyRouteId is Guid id ? listeners.GetValueOrDefault(id) : DirectWebListener(item)
+        }).ToArray();
     }
 
     private static bool NeedsLocalEndpointSynchronization(HomeLabInstallationEntity installation)
@@ -266,7 +285,7 @@ public sealed partial class HomeLabService(
             await dbContext.SaveChangesAsync(cancellationToken);
         }
 
-        var installations = entities.Select(MapInstallation).ToArray();
+        var installations = await MapWorkspaceInstallationsAsync(entities, cancellationToken);
         var deploymentEntities = await dbContext.HomeLabDeployments
             .AsNoTracking()
             .OrderBy(item => item.Name)
@@ -1386,6 +1405,42 @@ public sealed partial class HomeLabService(
         await dbContext.SaveChangesAsync(cancellationToken);
     }
 
+    // This edits the client-facing HTTP route only. The container and its
+    // private upstream, including shared VPN namespaces, must not be rebuilt.
+    public async Task<HomeLabWebListener> SetWebListenersAsync(Guid installationId, Guid routeId,
+        HomeLabWebListener original, IReadOnlyList<string> addresses, CancellationToken token = default)
+    {
+        if (administration == null || await administration.GetAdministratorIdAsync(token) == null)
+            throw new UnauthorizedAccessException("Administrator access is required to change listening addresses.");
+        var app = await dbContext.HomeLabInstallations.AsNoTracking()
+            .SingleOrDefaultAsync(i => i.Id == installationId && i.CaddyRouteId == routeId, token)
+            ?? throw new InvalidOperationException("The route changed. Reopen settings before saving.");
+        EnsureLmsOwns(app);
+        if (app.AppId == HomeLabProxySettings.AppId)
+            throw new InvalidOperationException("Manage this listener in Proxy Servers.");
+        var editor = await caddyIntegrationService.GetEditorAsync(routeId, token);
+        return await SaveWebListenersAsync(caddyIntegrationService, editor, routeId, original, addresses, token);
+    }
+
+    internal static async Task<HomeLabWebListener> SaveWebListenersAsync(ICaddyIntegrationService caddy,
+        CaddyProxyRouteEditor editor, Guid routeId, HomeLabWebListener original, IReadOnlyList<string> addresses,
+        CancellationToken token)
+    {
+        if (!original.ViaCaddy || original.Revision == null || editor.ExpectedUpdatedAtUtc != original.Revision ||
+            editor.Id != routeId || editor.Kind != CaddyProxyRouteKind.PortForward ||
+            editor.SourceIp != original.Address || editor.SourcePort != original.Port)
+            throw new InvalidOperationException("The Caddy route changed. Reopen settings before saving.");
+        if (addresses.Count == 0 || addresses.Any(a => !IPAddress.TryParse(a, out var ip) ||
+            ip.ToString() != a || ip.IsIPv4MappedToIPv6 || CaddyBindAddressFormatter.IsAnyAddressList(a)))
+            throw new InvalidOperationException("Select at least one individual server address.");
+        var value = CaddyBindAddressFormatter.NormalizeCsv(string.Join(", ", addresses));
+        if (value.Length > 512) throw new InvalidOperationException("Too many listening addresses.");
+        if (value == editor.SourceIp) return original;
+        editor.SourceIp = value;
+        await caddy.SaveRouteAsync(editor, token);
+        return original with { Address = value, Revision = editor.ExpectedUpdatedAtUtc };
+    }
+
     public async Task<HomeLabOperationResult> SetListenAddressAsync(
         Guid installationId,
         string listenAddress,
@@ -1419,7 +1474,8 @@ public sealed partial class HomeLabService(
                 pair.Value != normalizedAddress && app.Ports.Any(port => port.HostBindingAddress is ("::" or "0.0.0.0") &&
                     pair.Key == "lms-host-address-" + port.Name)))
         {
-            await EnsureCaddyAccessAsync(installation, cancellationToken);
+            await EnsureCaddyAccessAsync(installation, cancellationToken, normalizedAddress);
+            await dbContext.SaveChangesAsync(cancellationToken);
             return Success("Listen interface already configured.",
                 $"{app.Name} accepts client connections on {normalizedAddress}.", [], ToHealth(installation.HealthState));
         }
@@ -1432,7 +1488,7 @@ public sealed partial class HomeLabService(
         var output = new List<string>();
         if (app.Id.Equals("vpn-gateway", StringComparison.OrdinalIgnoreCase))
         {
-            var gatewayResult = await RecreateVpnGatewayAsync(installation, output, false, cancellationToken);
+            var gatewayResult = await RecreateVpnGatewayAsync(installation, output, false, cancellationToken, requestedListener: normalizedAddress);
             if (!gatewayResult.Succeeded)
             {
                 installation.ConfigurationJson = previousConfiguration;
@@ -1451,7 +1507,7 @@ public sealed partial class HomeLabService(
                                                app.Ports.Any(port => port.HostBindingAddress is "0.0.0.0" or "::");
         if (!publishesSelectedAddressDirectly)
         {
-            await UpdateCaddyAccessAsync(installation, app, DeserializePortBindings(installation.PortMappingsJson), cancellationToken);
+            await UpdateCaddyAccessAsync(installation, app, DeserializePortBindings(installation.PortMappingsJson), cancellationToken, normalizedAddress);
             installation.UpdatedAtUtc = DateTimeOffset.UtcNow;
             await dbContext.SaveChangesAsync(cancellationToken);
             return Success("Listen interface updated.",
@@ -1483,7 +1539,7 @@ public sealed partial class HomeLabService(
         }
 
         installation.PortMappingsJson = JsonSerializer.Serialize(run.PortBindings, JsonOptions);
-        await UpdateCaddyAccessAsync(installation, app, run.PortBindings, cancellationToken);
+        await UpdateCaddyAccessAsync(installation, app, run.PortBindings, cancellationToken, normalizedAddress);
         installation.UpdatedAtUtc = DateTimeOffset.UtcNow;
         await RefreshHealthInternalAsync(installation, cancellationToken);
         await dbContext.SaveChangesAsync(cancellationToken);
@@ -1986,6 +2042,9 @@ public sealed partial class HomeLabService(
 
     private async Task<HomeLabOperationResult> ExecuteCoreAsync(Guid installationId, HomeLabLifecycleAction action, string? containerId, CancellationToken cancellationToken)
     {
+        if (action == HomeLabLifecycleAction.Update &&
+            (administration == null || await administration.GetAdministratorIdAsync(cancellationToken) == null))
+            throw new UnauthorizedAccessException("LMS host administrator access is required to update an image.");
         var serialise = await dbContext.HomeLabInstallations.AsNoTracking().AnyAsync(i => i.Id == installationId &&
             (i.AppId == HomeLabProxySettings.AppId || i.AppId == "vpn-gateway"), cancellationToken);
         if (!serialise) return await ExecuteInstallationAsync(installationId, action, containerId, cancellationToken);
@@ -2000,6 +2059,8 @@ public sealed partial class HomeLabService(
             .Include(item => item.ServiceEndpoints)
             .SingleOrDefaultAsync(item => item.Id == installationId, cancellationToken)
             ?? throw new InvalidOperationException("The Home Lab installation was not found.");
+        if (action == HomeLabLifecycleAction.Update)
+            await dbContext.Entry(installation).ReloadAsync(cancellationToken);
         if (containerId != null)
         {
             await dbContext.Entry(installation).ReloadAsync(cancellationToken);
@@ -2144,9 +2205,46 @@ public sealed partial class HomeLabService(
             var isRecreate = action == HomeLabLifecycleAction.Recreate;
             var reuseExistingImage = isRepair || isRecreate;
             var operationName = isRepair ? "Repair" : isRecreate ? "Recreate" : "Replace";
+            JsonObject? originalContainer = null;
+            string? updatedImage = null;
+            if (action == HomeLabLifecycleAction.Update)
+            {
+                var current = await InspectContainerAsync(installation.ContainerName, cancellationToken);
+                if (current?["Id"]?.ToString() is not { Length: > 0 } id ||
+                    current["Image"]?.ToString() is not { Length: > 0 } previous)
+                    return Failure("Cannot verify the installed image.", "Refresh the container list before updating.", output, HomeLabHealthState.Blocked);
+                await VerifyContainerOwnerAsync(installation, id, cancellationToken);
+                if (current["State"]?["Running"]?.GetValue<bool>() != true)
+                    return Failure("Container is stopped.", "Start it before updating its image.", output, HomeLabHealthState.Stopped);
+
+                var image = installation.Image;
+                if (string.IsNullOrWhiteSpace(image) || !LocalContainerService.ValidImage(image) || image.Contains('@'))
+                    return Failure("Choose an image tag first.", "Open container settings and select a tagged image.", output, HomeLabHealthState.Blocked);
+                var pull = await RunDockerAsync(["pull", image], $"Pull updated Home Lab image {image}", cancellationToken);
+                AppendOutput(output, pull);
+                if (pull.ExitCode != 0)
+                    return Failure("Image download failed.", $"Check registry access for {image}. The existing container is still in place.", output, ToHealth(installation.HealthState));
+
+                var inspect = await RunDockerAsync(["image", "inspect", "--format", "{{.Id}}", image],
+                    $"Verify downloaded image {image}", cancellationToken);
+                var candidate = inspect.StandardOutput.Trim();
+                if (inspect.ExitCode != 0 || !Regex.IsMatch(candidate, @"^sha256:[0-9a-f]{64}$"))
+                    return Failure("Could not verify the downloaded image.", "The existing container is still in place.", output, ToHealth(installation.HealthState));
+                if (previous == candidate)
+                    return Success($"{installation.DisplayName} is up to date.", $"{image} is already running.", output, ToHealth(installation.HealthState));
+                originalContainer = await VerifyContainerOwnerAsync(installation, id, cancellationToken);
+                if (originalContainer["State"]?["Running"]?.GetValue<bool>() != true ||
+                    originalContainer["Image"]?.ToString() != previous)
+                    throw new InvalidOperationException("The container changed while downloading. Refresh the list.");
+                if (app.Id != "vpn-gateway" && await dbContext.HomeLabInstallations.AsNoTracking()
+                    .AnyAsync(item => item.NetworkMode == "container:" + installation.ContainerName, cancellationToken))
+                    throw new InvalidOperationException("Other apps share this container’s network. Move them before updating this image.");
+                updatedImage = candidate;
+            }
+
             if (app.Id.Equals("vpn-gateway", StringComparison.OrdinalIgnoreCase))
             {
-                return await RecreateVpnGatewayAsync(installation, output, !reuseExistingImage, cancellationToken);
+                return await RecreateVpnGatewayAsync(installation, output, !reuseExistingImage, cancellationToken, updatedImage: updatedImage);
             }
 
             if (installation.NetworkMode.StartsWith("container:", StringComparison.OrdinalIgnoreCase))
@@ -2209,20 +2307,29 @@ public sealed partial class HomeLabService(
                 }
             }
 
-            var targetImage = reuseExistingImage ? installation.Image : $"{app.ImageRepository}:{app.ImageTag}";
-            if (!reuseExistingImage)
+            if (originalContainer != null && updatedImage != null)
             {
-                var pull = await RunDockerAsync(
-                    ["pull", targetImage],
-                    $"Pull updated Home Lab image {targetImage}",
-                    cancellationToken);
-                AppendOutput(output, pull);
-                if (pull.ExitCode != 0)
+                var id = originalContainer["Id"]!.ToString();
+                var latest = await VerifyContainerOwnerAsync(installation, id, cancellationToken);
+                var saved = await dbContext.HomeLabInstallations.AsNoTracking().SingleAsync(i => i.Id == installation.Id, cancellationToken);
+                if (saved.UpdatedAtUtc != installation.UpdatedAtUtc || saved.Image != installation.Image || IsExternallyManaged(saved) ||
+                    latest["State"]?["Running"]?.GetValue<bool>() != true)
+                    throw new InvalidOperationException("Container settings changed. Refresh before updating.");
+                var config = DeserializeDictionary(installation.ConfigurationJson);
+                if (installation.NetworkMode == "bridge")
                 {
-                    return Failure("Home Lab image update failed.", NormalizeFailure(pull), output, HomeLabHealthState.Failed);
+                    foreach (var port in DeserializePortBindings(installation.PortMappingsJson))
+                    {
+                        config["lms-host-port-" + port.Name] = port.HostPort.ToString();
+                        if (!string.IsNullOrWhiteSpace(port.HostIp)) config["lms-host-address-" + port.Name] = port.HostIp;
+                    }
                 }
+                await ReplaceContainerAsync(installation, id, latest, config, null, cancellationToken, updatedImage);
+                return Success($"{installation.DisplayName} updated.", $"{installation.Image} · {installation.HealthDetail}",
+                    output, ToHealth(installation.HealthState));
             }
 
+            var targetImage = installation.Image;
             var remove = await RunDockerAsync(
                 ["rm", "--force", installation.ContainerName],
                 $"{operationName} Home Lab container {installation.ContainerName}",
@@ -2257,10 +2364,10 @@ public sealed partial class HomeLabService(
             await RefreshHealthInternalAsync(installation, cancellationToken);
             await dbContext.SaveChangesAsync(cancellationToken);
             var repairedHealth = ToHealth(installation.HealthState);
-            if (reuseExistingImage && repairedHealth is not (HomeLabHealthState.Healthy or HomeLabHealthState.Starting))
+            if (repairedHealth is not (HomeLabHealthState.Healthy or HomeLabHealthState.Starting))
             {
                 return Failure(
-                    "Home Lab repair completed, but the container is still faulty.",
+                    reuseExistingImage ? "Home Lab repair completed, but the container is still faulty." : $"{installation.DisplayName} needs attention after updating.",
                     installation.HealthDetail,
                     output,
                     repairedHealth);
@@ -2349,7 +2456,7 @@ public sealed partial class HomeLabService(
         HomeLabInstallationEntity gateway,
         List<string> output,
         bool pullImage,
-        CancellationToken cancellationToken, Guid? pendingProxy = null)
+        CancellationToken cancellationToken, Guid? pendingProxy = null, string? requestedListener = null, string? updatedImage = null)
     {
         var routedInstallations = await dbContext.HomeLabInstallations
             .Where(item => item.NetworkMode == $"container:{gateway.ContainerName}" && (pendingProxy == null || item.Id != pendingProxy))
@@ -2370,7 +2477,7 @@ public sealed partial class HomeLabService(
             await dbContext.SaveChangesAsync(cancellationToken);
         }
 
-        if (pullImage)
+        if (pullImage && updatedImage == null)
         {
             var pull = await RunDockerAsync(
                 ["pull", gateway.Image],
@@ -2419,7 +2526,7 @@ public sealed partial class HomeLabService(
             gatewayConfiguration,
             DeserializeDictionary(gateway.SecretConfigurationJson),
             output,
-            cancellationToken);
+            cancellationToken, existingImage: updatedImage);
         if (!gatewayRun.Succeeded)
         {
             gateway.HealthState = (int)HomeLabHealthState.Failed;
@@ -2435,7 +2542,7 @@ public sealed partial class HomeLabService(
             gateway,
             HomeLabCatalog.GetApp(gateway.AppId),
             gatewayRun.PortBindings,
-            cancellationToken);
+            cancellationToken, requestedListener);
         await RefreshHealthInternalAsync(gateway, cancellationToken);
         var recreatedGatewayHealth = ToHealth(gateway.HealthState);
         if (recreatedGatewayHealth is not (HomeLabHealthState.Healthy or HomeLabHealthState.Starting))
@@ -2488,7 +2595,7 @@ public sealed partial class HomeLabService(
         return Success(
             pullImage ? "VPN Gateway updated." : "VPN Gateway repaired.",
             routedInstallations.Count == 0
-                ? $"{gateway.DisplayName} was recreated from its saved configuration and existing image. {gateway.HealthDetail}"
+                ? $"{gateway.DisplayName} was recreated with its saved settings. {gateway.HealthDetail}"
                 : $"{gateway.DisplayName} was recreated and {routedInstallations.Count} routed app(s) were reconnected. {gateway.HealthDetail}",
             output,
             ToHealth(gateway.HealthState));
@@ -3523,13 +3630,11 @@ public sealed partial class HomeLabService(
             var isWeb = manifest?.Name.Equals("web", StringComparison.OrdinalIgnoreCase) == true;
             if (port.HostPort > 0)
             {
-                if (isWeb)
-                {
-                    var origin = $"http://{Dns.GetHostName()}:{installation.CaddySourcePort ?? port.HostPort}";
-                    var browserUrl = HomeLabBrowserUrl.Resolve(origin, ResolveBrowserEntry(installation, app));
-                    access.Add(browserUrl is not null ? $"LMS UI: {browserUrl}" : "Browser entry point is not configured.");
-                }
-                else access.Add($"LMS port: http://<LMS host>:{port.HostPort}/{manifest?.Protocol ?? "tcp"}");
+                var address = !string.IsNullOrWhiteSpace(port.HostIp) ? port.HostIp :
+                    manifest == null ? null : ResolveContainerHostAddress(installation, manifest, port);
+                var local = IPAddress.TryParse(address, out var ip) && IPAddress.IsLoopback(ip);
+                var host = ip?.AddressFamily == AddressFamily.InterNetworkV6 ? $"[{ip}]" : address;
+                access.Add($"Docker{(local ? " (server only)" : "")} · {host ?? "unknown"}:{port.HostPort} → {port.ContainerPort}/{manifest?.Protocol ?? "tcp"}");
             }
             else if (!isWeb)
             {
@@ -3754,9 +3859,30 @@ public sealed partial class HomeLabService(
         Regex.IsMatch(key, "(?:^|_)(?:PASSWORD|PASSWD|TOKEN|SECRET|API_KEY|PRIVATE_KEY|CREDENTIAL)(?:$|_)",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
-    private async Task EnsureCaddyAccessAsync(
+    // Caddy owns the client-facing addresses. Docker replacement, health checks
+    // and recipe repair may change the upstream but do not choose new listeners.
+    private async Task RefreshCaddyTargetAsync(HomeLabInstallationEntity installation, CaddyProxyRouteEditor editor,
+        string target, int port, bool rewriteCookies, string? requestedListener, CancellationToken cancellationToken)
+    {
+        if (editor.Kind != CaddyProxyRouteKind.PortForward)
+            throw new InvalidOperationException("This Home Lab route is no longer a port forward. Check it in Caddy.");
+        var source = requestedListener ?? editor.SourceIp;
+        if (editor.SourceIp != source || editor.DestinationIp != target || editor.DestinationPort != port ||
+            editor.RewriteSecureCookiesForHttp != rewriteCookies)
+        {
+            editor.SourceIp = source;
+            editor.DestinationIp = target;
+            editor.DestinationPort = port;
+            editor.RewriteSecureCookiesForHttp = rewriteCookies;
+            await caddyIntegrationService.SaveRouteAsync(editor, cancellationToken);
+        }
+        installation.CaddyRouteId = editor.Id;
+        installation.CaddySourcePort = editor.SourcePort;
+    }
+
+    internal async Task EnsureCaddyAccessAsync(
         HomeLabInstallationEntity installation,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, string? requestedListener = null)
     {
         var app = InstalledManifest(installation);
         var primaryManifestPort = ResolvePrimaryPort(app);
@@ -3775,7 +3901,7 @@ public sealed partial class HomeLabService(
         }
 
         var routeName = BuildCaddyRouteName(installation, app);
-        var listenAddress = ResolveConfiguredListenAddress(installation);
+        var target = ResolveContainerHostAddress(installation, primaryManifestPort, primaryPort);
         var rewriteSecureCookiesForHttp = HomeLabEndpointPlanner.ResolveClientAccess(app)?
             .ReverseProxy?.RewriteSecureCookiesForHttp == true;
         if (installation.CaddyRouteId is Guid routeId)
@@ -3783,43 +3909,35 @@ public sealed partial class HomeLabService(
             var existing = await caddyIntegrationService.GetEditorAsync(routeId, cancellationToken);
             if (existing.Id == routeId)
             {
-                if (existing.SourceIp != listenAddress ||
-                    existing.DestinationIp != ResolveContainerHostAddress(installation, primaryManifestPort, primaryPort) ||
-                    existing.DestinationPort != primaryPort.HostPort ||
-                    existing.RewriteSecureCookiesForHttp != rewriteSecureCookiesForHttp)
-                {
-                    existing.SourceIp = listenAddress;
-                    existing.DestinationIp = ResolveContainerHostAddress(installation, primaryManifestPort, primaryPort);
-                    existing.DestinationPort = primaryPort.HostPort;
-                    existing.RewriteSecureCookiesForHttp = rewriteSecureCookiesForHttp;
-                    await caddyIntegrationService.SaveRouteAsync(existing, cancellationToken);
-                }
-                installation.CaddySourcePort = existing.SourcePort;
+                await RefreshCaddyTargetAsync(installation, existing, target, primaryPort.HostPort,
+                    rewriteSecureCookiesForHttp, requestedListener, cancellationToken);
                 return;
             }
 
-            installation.CaddyRouteId = null;
-            installation.CaddySourcePort = null;
+            // A deleted route may have been deliberately closed. Keep its missing
+            // reference visible instead of resurrecting it on a legacy wildcard.
+            if (requestedListener is null) return;
         }
 
         var dashboard = await caddyIntegrationService.GetDashboardAsync(cancellationToken);
-        var savedRoute = dashboard.Routes.FirstOrDefault(route =>
+        var description = $"Home Lab browser access for {app.Name}. Managed by LMS.";
+        var namedRoutes = dashboard.Routes.Where(route =>
             route.Kind == CaddyProxyRouteKind.PortForward &&
-            route.Name.Equals(routeName, StringComparison.OrdinalIgnoreCase));
-        if (savedRoute is not null)
+            route.Name.Equals(routeName, StringComparison.OrdinalIgnoreCase)).ToArray();
+        if (namedRoutes.Length > 0)
         {
-            var existing = await caddyIntegrationService.GetEditorAsync(savedRoute.Id, cancellationToken);
-            if (existing.Id == savedRoute.Id)
-            {
-                existing.SourceIp = listenAddress;
-                existing.DestinationIp = ResolveContainerHostAddress(installation, primaryManifestPort, primaryPort);
-                existing.DestinationPort = primaryPort.HostPort;
-                existing.RewriteSecureCookiesForHttp = rewriteSecureCookiesForHttp;
-                installation.CaddyRouteId = savedRoute.Id;
-                await caddyIntegrationService.SaveRouteAsync(existing, cancellationToken);
-                installation.CaddySourcePort = existing.SourcePort;
-                return;
-            }
+            // Older installations may lack the ID. A display name alone is not
+            // permission to redirect a different listener to this container.
+            var existing = await caddyIntegrationService.GetEditorAsync(namedRoutes[0].Id, cancellationToken);
+            if (namedRoutes.Length != 1 || existing.Id != namedRoutes[0].Id ||
+                existing.Description != description || existing.Name != namedRoutes[0].Name ||
+                existing.SourcePort != installation.CaddySourcePort &&
+                    (existing.DestinationIp != target || existing.DestinationPort != primaryPort.HostPort))
+                throw new InvalidOperationException($"Cannot confirm ownership of {routeName}. Check this route in Caddy.");
+
+            await RefreshCaddyTargetAsync(installation, existing, target, primaryPort.HostPort,
+                rewriteSecureCookiesForHttp, requestedListener, cancellationToken);
+            return;
         }
 
         var sourcePort = installation.CaddySourcePort
@@ -3828,10 +3946,10 @@ public sealed partial class HomeLabService(
         {
             Kind = CaddyProxyRouteKind.PortForward,
             Name = routeName,
-            Description = $"Home Lab browser access for {app.Name}. Managed by LMS.",
-            SourceIp = listenAddress,
+            Description = description,
+            SourceIp = requestedListener ?? ResolveConfiguredListenAddress(installation),
             SourcePort = sourcePort,
-            DestinationIp = ResolveContainerHostAddress(installation, primaryManifestPort, primaryPort),
+            DestinationIp = target,
             DestinationPort = primaryPort.HostPort,
             DestinationScheme = CaddyProxyTargetScheme.Http,
             RewriteSecureCookiesForHttp = rewriteSecureCookiesForHttp
@@ -3844,7 +3962,7 @@ public sealed partial class HomeLabService(
         HomeLabInstallationEntity installation,
         HomeLabAppManifest app,
         IReadOnlyList<HomeLabPortBinding> ports,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, string? requestedListener = null)
     {
         var primaryManifestPort = ResolvePrimaryPort(app);
         if (primaryManifestPort is null)
@@ -3863,26 +3981,22 @@ public sealed partial class HomeLabService(
 
         if (installation.CaddyRouteId is not Guid routeId)
         {
-            await EnsureCaddyAccessAsync(installation, cancellationToken);
+            await EnsureCaddyAccessAsync(installation, cancellationToken, requestedListener);
             return;
         }
 
         var editor = await caddyIntegrationService.GetEditorAsync(routeId, cancellationToken);
         if (editor.Id != routeId)
         {
-            installation.CaddyRouteId = null;
-            installation.CaddySourcePort = null;
-            await EnsureCaddyAccessAsync(installation, cancellationToken);
+            if (requestedListener != null)
+                await EnsureCaddyAccessAsync(installation, cancellationToken, requestedListener);
             return;
         }
 
-        editor.DestinationIp = ResolveContainerHostAddress(installation, primaryManifestPort, primaryPort);
-        editor.SourceIp = ResolveConfiguredListenAddress(installation);
-        editor.DestinationPort = primaryPort.HostPort;
-        editor.RewriteSecureCookiesForHttp = HomeLabEndpointPlanner.ResolveClientAccess(app)?
-            .ReverseProxy?.RewriteSecureCookiesForHttp == true;
-        await caddyIntegrationService.SaveRouteAsync(editor, cancellationToken);
-        installation.CaddySourcePort = editor.SourcePort;
+        await RefreshCaddyTargetAsync(installation, editor,
+            ResolveContainerHostAddress(installation, primaryManifestPort, primaryPort), primaryPort.HostPort,
+            HomeLabEndpointPlanner.ResolveClientAccess(app)?.ReverseProxy?.RewriteSecureCookiesForHttp == true,
+            requestedListener, cancellationToken);
     }
 
     private async Task RemoveCaddyAccessAsync(
@@ -5202,6 +5316,18 @@ public sealed partial class HomeLabService(
         return port?.HostBindingAddress?.Trim() is "0.0.0.0" or "::"
             ? selectedAddress ?? port.HostBindingAddress.Trim()
             : "127.0.0.1";
+    }
+
+    private static HomeLabWebListener? DirectWebListener(HomeLabInstallationEntity item)
+    {
+        var binding = DeserializePortBindings(item.PortMappingsJson)
+            .FirstOrDefault(p => p.Name.Equals("web", StringComparison.OrdinalIgnoreCase));
+        if (binding is not { HostPort: > 0 }) return null;
+        var port = InstalledManifest(item).Ports.FirstOrDefault(p => p.Name.Equals(binding.Name, StringComparison.OrdinalIgnoreCase));
+        if (port == null) return null;
+        var host = string.IsNullOrWhiteSpace(binding.HostIp)
+            ? ResolveContainerHostAddress(item, port, binding) : binding.HostIp;
+        return new(host, binding.HostPort, false);
     }
 
     private static string ResolveContainerHostAddress(

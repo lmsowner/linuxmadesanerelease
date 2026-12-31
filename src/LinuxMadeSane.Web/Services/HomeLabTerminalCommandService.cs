@@ -5,6 +5,7 @@ using LinuxMadeSane.Application.Contracts.HomeLab;
 using LinuxMadeSane.Application.Interfaces;
 using LinuxMadeSane.Core.Models;
 using LinuxMadeSane.Core.Models.Ai;
+using LinuxMadeSane.Core.Security;
 
 namespace LinuxMadeSane.Web.Services;
 
@@ -14,6 +15,7 @@ public sealed class HomeLabTerminalCommandService(IHomeLabTerminalOperations ope
 
     public async Task<TerminalAiCommandResult> ExecuteAsync(TerminalTabState tab, string command, CancellationToken cancellationToken)
     {
+        PortalOperationGuard.Demand(PortalOperation.TerminalCommand);
         var started = DateTimeOffset.UtcNow;
         var output = string.Empty; var error = string.Empty; var exitCode = 1;
         try

@@ -113,7 +113,18 @@
             await using var scope = Scopes.CreateAsyncScope();
             var info = await LocalUfwFirewallService.ServiceNamesAsync(
                 scope.ServiceProvider.GetRequiredService<ILinuxCommandRunner>(), rows, lifetime.Token);
-            if (ReferenceEquals(previous, rows)) owners = info;
+            if (!ReferenceEquals(previous, rows)) return;
+            owners = info;
+            StateHasChanged();
+            var apps = await FirewallApplications.ReadAsync(Scopes, lifetime.Token);
+            if (!ReferenceEquals(previous, rows)) return;
+            foreach (var row in rows)
+            {
+                var name = apps.Listener(row);
+                if (name.Length == 0) continue;
+                var owner = owners.GetValueOrDefault(row);
+                owners[row] = new(name, owner?.Process ?? "Unknown");
+            }
         }
         catch (Exception) { /* Owner metadata is optional. Keep the verified listener inventory usable. */ }
         finally { if (ReferenceEquals(previous, rows)) loading = false; }

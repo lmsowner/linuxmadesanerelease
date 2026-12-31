@@ -5,6 +5,7 @@ using Notice = LinuxMadeSane.Infrastructure.Services.Notifications.Activity;
 using NotificationEvents = LinuxMadeSane.Infrastructure.Services.Notifications.NotificationEvents;
 using LinuxMadeSane.Core.Abstractions;
 using LinuxMadeSane.Core.Models;
+using LinuxMadeSane.Core.Security;
 using LinuxMadeSane.Core.Models.Ai;
 
 namespace LinuxMadeSane.Infrastructure.Services;
@@ -20,17 +21,24 @@ public sealed class ManagedHostFileAccessService(
     NotificationEvents? notices = null) : IManagedHostFileAccessService
 {
     public Task<FolderDuplicateResult> ScanFolderDuplicatesAsync(ManagedHost host, string path,
-        ManagedHostConnectionProfile profile, CancellationToken cancellationToken = default) =>
-        GetPrivilegedService().ProcessFolderDuplicatesAsync(host, path, profile, null, cancellationToken);
+        ManagedHostConnectionProfile profile, CancellationToken cancellationToken = default)
+    {
+        PortalOperationGuard.Demand(PortalOperation.FileTransfer);
+        return GetPrivilegedService().ProcessFolderDuplicatesAsync(host, path, profile, null, cancellationToken);
+    }
 
     public Task<FolderDuplicateResult> MoveFolderDuplicatesAsync(ManagedHost host, FolderDuplicateResult scan,
-        ManagedHostConnectionProfile profile, CancellationToken cancellationToken = default) =>
-        GetPrivilegedService().ProcessFolderDuplicatesAsync(host, scan.RootPath, profile, scan, cancellationToken);
+        ManagedHostConnectionProfile profile, CancellationToken cancellationToken = default)
+    {
+        PortalOperationGuard.Demand(PortalOperation.FileTransfer);
+        return GetPrivilegedService().ProcessFolderDuplicatesAsync(host, scan.RootPath, profile, scan, cancellationToken);
+    }
 
     private static readonly SemaphoreSlim RemotePdfSearchGate = new(1);
     public Task<IManagedHostFileUpload> BeginUploadAsync(ManagedHost host, string destinationPath, long totalBytes,
         ManagedHostConnectionProfile connectionProfile, CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.FileTransfer);
         cancellationToken.ThrowIfCancellationRequested();
         ArgumentOutOfRangeException.ThrowIfNegative(totalBytes);
         if (connectionProfile.UseSudo)
@@ -48,6 +56,7 @@ public sealed class ManagedHostFileAccessService(
         ManagedHostConnectionProfile connectionProfile,
         CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.FileTransfer);
         if (ShouldUseLocalFileBrowsing(host, connectionProfile) && !connectionProfile.UseSudo)
         {
             return new ManagedHostConnectionValidationResult(true, string.Empty);
@@ -87,6 +96,7 @@ public sealed class ManagedHostFileAccessService(
         ManagedHostConnectionProfile connectionProfile,
         CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.FileTransfer);
         if (ShouldUseLocalFileBrowsing(host, connectionProfile))
         {
             var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
@@ -110,6 +120,7 @@ public sealed class ManagedHostFileAccessService(
         ManagedHostConnectionProfile connectionProfile,
         CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.FileTransfer);
         if (connectionProfile.UseSudo)
         {
             return GetPrivilegedService().ListItemsAsync(host, path, connectionProfile, cancellationToken);
@@ -139,6 +150,7 @@ public sealed class ManagedHostFileAccessService(
         IProgress<FileSearchProgress>? progress = null,
         CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.FileTransfer);
         var response = await SearchCoreAsync(host, request, connectionProfile, progress, cancellationToken);
         if (!response.PdfSearchSupportRequired || !request.RequiresContentScan) return response;
 
@@ -278,6 +290,7 @@ public sealed class ManagedHostFileAccessService(
         int maxBytes,
         CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.FileTransfer);
         if (connectionProfile.UseSudo)
         {
             return GetPrivilegedService().ReadFileAsync(host, path, connectionProfile, maxBytes, cancellationToken);
@@ -308,6 +321,7 @@ public sealed class ManagedHostFileAccessService(
         int maxBytes,
         CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.FileTransfer);
         if (connectionProfile.UseSudo)
         {
             return GetPrivilegedService().ReadBinaryFileAsync(host, path, connectionProfile, maxBytes, cancellationToken);
@@ -334,6 +348,7 @@ public sealed class ManagedHostFileAccessService(
     public async Task<Stream> OpenReadStreamAsync(ManagedHost host, string path, ManagedHostConnectionProfile connectionProfile,
         CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.FileTransfer);
         if (connectionProfile.UseSudo)
         {
             var privileged = GetPrivilegedService();
@@ -394,6 +409,7 @@ public sealed class ManagedHostFileAccessService(
         int maxBytes,
         CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.FileTransfer);
         ArgumentOutOfRangeException.ThrowIfNegative(offset);
         if (connectionProfile.UseSudo)
         {
@@ -427,6 +443,7 @@ public sealed class ManagedHostFileAccessService(
         IProgress<FileTransferProgress>? progress = null,
         CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.FileTransfer);
         Task Execute() => DownloadFileCoreAsync(host, sourcePath, localDestinationPath, connectionProfile, progress, cancellationToken);
         return notices is null ? Execute() : notices.TrackAsync(Notice.FileTransfer, Notice.FileFailure, Execute);
     }
@@ -477,6 +494,7 @@ public sealed class ManagedHostFileAccessService(
         IProgress<FileTransferProgress>? progress = null,
         CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.FileTransfer);
         Task Execute() => UploadFileCoreAsync(host, localSourcePath, destinationPath, connectionProfile, progress, cancellationToken);
         return notices is null ? Execute() : notices.TrackAsync(Notice.FileTransfer, Notice.FileFailure, Execute);
     }
@@ -528,6 +546,7 @@ public sealed class ManagedHostFileAccessService(
         string? encodingName = null,
         CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.FileTransfer);
         Task<SftpWriteResult> Execute() => WriteFileCoreAsync(host, path, content, connectionProfile, createDirectories, encodingName, cancellationToken);
         return notices is null ? Execute() : notices.TrackAsync(Notice.FileChange, Notice.FileFailure, Execute);
     }
@@ -579,6 +598,7 @@ public sealed class ManagedHostFileAccessService(
         ManagedHostConnectionProfile connectionProfile,
         CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.FileTransfer);
         Task<string> Execute() => CreateDirectoryCoreAsync(host, path, connectionProfile, cancellationToken);
         return notices is null ? Execute() : notices.TrackAsync(Notice.FileChange, Notice.FileFailure, Execute);
     }
@@ -611,6 +631,70 @@ public sealed class ManagedHostFileAccessService(
             cancellationToken);
     }
 
+    public async Task ValidateTransferAsync(ManagedHost host, ManagedHostConnectionProfile profile,
+        SftpItem? expected, CancellationToken cancellationToken = default)
+    {
+        PortalOperationGuard.Demand(PortalOperation.FileTransfer);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!profile.UseSudo && ShouldUseLocalFileBrowsing(host, profile))
+        {
+            if (expected is not null)
+                LocalFileBrowsingService.ValidateListedItem(host.DefaultWorkingDirectory, expected, cancellationToken);
+        }
+        else if (host.Kind == LinuxMadeSane.Core.Enums.ManagedHostKind.SftpHost)
+        {
+            var request = BuildRemoteRequest(host, profile);
+            await sftpFileBrowsingService.ValidateTransferAsync(host, expected, request.Username, request.Password,
+                request.PrivateKey, request.PrivateKeyPassphrase, request.PreferStoredCredentials, cancellationToken);
+        }
+    }
+
+    public async Task<string> TransferListedItemAsync(ManagedHost host, SftpItem expected, string destinationPath,
+        bool move, ManagedHostConnectionProfile profile, CancellationToken cancellationToken = default,
+        IProgress<FileTransferProgress>? progress = null)
+    {
+        PortalOperationGuard.Demand(PortalOperation.FileTransfer);
+        if (host.Kind == LinuxMadeSane.Core.Enums.ManagedHostKind.SftpHost)
+        {
+            Task<string> Execute()
+            {
+                var request = BuildRemoteRequest(host, profile);
+                return sftpFileBrowsingService.TransferListedItemAsync(host, expected, destinationPath, move, request.Username,
+                    request.Password, request.PrivateKey, request.PrivateKeyPassphrase, request.PreferStoredCredentials,
+                    cancellationToken, progress);
+            }
+            return await (notices is null ? Execute() : notices.TrackAsync(Notice.FileChange, Notice.FileFailure, Execute));
+        }
+
+        await ValidateTransferAsync(host, profile, expected, cancellationToken);
+        return move
+            ? await MoveAsync(host, expected.FullPath, destinationPath, profile, cancellationToken)
+            : await CopyAsync(host, expected.FullPath, destinationPath, profile, cancellationToken, progress);
+    }
+
+    public Task DeleteListedItemAsync(ManagedHost host, SftpItem expected, ManagedHostConnectionProfile profile,
+        CancellationToken cancellationToken = default)
+    {
+        PortalOperationGuard.Demand(PortalOperation.FileTransfer);
+        if (!profile.UseSudo && ShouldUseLocalFileBrowsing(host, profile))
+        {
+            Task DeleteLocal() => localFileBrowsingService.DeleteListedItemAsync(host.DefaultWorkingDirectory, expected, cancellationToken);
+            return notices is null ? DeleteLocal() : notices.TrackAsync(Notice.FileDelete, Notice.FileFailure, DeleteLocal);
+        }
+
+        if (host.Kind != LinuxMadeSane.Core.Enums.ManagedHostKind.SftpHost)
+            return DeleteAsync(host, expected.FullPath, profile, expected.ItemType == LinuxMadeSane.Core.Enums.SftpItemType.Folder, cancellationToken);
+
+        Task Execute()
+        {
+            var request = BuildRemoteRequest(host, profile);
+            return sftpFileBrowsingService.DeleteListedItemAsync(host, expected, request.Username, request.Password,
+                request.PrivateKey, request.PrivateKeyPassphrase, request.PreferStoredCredentials, cancellationToken);
+        }
+
+        return notices is null ? Execute() : notices.TrackAsync(Notice.FileDelete, Notice.FileFailure, Execute);
+    }
+
     public Task DeleteAsync(
         ManagedHost host,
         string path,
@@ -618,6 +702,7 @@ public sealed class ManagedHostFileAccessService(
         bool recursive,
         CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.FileTransfer);
         Task Execute() => DeleteCoreAsync(host, path, connectionProfile, recursive, cancellationToken);
         return notices is null ? Execute() : notices.TrackAsync(Notice.FileDelete, Notice.FileFailure, Execute);
     }
@@ -660,6 +745,7 @@ public sealed class ManagedHostFileAccessService(
         CancellationToken cancellationToken = default,
         IProgress<FileTransferProgress>? progress = null)
     {
+        PortalOperationGuard.Demand(PortalOperation.FileTransfer);
         Task<string> Execute() => CopyCoreAsync(host, sourcePath, destinationPath, connectionProfile, cancellationToken, progress);
         return notices is null ? Execute() : notices.TrackAsync(Notice.FileChange, Notice.FileFailure, Execute);
     }
@@ -708,6 +794,7 @@ public sealed class ManagedHostFileAccessService(
         ManagedHostConnectionProfile connectionProfile,
         CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.FileTransfer);
         Task<string> Execute() => MoveCoreAsync(host, sourcePath, destinationPath, connectionProfile, cancellationToken);
         return notices is null ? Execute() : notices.TrackAsync(Notice.FileChange, Notice.FileFailure, Execute);
     }
@@ -770,6 +857,7 @@ public sealed class ManagedHostFileAccessService(
         ManagedHostConnectionProfile connectionProfile,
         CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.FileTransfer);
         if (connectionProfile.UseSudo)
         {
             return GetPrivilegedService().CreateArchiveFromItemsAsync(
@@ -810,6 +898,7 @@ public sealed class ManagedHostFileAccessService(
         ManagedHostConnectionProfile connectionProfile,
         CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.FileTransfer);
         if (connectionProfile.UseSudo)
         {
             return GetPrivilegedService().CreateArchiveAsync(
@@ -841,8 +930,11 @@ public sealed class ManagedHostFileAccessService(
     }
 
     public Task ExtractArchiveSelectionAsync(ManagedHost host, string archivePath, string destinationPath,
-        IReadOnlyList<string> entries, ManagedHostConnectionProfile profile, CancellationToken cancellationToken = default) =>
-        GetPrivilegedService().ExtractArchiveSelectionAsync(host, archivePath, destinationPath, entries, profile, cancellationToken);
+        IReadOnlyList<string> entries, ManagedHostConnectionProfile profile, CancellationToken cancellationToken = default)
+    {
+        PortalOperationGuard.Demand(PortalOperation.FileTransfer);
+        return GetPrivilegedService().ExtractArchiveSelectionAsync(host, archivePath, destinationPath, entries, profile, cancellationToken);
+    }
 
     public Task<string> ExtractZipAsync(
         ManagedHost host,
@@ -866,6 +958,7 @@ public sealed class ManagedHostFileAccessService(
         ManagedHostConnectionProfile connectionProfile,
         CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.FileTransfer);
         if (connectionProfile.UseSudo)
         {
             return GetPrivilegedService().ExtractArchiveAsync(
@@ -904,6 +997,7 @@ public sealed class ManagedHostFileAccessService(
         int maxEntries,
         CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.FileTransfer);
         if (connectionProfile.UseSudo)
         {
             return GetPrivilegedService().ListArchiveEntriesAsync(
@@ -940,6 +1034,7 @@ public sealed class ManagedHostFileAccessService(
         ManagedHostConnectionProfile connectionProfile,
         CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.FileTransfer);
         if (connectionProfile.UseSudo)
         {
             return GetPrivilegedService().SetOwnershipAndPermissionsAsync(

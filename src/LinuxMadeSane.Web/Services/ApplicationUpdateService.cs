@@ -4,6 +4,7 @@
 using Notice = LinuxMadeSane.Infrastructure.Services.Notifications.Activity;
 using NotificationEvents = LinuxMadeSane.Infrastructure.Services.Notifications.NotificationEvents;
 using System.Diagnostics;
+using LinuxMadeSane.Core.Abstractions;
 using System.Text.Json;
 using LinuxMadeSane.Core.Versioning;
 using Microsoft.Extensions.Options;
@@ -18,29 +19,44 @@ public sealed class ApplicationUpdateService(
     NotificationEvents? notices = null)
 {
     private const int MaxLogLines = 180;
+    internal string KeyRoot { get; init; } = "/etc/linuxmadesane/release-keys";
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private readonly SemaphoreSlim operationLock = new(1, 1);
     private readonly object syncRoot = new();
-    private string releaseChannel = channelStore?.Read(optionsMonitor.CurrentValue.Channel) ?? ApplicationReleaseChannel.Normalize(optionsMonitor.CurrentValue.Channel);
+    private CeChannel selection = channelStore?.Read() ?? CeChannel.Stable;
+    private string releaseChannel => ApplicationReleaseChannel.Name(selection);
+    // The separately licensed connector has its own existing release configuration.
+    internal string ConnectorChannel => optionsMonitor.CurrentValue.Channel == "development" ? "development" : "stable";
     private ApplicationUpdateStatus status = BuildInitialStatus(optionsMonitor.CurrentValue);
 
     public ApplicationUpdateStatus GetStatus()
     {
         lock (syncRoot)
         {
-            return status with { LogLines = status.LogLines.ToArray(), Channel = releaseChannel };
+            return status with
+            {
+                LogLines = status.LogLines.ToArray(), Channel = releaseChannel,
+                ManifestUrl = status.Edition == "community" ? SignedCeRelease.Url(selection) : status.ManifestUrl
+            };
         }
     }
 
-    public async Task<ApplicationUpdateStatus> SelectChannelAsync(string channel, CancellationToken cancellationToken = default)
+    public async Task<ApplicationUpdateStatus> SelectChannelAsync(CeChannel channel, bool previewConfirmed, IHostAdministrationContext actor, CancellationToken cancellationToken = default)
     {
-        channel = ApplicationReleaseChannel.Normalize(channel);
+        if (await actor.GetAdministratorIdAsync(cancellationToken) is null)
+            throw new UnauthorizedAccessException("Administrator access is required to change the update channel.");
+        if (channelStore is null || NormalizeEdition(optionsMonitor.CurrentValue.Edition) != "community")
+            throw new InvalidOperationException("CE channel settings are unavailable.");
         if (!await operationLock.WaitAsync(0, cancellationToken)) throw new InvalidOperationException("Wait for the current update operation to finish.");
         try
         {
-            if (channelStore is not null) await channelStore.SaveAsync(channel, cancellationToken);
-            releaseChannel = channel;
-            return await CheckForUpdatesCoreAsync(cancellationToken);
+            await channelStore.SaveAsync(channel, previewConfirmed, cancellationToken);
+            lock (syncRoot)
+            {
+                selection = channel;
+                status = BuildInitialStatus(optionsMonitor.CurrentValue) with { ManifestUrl = SignedCeRelease.Url(channel) };
+            }
+            return GetStatus();
         }
         finally { operationLock.Release(); }
     }
@@ -62,8 +78,20 @@ public sealed class ApplicationUpdateService(
         }
     }
 
-    public async Task<ApplicationUpdateStatus> InstallLatestAsync(CancellationToken cancellationToken = default)
+    public bool AllowsManagedInstallation => optionsMonitor.CurrentValue.AllowManagedInstallation;
+
+    private ApplicationUpdateStatus ConsoleOnly() => GetStatus() with
     {
+        State = ApplicationUpdateState.Failed,
+        Summary = "Managed installation is disabled by this host.",
+        Detail = "Use the local administrator console to update Linux Made Sane.",
+        ProgressPercent = 0
+    };
+
+    public async Task<ApplicationUpdateStatus> InstallLatestAsync(CancellationToken cancellationToken = default,
+        IHostAdministrationContext? actor = null, ApplicationUpdateStatus? scheduled = null)
+    {
+        if (!AllowsManagedInstallation) return ConsoleOnly();
         if (!await operationLock.WaitAsync(0, cancellationToken))
         {
             return GetStatus();
@@ -72,6 +100,10 @@ public sealed class ApplicationUpdateService(
         try
         {
             var options = optionsMonitor.CurrentValue;
+            if (scheduled is not null && (!options.Enabled || !options.InstallAutomatically ||
+                scheduled.Channel != releaseChannel || !GetStatus().IsUpdateAvailable)) return GetStatus();
+            if (actor is not null && await actor.GetAdministratorIdAsync(cancellationToken) is null)
+                return ConsoleOnly() with { Summary = "Administrator access is required to install updates." };
             var edition = NormalizeEdition(options.Edition);
             if (!edition.Equals("community", StringComparison.OrdinalIgnoreCase) &&
                 string.IsNullOrWhiteSpace(options.UpdateCommand))
@@ -88,10 +120,12 @@ public sealed class ApplicationUpdateService(
             }
 
             var check = await CheckForUpdatesCoreAsync(cancellationToken);
-            if (!check.IsUpdateAvailable)
-            {
+            if (!check.IsUpdateAvailable ||
+                scheduled is not null && (scheduled.LatestVersion != check.LatestVersion ||
+                    scheduled.AvailableChannel != check.AvailableChannel || !optionsMonitor.CurrentValue.InstallAutomatically))
                 return check;
-            }
+            if (actor is not null && await actor.GetAdministratorIdAsync(cancellationToken) is null)
+                return ConsoleOnly() with { Summary = "Administrator access is required to install updates." };
 
             var startedAtUtc = DateTimeOffset.UtcNow;
             SetStatus(current => current with
@@ -105,13 +139,20 @@ public sealed class ApplicationUpdateService(
             });
             AppendLog($"Starting self-update from {check.CurrentVersion} to {check.LatestVersion}.");
 
+            // Policy can change while the release manifest is being fetched.
+            if (!AllowsManagedInstallation)
+            {
+                var denied = ConsoleOnly();
+                SetStatus(_ => denied);
+                return denied;
+            }
             var updateCommand = BuildUpdateCommand(options);
-            AppendLog(string.IsNullOrWhiteSpace(options.UpdateCommand)
+            AppendLog(edition == "community"
                 ? updateCommand.RunsDetached
                     ? "Handing the update to the detached systemd self-update helper."
                     : "Running the installed update helper or public Community installer."
                 : "Running the configured update command.");
-            var exitCode = await RunUpdateCommandAsync(updateCommand.ShellCommand, options, cancellationToken);
+            var exitCode = await RunUpdateCommandAsync(updateCommand, options, cancellationToken);
             var completedAtUtc = DateTimeOffset.UtcNow;
 
             if (exitCode == 0)
@@ -189,15 +230,18 @@ public sealed class ApplicationUpdateService(
     private async Task<ApplicationUpdateStatus> CheckForUpdatesCoreAsync(CancellationToken cancellationToken)
     {
         var options = optionsMonitor.CurrentValue;
-        var manifestUrl = ApplicationReleaseChannel.Url(NormalizeAbsoluteUrl(options.ManifestUrl, "https://www.linuxmadesane.com/api/downloads/manifest"), releaseChannel);
-        var installScriptUrl = NormalizeAbsoluteUrl(options.InstallScriptUrl, "https://www.linuxmadesane.com/install.sh");
         var edition = NormalizeEdition(options.Edition);
-        var rid = NormalizeRid(options.Rid);
+        var manifestUrl = edition == "community" ? SignedCeRelease.Url(selection) :
+            NormalizeAbsoluteUrl(options.ManifestUrl, "https://www.linuxmadesane.com/api/downloads/manifest");
+        var installScriptUrl = NormalizeAbsoluteUrl(options.InstallScriptUrl, "https://www.linuxmadesane.com/install.sh");
+        var rid = edition == "community" ? SignedCeRelease.Rid : NormalizeRid(options.Rid);
         var currentVersion = LinuxMadeSaneBuildVersion.GetCurrent(typeof(Program).Assembly);
 
         SetStatus(current => current with
         {
             State = ApplicationUpdateState.Checking,
+            IsUpdateAvailable = false, LatestVersion = "unknown", AvailableChannel = null,
+            PublishedUtc = null, DownloadSize = null, ReleaseNotes = null, SourceUrl = null,
             Summary = "Checking for Linux Made Sane updates.",
             Detail = manifestUrl,
             CurrentVersion = currentVersion,
@@ -214,6 +258,29 @@ public sealed class ApplicationUpdateService(
 
         try
         {
+            if (edition == "community")
+            {
+                var release = await GetReleaseAsync(selection, cancellationToken);
+                var asset = release.ForRuntime(rid);
+                var available = release.CanUpgrade(currentVersion);
+                var ahead = ApplicationUpdateVersionComparer.IsNewer(currentVersion, release.Version);
+                SetStatus(current => current with
+                {
+                    State = available ? ApplicationUpdateState.UpdateAvailable : ApplicationUpdateState.UpToDate,
+                    Summary = available ? $"Linux Made Sane {release.Version} is available." :
+                        ahead ? $"Your installed version is ahead of {release.Channel}." :
+                        release.Version == currentVersion ? $"Linux Made Sane is current at {currentVersion}." :
+                        "This update cannot be installed directly.",
+                    Detail = ahead ? $"Keep this version until {release.Channel} catches up. No downgrade will be installed." :
+                        available || release.Version == currentVersion ? $"{release.Channel} · {FormatBytes(asset.Size)}" :
+                        $"Requires version {release.MinimumUpgradeVersion} or later. Check the upgrade instructions.",
+                    LatestVersion = release.Version, AvailableChannel = release.Channel, IsUpdateAvailable = available,
+                    PublishedUtc = release.PublishedUtc, ReleaseNotes = release.ReleaseNotes, SourceUrl = release.SourceUrl,
+                    DownloadSize = FormatBytes(asset.Size), LastCheckedAtUtc = DateTimeOffset.UtcNow, ProgressPercent = 100
+                });
+                AppendLog($"Verified {release.Channel} {release.Version} for {rid}.");
+                return GetStatus();
+            }
             using var response = await httpClient.GetAsync(manifestUrl, cancellationToken);
             response.EnsureSuccessStatusCode();
             await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
@@ -236,7 +303,7 @@ public sealed class ApplicationUpdateService(
                 Summary = string.IsNullOrWhiteSpace(latestVersion) ? $"No {releaseChannel} CE release has been approved yet." : isAvailable
                     ? $"Linux Made Sane {latestVersion} is available."
                     : $"Linux Made Sane is current at {currentVersion}.",
-                Detail = string.IsNullOrWhiteSpace(latestVersion) ? "Your installed LMS remains unchanged. You can opt into development updates." : matchingAsset is null
+                Detail = string.IsNullOrWhiteSpace(latestVersion) ? "Your installed LMS remains unchanged." : matchingAsset is null
                     ? $"No {edition} {rid} tarball is listed in the release manifest yet."
                     : $"{matchingAsset.FileName} · {FormatBytes(matchingAsset.SizeBytes)} · sha256 {matchingAsset.Sha256}",
                 CurrentVersion = currentVersion,
@@ -258,7 +325,7 @@ public sealed class ApplicationUpdateService(
                 State = ApplicationUpdateState.Failed,
                 Summary = "Update check timed out.",
                 Detail = "The release manifest did not respond in time. Check the network connection and try again.",
-                LastCheckedAtUtc = DateTimeOffset.UtcNow,
+                IsUpdateAvailable = false,
                 ProgressPercent = 100
             });
             AppendLog("Update check timed out while reading the release manifest.");
@@ -271,7 +338,7 @@ public sealed class ApplicationUpdateService(
                 State = ApplicationUpdateState.Failed,
                 Summary = "Update check failed.",
                 Detail = ex.Message,
-                LastCheckedAtUtc = DateTimeOffset.UtcNow,
+                IsUpdateAvailable = false,
                 ProgressPercent = 100
             });
             AppendLog($"Update check failed: {ex.Message}");
@@ -281,7 +348,7 @@ public sealed class ApplicationUpdateService(
     }
 
     private async Task<int> RunUpdateCommandAsync(
-        string commandText,
+        ApplicationUpdateCommand command,
         ApplicationUpdateOptions options,
         CancellationToken cancellationToken)
     {
@@ -300,13 +367,19 @@ public sealed class ApplicationUpdateService(
             RedirectStandardOutput = true,
             RedirectStandardError = true
         };
-        if (NormalizeEdition(options.Edition) == "community")
+        if (command.RunsDetached)
         {
-            process.StartInfo.Environment["LMS_CHANNEL"] = releaseChannel;
-            process.StartInfo.Environment["LMS_VERSION"] = GetStatus().LatestVersion;
+            process.StartInfo.FileName = "/usr/bin/sudo";
+            process.StartInfo.ArgumentList.Add("-n");
+            process.StartInfo.ArgumentList.Add(command.ShellCommand);
+            process.StartInfo.ArgumentList.Add(GetStatus().AvailableChannel!);
+            process.StartInfo.ArgumentList.Add(GetStatus().LatestVersion);
         }
-        process.StartInfo.ArgumentList.Add("-lc");
-        process.StartInfo.ArgumentList.Add(commandText);
+        else
+        {
+            process.StartInfo.ArgumentList.Add("-lc");
+            process.StartInfo.ArgumentList.Add(command.ShellCommand);
+        }
         process.OutputDataReceived += (_, args) => HandleProcessOutput(args.Data, false);
         process.ErrorDataReceived += (_, args) => HandleProcessOutput(args.Data, true);
 
@@ -402,211 +475,33 @@ public sealed class ApplicationUpdateService(
         return null;
     }
 
-    private ApplicationUpdateCommand BuildUpdateCommand(ApplicationUpdateOptions options)
+    internal async Task<SignedCeRelease> GetReleaseAsync(CeChannel selected, CancellationToken token)
     {
-        if (!string.IsNullOrWhiteSpace(options.UpdateCommand))
-        {
-            return new ApplicationUpdateCommand(options.UpdateCommand.Trim(), false);
-        }
+        if (channelStore is null) throw new InvalidOperationException("Update settings unavailable.");
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(30));
+        if (selected == CeChannel.Stable)
+            return await SignedCeRelease.FetchAsync(httpClient, CeChannel.Stable, channelStore, timeout.Token, KeyRoot);
 
-        var helperPath = string.IsNullOrWhiteSpace(options.UpdateHelperPath)
-            ? "/usr/local/sbin/linux-made-sane-update"
-            : options.UpdateHelperPath.Trim();
-        var isRoot = OperatingSystem.IsLinux() && Environment.UserName.Equals("root", StringComparison.OrdinalIgnoreCase);
-        if (OperatingSystem.IsLinux() && IsInstalledUpdateHelperCurrent(helperPath))
-        {
-            var helperCommand = $"{ShellQuote(helperPath)} --background --channel {ShellQuote(releaseChannel)} --version {ShellQuote(GetStatus().LatestVersion)}";
-            return new ApplicationUpdateCommand(
-                isRoot ? helperCommand : $"sudo -n {helperCommand}",
-                true);
-        }
-
-        if (OperatingSystem.IsLinux() && File.Exists(helperPath))
-        {
-            AppendLog($"Installed update helper at {helperPath} is stale; using the current public installer handoff.");
-        }
-
-        var installScriptUrl = ApplicationReleaseChannel.Url(NormalizeAbsoluteUrl(options.InstallScriptUrl, "https://www.linuxmadesane.com/install.sh"), releaseChannel, GetStatus().LatestVersion == "unknown" ? null : GetStatus().LatestVersion);
-        if (OperatingSystem.IsLinux() &&
-            Directory.Exists("/run/systemd/system") &&
-            (File.Exists("/usr/bin/systemd-run") || File.Exists("/bin/systemd-run")))
-        {
-            var sudoPrefix = isRoot ? string.Empty : "sudo -n ";
-            var detachedInstallCommand = BuildPublicInstallerFallbackScript(installScriptUrl, runsAsRoot: true);
-            var unitName = $"linux-made-sane-self-update-{DateTimeOffset.UtcNow:yyyyMMddHHmmss}";
-            return new ApplicationUpdateCommand(
-                $"{sudoPrefix}systemd-run --unit={ShellQuote(unitName)} --collect --property=Type=exec bash -lc {ShellQuote(detachedInstallCommand)}",
-                true);
-        }
-
-        return new ApplicationUpdateCommand(BuildPublicInstallerFallbackScript(installScriptUrl, isRoot), false);
-    }
-
-    private static string BuildPublicInstallerFallbackScript(string installScriptUrl, bool runsAsRoot)
-    {
-        var sudoPrefix = runsAsRoot ? string.Empty : "sudo -n ";
-        var installRoot = ResolveInstallRoot();
-        var currentDirectory = Path.Combine(installRoot, "current");
-        var preservedInstallerEnvironment = BuildPreservedInstallerEnvironment(installRoot);
-        return string.Join(
-            "\n",
-            "set -euo pipefail",
-            "SERVICE_UNIT='linux-made-sane.service'",
-            $"CURRENT_DIR={ShellQuote(currentDirectory)}",
-            "PREVIOUS_CURRENT_TARGET=''",
-            "SERVICE_WAS_ACTIVE=false",
-            "if [[ -e \"$CURRENT_DIR\" || -L \"$CURRENT_DIR\" ]]; then",
-            "  PREVIOUS_CURRENT_TARGET=\"$(readlink -f \"$CURRENT_DIR\" 2>/dev/null || true)\"",
-            "fi",
-            $"if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]] && {sudoPrefix}systemctl is-active --quiet \"$SERVICE_UNIT\"; then",
-            "  SERVICE_WAS_ACTIVE=true",
-            "fi",
-            "rollback_self_update() {",
-            "  local reason=\"$1\"",
-            "  echo \"Linux Made Sane self-update failed: $reason\" >&2",
-            "  if [[ -n \"$PREVIOUS_CURRENT_TARGET\" && -d \"$PREVIOUS_CURRENT_TARGET\" ]]; then",
-            "    echo \"Rolling back to $PREVIOUS_CURRENT_TARGET\" >&2",
-            $"    {sudoPrefix}ln -sfn \"$PREVIOUS_CURRENT_TARGET\" \"$CURRENT_DIR\" || true",
-            "  fi",
-            "  if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]] && { [[ \"$SERVICE_WAS_ACTIVE\" == \"true\" ]] || [[ -n \"$PREVIOUS_CURRENT_TARGET\" ]]; }; then",
-            $"    {sudoPrefix}systemctl daemon-reload >/dev/null 2>&1 || true",
-            $"    {sudoPrefix}systemctl restart \"$SERVICE_UNIT\" >/dev/null 2>&1 || true",
-            "  fi",
-            "}",
-            "verify_self_update_active() {",
-            "  command -v systemctl >/dev/null 2>&1 || return 0",
-            "  [[ -d /run/systemd/system ]] || return 0",
-            "  for _ in $(seq 1 30); do",
-            $"    if {sudoPrefix}systemctl is-active --quiet \"$SERVICE_UNIT\"; then",
-            "      return 0",
-            "    fi",
-            "    sleep 1",
-            "  done",
-            $"  {sudoPrefix}systemctl --no-pager --full status \"$SERVICE_UNIT\" >&2 || true",
-            "  return 1",
-            "}",
-            $"if ! curl -fsSL {ShellQuote(installScriptUrl)} | {sudoPrefix}env LMS_INSTALL_SECOND_STAGE=1 LMS_SOURCE=lms-auto-update {preservedInstallerEnvironment} bash -s -- --install; then",
-            "  rollback_self_update 'installer returned a non-zero exit code'",
-            "  exit 1",
-            "fi",
-            "if ! verify_self_update_active; then",
-            "  rollback_self_update 'service did not become active after install'",
-            "  exit 1",
-            "fi");
-    }
-
-    private static bool IsInstalledUpdateHelperCurrent(string helperPath)
-    {
+        SignedCeRelease? preview = null;
+        try { preview = await SignedCeRelease.FetchAsync(httpClient, CeChannel.Preview, channelStore, timeout.Token, KeyRoot); }
+        catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound) { }
         try
         {
-            var helper = File.ReadAllText(helperPath);
-            return helper.Contains("SUPPORTS_RELEASE_CHANNELS=true", StringComparison.Ordinal) &&
-                   helper.Contains("PRESERVES_LMS_STATE_PATHS=true", StringComparison.Ordinal) &&
-                   helper.Contains("LMS_INSTALL_SECOND_STAGE=1", StringComparison.Ordinal) &&
-                   helper.Contains("LMS_DATABASE_CONNECTION_STRING", StringComparison.Ordinal) &&
-                   helper.Contains("LMS_DATA_PROTECTION_KEY_DIRECTORY", StringComparison.Ordinal) &&
-                   helper.Contains("--background|--detached|--no-wait", StringComparison.Ordinal) &&
-                   helper.Contains("SYSTEMD_RUN_ARGS+=(--wait)", StringComparison.Ordinal) &&
-                   helper.Contains("bash -s -- --install \"${INSTALL_ARGS[@]}\"", StringComparison.Ordinal) &&
-                   !helper.Contains("--pipe", StringComparison.Ordinal);
+            var stable = await SignedCeRelease.FetchAsync(httpClient, CeChannel.Stable, channelStore, timeout.Token, KeyRoot);
+            return preview is null || ApplicationUpdateVersionComparer.IsNewer(stable.Version, preview.Version) ? stable : preview;
         }
-        catch
-        {
-            return false;
-        }
+        catch (HttpRequestException ex) when (preview != null && ex.StatusCode == System.Net.HttpStatusCode.NotFound) { return preview; }
     }
 
-    private static string BuildPreservedInstallerEnvironment(string installRoot)
+    private static ApplicationUpdateCommand BuildUpdateCommand(ApplicationUpdateOptions options)
     {
-        var connectionString = Environment.GetEnvironmentVariable("ConnectionStrings__LinuxMadeSane")?.Trim();
-        var keyDirectory = Environment.GetEnvironmentVariable("DataProtection__KeyDirectory")?.Trim();
-        var dataRoot = ResolveDataRoot(connectionString, keyDirectory);
-        var configRoot = ResolveConfigRoot(Environment.GetEnvironmentVariable("LocalHostBootstrap__PrivateKeyPath"));
-        var servicePort = ResolveServicePort(Environment.GetEnvironmentVariable("ASPNETCORE_URLS"));
-        var values = new List<(string Name, string? Value)>
-        {
-            ("LMS_INSTALL_ROOT", installRoot),
-            ("LMS_DATA_ROOT", dataRoot),
-            ("LMS_CONFIG_ROOT", configRoot),
-            ("LMS_DATABASE_CONNECTION_STRING", connectionString),
-            ("LMS_DATA_PROTECTION_KEY_DIRECTORY", keyDirectory),
-            ("LMS_SERVICE_USER", Environment.UserName),
-            ("LMS_SERVICE_PORT", servicePort)
-        };
-
-        return string.Join(
-            ' ',
-            values
-                .Where(item => !string.IsNullOrWhiteSpace(item.Value))
-                .Select(item => $"{item.Name}={ShellQuote(item.Value!)}"));
-    }
-
-    private static string ResolveInstallRoot()
-    {
-        var baseDirectory = new DirectoryInfo(AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar));
-        if (baseDirectory.Name.Equals("current", StringComparison.Ordinal) && baseDirectory.Parent is not null)
-        {
-            return baseDirectory.Parent.FullName;
-        }
-
-        if (baseDirectory.Parent?.Name.Equals("releases", StringComparison.Ordinal) == true &&
-            baseDirectory.Parent.Parent is not null)
-        {
-            return baseDirectory.Parent.Parent.FullName;
-        }
-
-        return "/opt/linuxmadesane/ce";
-    }
-
-    private static string? ResolveDataRoot(string? connectionString, string? keyDirectory)
-    {
-        if (!string.IsNullOrWhiteSpace(connectionString))
-        {
-            foreach (var segment in connectionString.Split(';', StringSplitOptions.RemoveEmptyEntries))
-            {
-                var separator = segment.IndexOf('=');
-                if (separator <= 0)
-                {
-                    continue;
-                }
-
-                var key = segment[..separator].Replace(" ", string.Empty, StringComparison.Ordinal).Trim();
-                var value = segment[(separator + 1)..].Trim().Trim('"', '\'');
-                if ((key.Equals("DataSource", StringComparison.OrdinalIgnoreCase) ||
-                     key.Equals("Filename", StringComparison.OrdinalIgnoreCase)) &&
-                    Path.IsPathRooted(value))
-                {
-                    return Path.GetDirectoryName(value);
-                }
-            }
-        }
-
-        return !string.IsNullOrWhiteSpace(keyDirectory) && Path.IsPathRooted(keyDirectory)
-            ? Directory.GetParent(keyDirectory)?.FullName
-            : null;
-    }
-
-    private static string? ResolveConfigRoot(string? privateKeyPath)
-    {
-        if (string.IsNullOrWhiteSpace(privateKeyPath) || !Path.IsPathRooted(privateKeyPath))
-        {
-            return null;
-        }
-
-        return Directory.GetParent(privateKeyPath)?.Parent?.FullName;
-    }
-
-    private static string? ResolveServicePort(string? urls)
-    {
-        foreach (var value in (urls ?? string.Empty).Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-        {
-            if (Uri.TryCreate(value, UriKind.Absolute, out var uri) && uri.Port is > 0 and <= 65535)
-            {
-                return uri.Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
-            }
-        }
-
-        return null;
+        if (NormalizeEdition(options.Edition) != "community")
+            return new ApplicationUpdateCommand(options.UpdateCommand.Trim(), false);
+        const string helper = "/usr/local/sbin/lms-ce-update";
+        if (!OperatingSystem.IsLinux() || !File.Exists(helper))
+            throw new InvalidOperationException("Install the signed CE update helper from the administrator console first.");
+        return new ApplicationUpdateCommand(helper, true);
     }
 
     private string? announcedVersion;
@@ -653,8 +548,8 @@ public sealed class ApplicationUpdateService(
             "unknown",
             false,
             NormalizeEdition(options.Edition),
-            NormalizeRid(options.Rid),
-            NormalizeAbsoluteUrl(options.ManifestUrl, "https://www.linuxmadesane.com/api/downloads/manifest"),
+            NormalizeEdition(options.Edition) == "community" ? SignedCeRelease.Rid : NormalizeRid(options.Rid),
+            NormalizeEdition(options.Edition) == "community" ? SignedCeRelease.Url(CeChannel.Stable) : NormalizeAbsoluteUrl(options.ManifestUrl, "https://www.linuxmadesane.com/api/downloads/manifest"),
             NormalizeAbsoluteUrl(options.InstallScriptUrl, "https://www.linuxmadesane.com/install.sh"),
             options.Enabled,
             options.InstallAutomatically,
@@ -711,9 +606,6 @@ public sealed class ApplicationUpdateService(
     }
 
     private static int NormalizeIntervalMinutes(int value) => Math.Clamp(value, 15, 10_080);
-
-    private static string ShellQuote(string value) =>
-        $"'{value.Replace("'", "'\\''", StringComparison.Ordinal)}'";
 
     private sealed record ApplicationUpdateCommand(string ShellCommand, bool RunsDetached);
 

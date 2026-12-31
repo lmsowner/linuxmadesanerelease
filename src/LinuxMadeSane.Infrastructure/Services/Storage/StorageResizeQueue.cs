@@ -10,6 +10,7 @@ using LinuxMadeSane.Core.Models.RdpOptimizer;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using LinuxMadeSane.Core.Security;
 
 namespace LinuxMadeSane.Infrastructure.Services.Storage;
 
@@ -32,6 +33,7 @@ public sealed class StorageResizeQueue(
         StorageExecutionRequest request,
         CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.StorageChange);
         if (plan.Id != request.PlanId)
         {
             throw new InvalidOperationException("The execution request does not match the resize plan.");
@@ -86,6 +88,7 @@ public sealed class StorageResizeQueue(
 
     public async Task<StorageExecutionResult> RetryMountPersistenceAsync(Guid operationId, CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.StorageChange);
         await using var scope = scopeFactory.CreateAsyncScope();
         var repository = scope.ServiceProvider.GetRequiredService<IStorageOperationRepository>();
         var saved = await repository.GetAsync(operationId, cancellationToken)
@@ -102,6 +105,7 @@ public sealed class StorageResizeQueue(
 
     public async Task<bool> CancelAsync(Guid operationId, CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.StorageChange);
         await using var scope = scopeFactory.CreateAsyncScope();
         var repository = scope.ServiceProvider.GetRequiredService<IStorageOperationRepository>();
         var operation = await repository.GetAsync(operationId, cancellationToken);

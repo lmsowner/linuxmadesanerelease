@@ -1,0 +1,163 @@
+@* Copyright (c) 2026 LMS Developer. See LICENSE.md. *@
+@using LinuxMadeSane.Web.Services.Virtualisation
+@implements IDisposable
+@inject OsDiscovery Discovery
+
+<section class="vm-edition-panel" aria-label="@($"Choose a version of {Name}")">
+    <div class="version-actions">
+        <strong>Choose a version to install</strong>
+        <div class="version-actions">
+            @if (hasLists)
+            {
+                <UiIconButton Label="Refresh versions" Glyph="UiIconGlyph.Refresh" Disabled="@(checking || Disabled)" OnClick="() => Load(true)" />
+            }
+            <UiIconButton Label="Close versions" Glyph="UiIconGlyph.Clear" OnClick="Closed" />
+        </div>
+    </div>
+    <div class="editions">
+        @if (!Manual)
+        {
+            <UiSelect TValue="string" aria-label="Version and edition" Value="@selectedId" ValueChanged="Choose" disabled="@(Disabled || versions.Length == 0)">
+                <option value="" disabled>@(versions.Length == 0 ? $"Checking {Name}…" : "Choose a version")</option>
+                @foreach (var version in versions)
+                {
+                    <option @key="version.Id" value="@version.Id">@version.Label@(version.Saved ? " · Downloaded" : "")</option>
+                }
+            </UiSelect>
+        }
+        @if (checking)
+        {
+            <UpdateStatusProgress Active="true" Label="Checking publisher versions" />
+        }
+        else if (incomplete)
+        {
+            <p class="meta-text" role="status">@(reused ? "Some versions are from a previous check." : "Couldn’t check every version. Refresh to try again.")</p>
+        }
+        @if (Current is { } versionInfo)
+        {
+            <div class="version-summary" aria-live="polite">
+                <p><strong>@versionInfo.Label</strong> · @Host.Architecture</p>
+                <p>@versionInfo.Summary</p>
+                @if (versionInfo.Image is { } image)
+                {
+                    <p class="meta-text">@(versionInfo.Saved ? "Already on this host" : image.Kind == "iso" ? "Installer ISO" : "Disk image") · Minimum @VmSizing.Cpu(image.MinimumCpu) · @VmSizing.Ram(image.MinimumMiB) RAM · @image.MinimumGiB GiB disk</p>
+                }
+                else if (versionInfo.Edition is { } edition)
+                {
+                    <p class="meta-text">Installer ISO · @(new Uri(edition.Link.Url).IdnHost) · LMS checks the download against the publisher’s checksum.</p>
+                }
+                @if (Suggested != null)
+                {
+                    <p class="meta-text">Suggested VM · @VmSizing.Summary(Suggested)</p>
+                }
+            </div>
+        }
+        else if (!checking)
+        {
+            <p>@(Manual ? $"No matching installer for {Name}. Check the publisher’s site for a compatible image." : $"Choose an available version for {Name}.")</p>
+        }
+        <div class="version-actions">
+            <UiCommandButton Label="@(Page == null ? "View source" : "View installation page")" Href="@(Page ?? Source)" Glyph="UiIconGlyph.PopOut" Target="_blank" Rel="noopener noreferrer" />
+            @if (!Manual)
+            {
+                <UiCommandButton Label="@(Current?.Saved == true ? "Create VM" : "Select & install")" Glyph="UiIconGlyph.ArrowRight"
+                    Variant="UiButtonVariant.Primary" Disabled="@(Disabled || Current == null)" OnClick="Continue" />
+            }
+        </div>
+        <details open="@Manual">
+            <summary>Use another version or image URL</summary>
+            <VmImageUrl Host="Host" Disabled="@Disabled" Import="ImportImage" />
+        </details>
+    </div>
+</section>
+
+@code {
+    [Parameter] public string? Desktop { get; set; }
+    [Parameter] public ProvisionSize? Suggested { get; set; }
+    [Parameter, EditorRequired] public string Name { get; set; } = "";
+    [Parameter, EditorRequired] public string Source { get; set; } = "";
+    [Parameter] public string? Page { get; set; }
+    [Parameter, EditorRequired] public HostInventory Host { get; set; } = default!;
+    [Parameter, EditorRequired] public OsProvider Provider { get; set; } = default!;
+    [Parameter, EditorRequired] public IReadOnlyList<ProvisionImage> Images { get; set; } = [];
+    [Parameter] public bool Disabled { get; set; }
+    [Parameter] public EventCallback Closed { get; set; }
+    [Parameter] public EventCallback<VmInstallChoice> Selected { get; set; }
+
+    private readonly CancellationTokenSource lifetime = new();
+    private InstallVersion[] versions = [];
+    private string selectedId = "";
+    private InstallVersion? Current => versions.FirstOrDefault(v => v.Id == selectedId);
+    private bool checking, incomplete, reused, hasLists, chose;
+    private bool Manual => !checking && versions.Length == 0;
+
+    private void Choose(string id)
+    {
+        if (Disabled || !versions.Any(v => v.Id == id)) return;
+        selectedId = id;
+        chose = true;
+    }
+
+    private Task Continue() => Current switch
+    {
+        { Image: { } image } => Select(image),
+        { Edition: { } edition } => ImportImage(edition.Link),
+        _ => Task.CompletedTask
+    };
+
+    protected override async Task OnInitializedAsync()
+    {
+        hasLists = OsEditions.Indexes(Name, Host.Architecture).Any();
+        Show(new([], false), hasLists);
+        if (hasLists) await Load(false);
+    }
+
+    private async Task Load(bool refresh)
+    {
+        if (Disabled || checking) return;
+        checking = true;
+        try
+        {
+            var result = await Discovery.EditionsAsync(Provider, Name, Host.Architecture, lifetime.Token, refresh,
+                progress: partial =>
+                {
+                    if (refresh || lifetime.IsCancellationRequested) return;
+                    Show(partial, true);
+                    StateHasChanged();
+                });
+            if (!lifetime.IsCancellationRequested) Show(result);
+        }
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+        catch (UnauthorizedAccessException) { await Closed.InvokeAsync(); }
+        finally { checking = false; }
+    }
+
+    private void Show(OsEditions.Page result, bool partial = false)
+    {
+        reused = result.Cached;
+        incomplete = result.Incomplete;
+        versions = InstallVersion.List(OsEditions.LocalChoices(Host, Name, Images),
+            Images.Where(i => i.Architecture == Host.Architecture).ToArray(), result.Editions, Desktop);
+        if (Current != null) return;
+        selectedId = "";
+        if (!chose && (!partial || versions.Any(v => v.Label == Name)))
+            selectedId = InstallVersion.Preferred(versions, Name)?.Id ?? "";
+    }
+
+    private async Task Select(ProvisionImage image)
+    {
+        if (Disabled || lifetime.IsCancellationRequested) return;
+        await Closed.InvokeAsync();
+        if (Images.Any(i => i.Id == image.Id)) await Selected.InvokeAsync(new VmInstallChoice.Existing(image.Id, Suggested));
+        else await Selected.InvokeAsync(new VmInstallChoice.Download(new(image.Id), Suggested));
+    }
+
+    private async Task ImportImage(MediaLink link)
+    {
+        if (Disabled || lifetime.IsCancellationRequested) return;
+        await Closed.InvokeAsync();
+        await Selected.InvokeAsync(new VmInstallChoice.Import(link, link.FromPicker ? Suggested : null));
+    }
+
+    public void Dispose() { lifetime.Cancel(); lifetime.Dispose(); }
+}

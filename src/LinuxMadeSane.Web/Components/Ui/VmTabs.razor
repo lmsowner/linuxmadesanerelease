@@ -1,0 +1,20 @@
+<nav class="tab-control-bar" aria-label="Virtualisation">
+    <div class="tab-list">
+        @foreach (var (key, label, link) in Tabs)
+        {
+            <a href="@link" class="tab-trigger @(Active == key ? "active" : "")" aria-current="@(Active == key ? "page" : null)">
+                <span class="tab-trigger-title">@label</span>
+            </a>
+        }
+    </div>
+</nav>
+@code {
+    [Parameter] public string Active { get; set; } = "machines";
+    private static readonly (string, string, string)[] Tabs = [
+        ("machines", "Virtual Machines", "/virtualisation"),
+        ("docker", "Docker Containers", "/home-lab/apps?tab=containers"),
+        ("networks", "Virtual Networking", "/virtualisation/networks"),
+        ("disks", "Disks", "/virtualisation/disks"),
+        ("images", "Images & ISOs", "/virtualisation/images"),
+        ("settings", "Settings", "/virtualisation/settings")];
+}

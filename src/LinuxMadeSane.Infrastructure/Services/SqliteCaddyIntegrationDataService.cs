@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.Json;
 using System.Net;
 using System.Net.Sockets;
+using System.Net.NetworkInformation;
 using LinuxMadeSane.Core.Abstractions;
 using LinuxMadeSane.Core.Enums;
 using LinuxMadeSane.Core.Models.Caddy;
@@ -86,10 +87,31 @@ public sealed class SqliteCaddyIntegrationDataService(
     public async Task SaveRouteAsync(CaddyProxyRouteDefinition route, CancellationToken cancellationToken = default)
     {
         await EnsureInstalledAsync(cancellationToken);
-        await EnsureNoPortForwardSourceConflictAsync(route, cancellationToken);
-
         await using var transaction = await dbContext.Database.BeginTransactionAsync(cancellationToken);
+        await EnsureNoPortForwardSourceConflictAsync(route, cancellationToken);
+        // A long-lived editor may still track a superseded route. Read its revision
+        // under the SQLite write transaction before applying any listener changes.
+        var tracked = dbContext.CaddyProxyRoutes.Local.FirstOrDefault(item => item.Id == route.Id);
+        if (tracked != null) dbContext.Entry(tracked).State = EntityState.Detached;
         var entity = await dbContext.CaddyProxyRoutes.SingleOrDefaultAsync(item => item.Id == route.Id, cancellationToken);
+        if (route.ExpectedUpdatedAtUtc is { } expected && entity?.UpdatedAtUtc != expected)
+            throw new InvalidOperationException("This Caddy route changed or was removed. Reopen the route before saving.");
+        if (entity != null && RemovesGatewayListener(Map(entity), route) &&
+            await dbContext.HomeLabInstallations.AsNoTracking()
+                .AnyAsync(i => i.CaddyRouteId == route.Id && i.EdgeGatewayRouteId != null, cancellationToken))
+            throw new InvalidOperationException($"Edge Gateway uses this Home Lab route. Keep the existing port forward on {entity.SourcePort} and retain 127.0.0.1 if selected, or remove external access in Home Lab first.");
+
+        if (route.Kind == CaddyProxyRouteKind.PortForward)
+        {
+            var previous = entity?.RouteKind == (int)CaddyProxyRouteKind.PortForward && entity.SourcePort == route.SourcePort
+                ? CaddyBindAddressFormatter.NormalizeMany(entity.SourceIp) : [];
+            var requested = CaddyBindAddressFormatter.NormalizeMany(route.SourceIp);
+            if (requested.Except(previous).Any())
+            {
+                ValidateNewListeners(requested, previous, route.SourcePort, LocalAddresses(),
+                    IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners());
+            }
+        }
         if (entity is null)
         {
             dbContext.CaddyProxyRoutes.Add(Map(route));
@@ -188,12 +210,19 @@ public sealed class SqliteCaddyIntegrationDataService(
                 cancellationToken));
             logs.Add(await CheckDestinationProtocolAsync(route, cancellationToken));
 
-            var sourceProbeHost = ResolveSourceProbeHost(route.SourceIp);
-            logs.Add(await CheckTcpEndpointAsync(
-                "Source listener accepts TCP",
-                sourceProbeHost,
-                route.SourcePort,
-                cancellationToken));
+            var local = LocalAddresses();
+            foreach (var address in CaddyBindAddressFormatter.NormalizeMany(route.SourceIp))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var ip = IPAddress.Parse(address);
+                if (CaddyBindAddressFormatter.IsAnyAddressList(address)) ip = IPAddress.Loopback;
+                if (!IPAddress.IsLoopback(ip) && !local.Contains(ip))
+                {
+                    logs.Add(BuildLog(OperationLogLevel.Error, $"{address} is no longer active on this server."));
+                    continue;
+                }
+                logs.Add(await CheckTcpEndpointAsync("Source listener accepts TCP", ip.ToString(), route.SourcePort, cancellationToken));
+            }
 
             logs.Add(await CheckListenerSnapshotAsync(route, cancellationToken));
 
@@ -352,6 +381,42 @@ public sealed class SqliteCaddyIntegrationDataService(
         }
 
         throw new InvalidOperationException("Caddy is not installed on this LMS host yet.");
+    }
+
+    internal static bool RemovesGatewayListener(CaddyProxyRouteDefinition saved, CaddyProxyRouteDefinition requested)
+    {
+        // Home Lab registers the primary Edge Gateway target at 127.0.0.1.
+        static bool AcceptsGateway(string addresses) => CaddyBindAddressFormatter.IsAnyAddressList(addresses)
+            || CaddyBindAddressFormatter.NormalizeMany(addresses).Contains("127.0.0.1");
+        return saved.Kind == CaddyProxyRouteKind.PortForward &&
+            (requested.Kind != saved.Kind || requested.SourcePort != saved.SourcePort ||
+             AcceptsGateway(saved.SourceIp) && !AcceptsGateway(requested.SourceIp));
+    }
+
+    private static HashSet<IPAddress> LocalAddresses() => NetworkInterface.GetAllNetworkInterfaces()
+        .Where(n => n.OperationalStatus == OperationalStatus.Up)
+        .SelectMany(n => n.GetIPProperties().UnicastAddresses.Select(a => a.Address)).ToHashSet();
+
+    // Caddy validate checks syntax but does not try to bind sockets. Reload and
+    // rollback remain authoritative if a listener changes after this snapshot.
+    internal static void ValidateNewListeners(IReadOnlyList<string> requested, IReadOnlyList<string> previous,
+        int port, HashSet<IPAddress> local, IReadOnlyList<IPEndPoint> sockets)
+    {
+        foreach (var host in requested.Except(previous))
+        {
+            var ip = IPAddress.Parse(host);
+            var any = CaddyBindAddressFormatter.IsAnyAddressList(host);
+            if (!any && !IPAddress.IsLoopback(ip) && !local.Contains(ip))
+                throw new InvalidOperationException($"{host} is no longer active on this server. Reconnect the interface or choose another address.");
+            foreach (var socket in sockets.Where(s => s.Port == port))
+            {
+                var address = socket.Address.ToString();
+                var wildcard = CaddyBindAddressFormatter.IsAnyAddressList(address);
+                if (previous.Contains(address) || wildcard && previous.Any(CaddyBindAddressFormatter.IsAnyAddressList)) continue;
+                if (any || ip.Equals(socket.Address) || wildcard)
+                    throw new InvalidOperationException($"TCP port {port} is already in use on {address}. Choose a different port or address.");
+            }
+        }
     }
 
     private async Task EnsureNoPortForwardSourceConflictAsync(
@@ -1002,29 +1067,36 @@ public sealed class SqliteCaddyIntegrationDataService(
         }
 
         var expectedPort = Math.Clamp(route.SourcePort, 1, 65535);
-        var expectedHosts = CaddyBindAddressFormatter.IsAnyAddressList(route.SourceIp)
-            ? ["0.0.0.0", "[::]", "*"]
-            : CaddyBindAddressFormatter.NormalizeMany(route.SourceIp).Select(FormatListenerAddress).ToArray();
-        var listenerLines = result.StandardOutput
-            .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Where(line => line.Contains($":{expectedPort} ", StringComparison.Ordinal) ||
-                           line.EndsWith($":{expectedPort}", StringComparison.Ordinal))
-            .ToArray();
-
-        var hasExpectedListener = listenerLines.Any(line =>
-            expectedHosts.Any(host => line.Contains($"{host}:{expectedPort}", StringComparison.OrdinalIgnoreCase) ||
-                                      line.Contains($"*:{expectedPort}", StringComparison.OrdinalIgnoreCase)));
-
+        var actual = ListeningAddresses(result.StandardOutput, expectedPort);
+        var missing = CaddyBindAddressFormatter.NormalizeMany(route.SourceIp).Where(host =>
+            CaddyBindAddressFormatter.IsAnyAddressList(host)
+                ? !actual.Any(CaddyBindAddressFormatter.IsAnyAddressList)
+                : !actual.Contains(host)).ToArray();
         return new OperationLogEntry(
             result.CompletedAt,
-            hasExpectedListener ? OperationLogLevel.Success : OperationLogLevel.Error,
-            hasExpectedListener
-                ? $"Caddy has a listening socket for {CaddyBindAddressFormatter.FormatEndpointLabel(route.SourceIp, expectedPort)}."
-                : $"No listening socket found for {CaddyBindAddressFormatter.FormatEndpointLabel(route.SourceIp, expectedPort)}.",
+            missing.Length == 0 ? OperationLogLevel.Success : OperationLogLevel.Error,
+            missing.Length == 0
+                ? $"Found listening sockets for {CaddyBindAddressFormatter.FormatEndpointLabel(route.SourceIp, expectedPort)}."
+                : $"No matching TCP listener on port {expectedPort} for {string.Join(", ", missing)}.",
             result.CommandText,
             result.ExitCode,
-            string.Join(Environment.NewLine, listenerLines),
-            hasExpectedListener ? null : "Caddy did not expose the expected source bind/port in the current listener table.");
+            string.Join(", ", actual),
+            missing.Length == 0 ? null : "Check each selected interface and the Caddy service.");
+    }
+
+    internal static HashSet<string> ListeningAddresses(string output, int port)
+    {
+        var addresses = new HashSet<string>();
+        foreach (var line in output.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var fields = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+            if (fields.Length < 4 || fields[0] != "LISTEN") continue;
+            var endpoint = fields[3];
+            if (endpoint == $"*:{port}") addresses.Add("0.0.0.0");
+            else if (IPEndPoint.TryParse(endpoint, out var parsed) && parsed.Port == port)
+                addresses.Add(parsed.Address.ToString());
+        }
+        return addresses;
     }
 
     private static bool ManagedConfigurationContainsRoute(string managedConfigText, CaddyProxyRouteDefinition route) =>
@@ -1063,13 +1135,6 @@ public sealed class SqliteCaddyIntegrationDataService(
         return normalized;
     }
 
-    private static string ResolveSourceProbeHost(string sourceIp)
-    {
-        var addresses = CaddyBindAddressFormatter.NormalizeMany(sourceIp);
-        var first = addresses.FirstOrDefault() ?? "127.0.0.1";
-        return CaddyBindAddressFormatter.IsAnyAddressList(first) ? "127.0.0.1" : first;
-    }
-
     private static string NormalizeConnectHost(string host)
     {
         var normalized = (host ?? string.Empty).Trim().Trim('[', ']');
@@ -1088,14 +1153,6 @@ public sealed class SqliteCaddyIntegrationDataService(
         IPAddress.TryParse(host, out var address) && address.AddressFamily == AddressFamily.InterNetworkV6
             ? $"[{address}]:{port}"
             : $"{host}:{port}";
-
-    private static string FormatListenerAddress(string host)
-    {
-        var normalized = (host ?? string.Empty).Trim().Trim('[', ']');
-        return IPAddress.TryParse(normalized, out var address) && address.AddressFamily == AddressFamily.InterNetworkV6
-            ? $"[{address}]"
-            : normalized;
-    }
 
     private static OperationLogEntry BuildLog(
         OperationLogLevel level,

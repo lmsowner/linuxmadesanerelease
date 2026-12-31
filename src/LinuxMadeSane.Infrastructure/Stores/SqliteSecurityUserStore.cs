@@ -8,6 +8,7 @@ using LinuxMadeSane.Core.Models;
 using LinuxMadeSane.Infrastructure.Persistence;
 using LinuxMadeSane.Infrastructure.Persistence.Entities;
 using Microsoft.EntityFrameworkCore;
+using LinuxMadeSane.Core.Security;
 
 namespace LinuxMadeSane.Infrastructure.Stores;
 
@@ -54,6 +55,7 @@ public sealed class SqliteSecurityUserStore : ISecurityUserStore
 
     public async Task SaveAsync(SecurityUser user, CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.AccountChange);
         var entity = await dbContext.Set<SecurityUserEntity>()
             .SingleOrDefaultAsync(existing => existing.Id == user.Id, cancellationToken);
 
@@ -103,6 +105,7 @@ public sealed class SqliteSecurityUserStore : ISecurityUserStore
 
     public async Task DeleteAsync(Guid id, CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.AccountChange);
         var entity = await dbContext.Set<SecurityUserEntity>()
             .SingleOrDefaultAsync(user => user.Id == id, cancellationToken);
 

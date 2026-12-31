@@ -10,11 +10,11 @@ namespace LinuxMadeSane.PackageUsage;
 // reference new host contracts here: connectors also run on older LMS hosts.
 internal static class PackageUsageCollector
 {
-    public static async Task<JsonElement?> CollectAsync(ILinuxCommandRunner runner, CancellationToken token)
+    public static async Task<JsonElement?> CollectAsync(ILinuxCommandRunner runner, CancellationToken token, bool consumersOnly = false)
     {
         if(!OperatingSystem.IsLinux())return null;
         var result=await runner.RunAsync(new("/usr/bin/python3",["-"],true,TimeSpan.FromSeconds(40),"Read package runtime usage")
-            {StandardInputBytes=Encoding.UTF8.GetBytes(Script),IsOptionalExternalTool=true},false,token);
+            {StandardInputBytes=Encoding.UTF8.GetBytes(consumersOnly ? "consumers_only=True\n" + Script : Script),IsOptionalExternalTool=true},false,token);
         if(result.ExitCode!=0 || result.StandardOutput.Length>2*1024*1024)return null;
         try { using var document=JsonDocument.Parse(result.StandardOutput);return document.RootElement.Clone(); }
         catch(JsonException){return null;}
@@ -24,20 +24,22 @@ internal static class PackageUsageCollector
     // permissions/tools and collection limits are explicit coverage gaps.
     internal const string Script="""
 import os,glob,re,json,subprocess,datetime,ipaddress,shlex,time
+consumers_only=globals().get('consumers_only',False)
 paths={}; complete=True; listeners={}; network=False; ssh_starts=[]; ssh_custom=False
-try:
-    r=subprocess.run(['ss','-H','-lntup'],capture_output=True,text=True,timeout=5)
-    network=r.returncode==0
-    for line in r.stdout.splitlines()[:4096]:
-        fields=line.split()
-        if len(fields)<5: continue
-        endpoint=fields[0]+' '+fields[4]
-        address=fields[4].rsplit(':',1)[0].strip('[]').split('%',1)[0]
-        try: local=ipaddress.ip_address(address).is_loopback
-        except ValueError: local=False
-        for pid in re.findall(r'pid=(\d+)',line): listeners.setdefault(pid,set()).add(('loopback' if local else 'non-loopback',endpoint[:256]))
-    if len(r.stdout.splitlines())>4096: network=False
-except (OSError,subprocess.TimeoutExpired): pass
+if not consumers_only:
+    try:
+        r=subprocess.run(['ss','-H','-lntup'],capture_output=True,text=True,timeout=5)
+        network=r.returncode==0
+        for line in r.stdout.splitlines()[:4096]:
+            fields=line.split()
+            if len(fields)<5: continue
+            endpoint=fields[0]+' '+fields[4]
+            address=fields[4].rsplit(':',1)[0].strip('[]').split('%',1)[0]
+            try: local=ipaddress.ip_address(address).is_loopback
+            except ValueError: local=False
+            for pid in re.findall(r'pid=(\d+)',line): listeners.setdefault(pid,set()).add(('loopback' if local else 'non-loopback',endpoint[:256]))
+        if len(r.stdout.splitlines())>4096: network=False
+    except (OSError,subprocess.TimeoutExpired): pass
 processes=glob.glob('/proc/[0-9]*')
 if len(processes)>8192: complete=False
 for proc in processes[:8192]:
@@ -56,7 +58,18 @@ for proc in processes[:8192]:
     except PermissionError: complete=False;continue
     except OSError: continue
     if pid==str(os.getppid()) and executable.endswith('/sudo'):continue
-    if executable=='/usr/sbin/sshd':
+    if consumers_only:
+        # Only identify host-installed programs. Do not report user paths, unit names or arguments.
+        if not same_root or not executable.startswith(('/usr/bin/','/usr/sbin/','/usr/lib/','/usr/libexec/','/bin/','/sbin/','/lib/')):continue
+        program=os.path.basename(executable)
+        if not re.fullmatch(r'[a-zA-Z0-9_+.-]{1,96}',program):continue
+        try:
+            host_stat=os.stat(executable)
+            if (host_stat.st_dev,host_stat.st_ino)!=(executable_stat.st_dev,executable_stat.st_ino):continue
+            with open(proc+'/cgroup') as group:groups=group.read(8192)
+        except OSError:complete=False;continue
+        role='system' if ':/system.slice/' in groups else 'user' if ':/user.slice/' in groups else 'program'
+    if not consumers_only and executable=='/usr/sbin/sshd':
         try:
             fields=open(proc+'/stat').read().rsplit(')',1)[1].split()
             boot=time.time()-float(open('/proc/uptime').read().split()[0])
@@ -79,6 +92,11 @@ for proc in processes[:8192]:
         if len(paths)>=16384 and path not in paths:complete=False;return
         entry=paths.setdefault(path,{'executable':False,'library':False,'deleted':False,'listeners':set(),'directListeners':set(),'elfClass':0})
         entry[kind]=True;entry['deleted']|=deleted
+        if consumers_only:
+            if not deleted:
+                apps=entry.setdefault('apps',set())
+                if len(apps)<12 and len(executable)<=256:apps.add(role+':'+executable)
+            return
         if not deleted:
             try:
                 with open(path,'rb') as binary:header=binary.read(5)
@@ -118,6 +136,11 @@ for offset in range(0,len(keys),128):
             for name in names.split(', '):
                 package=name.split(':',1)[0]
                 if not re.fullmatch(r'[a-z0-9][a-z0-9+.-]*',package):continue
+                if consumers_only:
+                    apps=owned.setdefault(package,set())
+                    for original in queries[path]:
+                        if len(apps)<12:apps.update(paths[original].get('apps',()))
+                    continue
                 row=owned.setdefault(package,{'package':package,'executables':set(),'libraries':set(),'listeners':set(),'nonLoopbackListeners':set(),'directListeners':set(),'elfClasses':set(),'deletedFiles':False})
                 for original in queries[path]:
                     e=paths[original]
@@ -126,6 +149,9 @@ for offset in range(0,len(keys),128):
                     if e['library'] and not e['executable']:row['libraries'].add(original)
                     row['directListeners'].update(e['directListeners']);row['listeners'].update(value for scope,value in e['listeners']);row['nonLoopbackListeners'].update(value for scope,value in e['listeners'] if scope=='non-loopback');row['deletedFiles']|=e['deleted']
     except (OSError,subprocess.TimeoutExpired):complete=False
+if consumers_only:
+    print(json.dumps({name:sorted(apps)[:12] for name,apps in owned.items() if apps}))
+    raise SystemExit
 rows=[]
 for name,row in sorted(owned.items()):
     for key in ('executables','libraries','listeners','nonLoopbackListeners','directListeners','elfClasses'):row[key]=sorted(row[key])[:10]

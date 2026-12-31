@@ -10,6 +10,7 @@ public sealed class CaddyProxyRouteEditor
 {
     public HybridKeyExchangePolicy KeyExchangePolicy { get; set; }
     public Guid? Id { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore] public DateTimeOffset? ExpectedUpdatedAtUtc { get; internal set; }
 
     public CaddyProxyRouteKind Kind { get; set; } = CaddyProxyRouteKind.HostnameReverseProxy;
 

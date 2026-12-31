@@ -71,6 +71,7 @@ def main():
             "DataProtection__KeyDirectory": str(workspace / "keys"),
             "AccessRecovery__ChallengePath": str(challenge),
             "ApplicationUpdates__Enabled": "false",
+            "LocalAi__DisablePeerListeners": "true",
         }
         cookies = http.cookiejar.CookieJar()
         client = urllib.request.build_opener(NoRedirect, urllib.request.HTTPCookieProcessor(cookies))
@@ -125,28 +126,29 @@ def main():
                     check(status == 302 and headers.get("Location") == "/setup", "Unfinished setup must not hand off into the app.")
                 check(datetime.fromisoformat(re.sub(r"(\.\d{6})\d+", r"\1", json.loads(challenge.read_text())["expiresAtUtc"])) > datetime.now(timezone.utc) + timedelta(hours=23),
                       "Consuming the code must provide a resumable setup session, not a ten-minute lockout.")
-                check(request("/auth/setup/network-access", b"")[0] == 400, "Network changes require a valid setup CSRF token.")
-                saved_cookies = list(cookies)
-                status, _, headers = setup_post("/auth/setup/network-access", {})
-                check(status == 302 and headers.get("Location") == "/setup?networkAccess=enabled", "Explicit network access choice must be saved.")
+                # Console setup authorizes registration. It cannot turn loopback or a
+                # forwarded request into a permanently trusted management session.
                 status, body, _ = request("/setup")
-                check(status == 200 and "Sign-in is switched off" in body and "can access LMS without signing in" in body,
-                      "Auth-off confirmation must explain who can access LMS and offer MFA afterwards.")
-                check(request("/")[0] == 200, "Open LMS must work immediately after the network choice.")
-                cookies.clear()
-                check(request("/")[0] == 200, "Saved auth-off choice must work without the installer cookie.")
-                check(request("/setup")[0] == 200, "A trusted local user must be able to return and set up MFA without reinstalling.")
+                check(status == 200 and "Register LMS login" in body and "/auth/setup/network-access" not in body,
+                      "Fresh setup must offer account registration without a network trust shortcut.")
+                rules = ("SELECT Id, IsEnabled, IsTrustedAccessEnabled, IsAuthenticationEnabled "
+                         "FROM trusted_network_entries ORDER BY Id")
                 with sqlite3.connect(workspace / "lms.db") as database:
-                    check(database.execute("SELECT COUNT(*) FROM security_users").fetchone()[0] == 0, "Auth-off must not invent an account.")
-                    database.execute("UPDATE trusted_network_entries SET IsAuthenticationEnabled=1")
-                for cookie in saved_cookies:
-                    cookies.set_cookie(cookie)
-                print("PASS setup: no empty login, scoped/resumable setup, explicit auth-off and return to MFA", flush=True)
-                status, body, _ = request("/setup")
-                check(status == 200 and "Register LMS login" in body,
-                      "After entering the code, a fresh install must render account registration.")
-                status, _, headers = setup_post("/auth/initial-setup/start",
-                    {"email": "first@example.test", "linuxUsername": "cecheck", "returnUrl": "/"})
+                    original_rules = database.execute(rules).fetchall()
+                check(original_rules, "Fresh setup must have network rules.")
+                check(setup_post("/auth/setup/network-access", {})[0] in (404, 405),
+                      "The retired network access action must be unavailable even with a valid setup token.")
+                registration = {"email": "first@example.test", "linuxUsername": "cecheck", "returnUrl": "/"}
+                check(request("/auth/initial-setup/start", urllib.parse.urlencode(registration).encode())[0] == 400,
+                      "Account creation requires a valid setup CSRF token.")
+                with sqlite3.connect(workspace / "lms.db") as database:
+                    check(database.execute(rules).fetchall() == original_rules, "Setup must preserve network policy.")
+                    check(database.execute("SELECT COUNT(*) FROM security_users").fetchone()[0] == 0,
+                          "Rejected setup actions must not create an account.")
+                status, _, headers = request("/")
+                check(status == 302 and headers.get("Location") == "/setup", "Registration is still required.")
+                print("PASS setup: scoped recovery, unchanged network policy and registration CSRF", flush=True)
+                status, _, headers = setup_post("/auth/initial-setup/start", registration)
                 check(status == 302 and "error=" not in headers.get("Location", ""),
                       "Fresh account registration must succeed.")
                 status, body, _ = request("/setup")

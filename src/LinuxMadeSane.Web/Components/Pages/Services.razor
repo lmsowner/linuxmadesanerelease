@@ -6,7 +6,9 @@
 @using LinuxMadeSane.Application.Contracts.Services
 @using LinuxMadeSane.Application.Interfaces
 @using LinuxMadeSane.Core.Enums
+@inject LinuxMadeSane.Core.Abstractions.IHostAdministrationContext Administration
 @inject IServiceOperationsService ServiceOperations
+@implements IDisposable
 
 @if (!Embedded)
 {
@@ -37,7 +39,7 @@
             @if (!string.IsNullOrWhiteSpace(actionMessage) && selectedServiceId is null)
             { <p class="callout @(actionError ? "error" : "info")" role="status">@actionMessage</p> }
             <TabControl NavigationKey="services-1" ActiveValue="@(showRemoved ? "removed" : "active")"
-                        ActiveValueChanged="@(value => ShowRemovedAsync(value == "removed"))" RenderActivePageContent="false" Class="services-inventory-tabs">
+                        ActiveValueChanged="@(value => ShowRemoved(value == "removed"))" RenderActivePageContent="false" Class="services-inventory-tabs">
                 <TabPage Value="active" Title="Active services" />
                 <TabPage Value="removed" Title="Removed services" />
             </TabControl>
@@ -119,7 +121,7 @@
                                     <div class="services-row-actions" @onclick="IgnoreClick" @onclick:stopPropagation="true">
                                         @if (showRemoved)
                                         {
-                                            <CompactUIButton Label="Restore" Glyph="UiIconGlyph.Restart" Disabled="@(busyServiceId is not null)" OnClick="@(() => RequestControlAsync(service.Id, ServiceControlAction.Restore))" />
+                                            <CompactUIButton Label="Restore" Glyph="UiIconGlyph.Restart" Disabled="@(!canAdminister || busyServiceId is not null)" OnClick="@(() => RequestControlAsync(service.Id, ServiceControlAction.Restore))" />
                                         }
                                         else
                                         {
@@ -133,20 +135,24 @@
                                 @if (selectedServiceId == service.Id)
                                 {
                                     <section class="services-expand-panel">
-                                        <ServiceWatchdogControls UnitName="@service.UnitName" @key="service.UnitName" />
+                                        <ServiceWatchdogControls CanAdminister="@canAdminister" UnitName="@service.UnitName" @key="service.UnitName" />
                                         @if (!string.IsNullOrWhiteSpace(actionMessage))
                                         { <p class="callout @(actionError ? "error" : "info") services-action-message" role="status">@actionMessage</p> }
                                         <div class="services-control-toolbar">
                                             @foreach (var control in ServiceControls)
                                             {
-                                                <CompactUIButton Label="@control.Label" Disabled="@(busyServiceId is not null || isInspectionLoading)" OnClick="@(() => RequestControlAsync(service.Id, control.Action))" />
+                                                <CompactUIButton Label="@control.Label" Disabled="@(!canAdminister || busyServiceId is not null || isInspectionLoading)" OnClick="@(() => RequestControlAsync(service.Id, control.Action))" />
                                             }
                                         </div>
-                                        @if (isInspectionLoading || selectedInspection is null)
+                                        @if (isInspectionLoading)
                                         {
                                             <div class="empty-state services-expand-loading">
                                                 <p>Loading live status and recent logs...</p>
                                             </div>
+                                        }
+                                        else if (selectedInspection is null)
+                                        {
+                                            <p role="status">Service details unavailable. Refresh the inventory and try again.</p>
                                         }
                                         else
                                         {
@@ -265,10 +271,13 @@
         ServiceControlAction.Block => "Stop this service and prevent manual, boot and dependency starts until it is unblocked. A standalone unit definition is backed up. Application files and data are retained. Dependent applications and current connections may stop working.",
         _ => "This interrupts the service and its current connections. Dependent applications may stop working. Application files and data are not removed."
     };
-    private async Task ShowRemovedAsync(bool value)
+    private void ShowRemoved(bool value)
     {
+        CancelInspection();
         showRemoved = value; selectedServiceId = null; selectedInspection = null; activeHealthFilter = null;
-        await LoadAsync();
+        // Both lists belong to the same refresh. Switching tabs only changes the view.
+        actionMessage = string.Empty;
+        actionError = false;
     }
     private static string GetBootLabel(LinuxMadeSane.Core.Models.Services.LinuxServiceDefinition service) => service.IsRemoved ? "Removed" : service.UnitFileState switch
     {
@@ -290,13 +299,52 @@
     private ServiceHealthStatus? activeHealthFilter;
     private string actionMessage = string.Empty;
     private bool actionError;
+    private bool canAdminister;
     private bool isInspectionLoading;
+    private CancellationTokenSource? inspection;
+
+    private void CancelInspection()
+    {
+        var previous = inspection;
+        inspection = null;
+        isInspectionLoading = false;
+        previous?.Cancel();
+    }
     private Guid? busyServiceId;
+
+    private readonly CancellationTokenSource lifetime = new();
+
+    public void Dispose()
+    {
+        CancelInspection();
+        lifetime.Cancel();
+        lifetime.Dispose();
+    }
+
+    private async Task<bool> RefreshInventoryAsync()
+    {
+        if (lifetime.IsCancellationRequested) return false;
+        var token = lifetime.Token;
+        try
+        {
+            var current = await ServiceOperations.GetDashboardAsync(token);
+            if (token.IsCancellationRequested) return false;
+            var removed = await ServiceOperations.GetRemovedServicesAsync(token);
+            if (token.IsCancellationRequested) return false;
+            dashboard = current;
+            removedServices = removed;
+            return true;
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            return false;
+        }
+    }
 
     private async Task LoadAsync()
     {
-        dashboard = await ServiceOperations.GetDashboardAsync();
-        removedServices = await ServiceOperations.GetRemovedServicesAsync();
+        canAdminister = await Administration.GetAdministratorIdAsync() is not null;
+        if (!await RefreshInventoryAsync() || dashboard is null) return;
 
         if (selectedServiceId.HasValue &&
             dashboard.Services.Any(service => service.Id == selectedServiceId.Value))
@@ -316,8 +364,9 @@
     private async Task SelectServiceAsync(Guid id)
     {
         if (showRemoved) return;
-        if (selectedServiceId == id && !isInspectionLoading)
+        if (selectedServiceId == id)
         {
+            CancelInspection();
             selectedServiceId = null;
             selectedInspection = null;
             actionMessage = string.Empty;
@@ -349,6 +398,10 @@
 
     private async Task LoadInspectionAsync(Guid serviceId)
     {
+        if (lifetime.IsCancellationRequested) return;
+        CancelInspection();
+        using var current = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+        inspection = current;
         selectedServiceId = serviceId;
         isInspectionLoading = true;
         selectedInspection = null;
@@ -356,16 +409,26 @@
 
         try
         {
-            selectedInspection = await ServiceOperations.GetInspectionAsync(serviceId);
+            var result = await ServiceOperations.GetInspectionAsync(serviceId, current.Token);
+            if (inspection != current || selectedServiceId != serviceId) return;
+            selectedInspection = result;
             if (selectedInspection is not null && dashboard is not null)
                 dashboard = dashboard with { Services = dashboard.Services.Select(item => item.Id == serviceId
                     ? item with { HealthStatus = selectedInspection.HealthStatus, HealthReason = selectedInspection.HealthReason,
                         UnitFileState = selectedInspection.UnitFileState, ActiveState = selectedInspection.ActiveState, SubState = selectedInspection.SubState } : item).ToArray() };
         }
-        catch (Exception exception) { actionMessage = exception.Message; actionError = true; }
+        catch (OperationCanceledException) when (current.IsCancellationRequested) { }
+        catch (Exception exception)
+        {
+            if (inspection == current) { actionMessage = exception.Message; actionError = true; }
+        }
         finally
         {
-            isInspectionLoading = false;
+            if (inspection == current)
+            {
+                inspection = null;
+                isInspectionLoading = false;
+            }
         }
     }
 
@@ -387,8 +450,7 @@
             var result = await ServiceOperations.ControlServiceAsync(serviceId, action);
             actionMessage = result.Message;
             actionError = !result.Success;
-            dashboard = await ServiceOperations.GetDashboardAsync();
-            removedServices = await ServiceOperations.GetRemovedServicesAsync();
+            if (!await RefreshInventoryAsync()) return;
             if (result.Success && action == ServiceControlAction.Remove) selectedServiceId = null;
             else if (!showRemoved) await LoadInspectionAsync(serviceId);
         }

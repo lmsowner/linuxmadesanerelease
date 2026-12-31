@@ -37,9 +37,9 @@ public sealed class HostBranding : BackgroundService
     public LoginBrand? Managed => remote is { } active && active.ExpiresUtc > DateTimeOffset.UtcNow ? active.Brand : null;
     public LoginBrand Current => Managed ?? local;
 
-    public async Task SaveAsync(string id, ISavedCredentialAccessContext access, CancellationToken token = default)
+    public async Task SaveAsync(string id, IHostAdministrationContext access, CancellationToken token = default)
     {
-        if (await access.GetAuthenticatedUserIdAsync(token) is null) throw new UnauthorizedAccessException();
+        if (await access.GetAdministratorIdAsync(token) is null) throw new UnauthorizedAccessException();
         var selected = LoginBrand.Preset(id);
         await changes.WaitAsync(token);
         try

@@ -24,6 +24,21 @@
     {
         <p role="status">Checking your sign-in…</p>
     }
+    else if (Repair && host != null && active == null && !replacing)
+    {
+        <strong>@host.Name</strong>
+        <p>This host uses SSH. You can test it and change the login here. Device registration is optional.</p>
+        <p>Check the saved SSH login for @($"{host.Username}@{host.Hostname}") on port @host.Port.</p>
+        <div class="toolbar-row">
+            <UiCommandButton Label="Test connection" Disabled="@busy" OnClick="CheckSshAsync" />
+            <UiCommandButton Label="Edit host" Href="@($"/hosts/{host.Id}/edit")" />
+            <UiCommandButton Label="Set up device registration" Href="@($"/hosts/{host.Id}/management")" />
+            @if (canManage)
+            {
+                <UiCommandButton Label="Register via public HTTPS" Href="@($"/hosts/{host.Id}/re-register")" />
+            }
+        </div>
+    }
     else if (active != null && !replacing)
     {
         <strong>@active.Registration.Origin</strong>
@@ -74,6 +89,7 @@
 </div>
 
 @code {
+    [Parameter] public bool Repair { get; set; }
     [Parameter] public Guid? HostId { get; set; }
     private RenderFragment RegistrationFields => @<div class="stack-list">
         <p>On <strong>@(host?.Name ?? "the destination LMS server")</strong>, open <strong>Networking → LMS Connect</strong>. Under <strong>Trusted LMS instances</strong>, enter <strong>@Environment.MachineName</strong> as the connecting instance, then choose <strong>Create device registration</strong> and <strong>Copy registration</strong>.</p>
@@ -108,6 +124,14 @@
         host = item;
         active = Store.Get(false, id);
     }
+    private Task CheckSshAsync() => RunAsync("Testing the saved SSH login…", async actor =>
+    {
+        if (host == null) return;
+        var result = await HostService.TestConnectionAsync(host.Id);
+        message = result.Status == ConnectionTestStatus.Succeeded
+            ? $"The saved SSH login works for {host.Name}."
+            : $"{result.Summary} {result.Detail} Check the address, port and login in Edit host.";
+    }, requiresOperator: false);
     private async Task RunAsync(string progress, Func<System.Security.Claims.ClaimsPrincipal?, Task> action, bool requiresOperator = true, bool usingSsh = false)
     {
         if (busy) return;

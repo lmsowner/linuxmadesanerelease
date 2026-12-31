@@ -98,6 +98,7 @@ public static class DependencyInjection
             new SqliteSecurityUserStore(sp.GetRequiredService<WorkspaceDbContext>()));
         services.AddKeyedScoped<ISecurityPasskeyStore>("Workspace", (sp, _) =>
             new SqliteSecurityPasskeyStore(sp.GetRequiredService<WorkspaceDbContext>()));
+        services.AddScoped<SqliteAiChatRunRecovery>();
         services.AddSingleton<AiChatRunQueue>();
         services.AddSingleton<IAiChatRunQueue>(serviceProvider => serviceProvider.GetRequiredService<AiChatRunQueue>());
         services.AddHostedService(serviceProvider => serviceProvider.GetRequiredService<AiChatRunQueue>());
@@ -155,6 +156,9 @@ public static class DependencyInjection
         services.AddScoped<ILocalAiEngineStore, SqliteLocalAiEngineStore>();
         services.AddScoped<IAiProviderRegistry, SqliteAiProviderRegistry>();
         services.AddScoped<IAiProviderConnectionTester, AiProviderConnectionTester>();
+        // Gemini uses a custom key header which a redirect could forward to another origin.
+        services.AddHttpClient(nameof(AiProviderModelDiscoveryService)).RemoveAllLoggers()
+            .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false });
         services.AddScoped<IAiProviderModelDiscoveryService, AiProviderModelDiscoveryService>();
         services.AddScoped<IAiToolRegistry, LinuxMadeSaneAiToolRegistry>();
         services.AddScoped<IAiSafeChangeService, AiSafeChangeService>();
@@ -346,7 +350,11 @@ public static class DependencyInjection
         services.AddScoped<IManagedHostFileAccessService, ManagedHostFileAccessService>();
         services.AddScoped<PrivilegedFileBrowsingService>();
         services.AddSingleton<ITerminalSessionService, SshTerminalSessionService>();
-        services.AddSingleton<ILocalSystemMonitorService, LocalProcSystemMonitorService>();
+        // A restricted service cannot elevate. Keep its sampler on ordinary procfs reads
+        // instead of starting two doomed sudo requests every Processes tick.
+        services.AddSingleton<ILocalSystemMonitorService>(provider => new LocalProcSystemMonitorService(
+            configuration.GetValue("LocalMonitoring:AllowPrivilegedReads", true)
+                ? provider.GetRequiredService<ILinuxCommandRunner>() : null));
         services.AddSingleton<ILocalSystemMaintenanceService, LocalSystemMaintenanceService>();
         services.AddSingleton<ILocalDriveUsageService, LocalDriveUsageService>();
         services.AddSingleton<TerminalAiCommandDaemon>();

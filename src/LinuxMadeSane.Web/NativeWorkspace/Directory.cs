@@ -13,7 +13,7 @@ using LinuxMadeSane.NativeWorkspace;
 
 namespace LinuxMadeSane.Web.NativeWorkspace;
 
-public record Published(string Name,bool Favourite=false,long Opened=0);
+public record Published(string Name,bool Favourite=false,long Opened=0,string? Icon=null);
 public record Registration(Guid Id,Guid Owner,string Machine,string Key,Guid? Desktop,Dictionary<string,Published> Apps);
 public record Tile(Entry App,Published? Published);
 public record HostCard(Guid Id,string Machine,string State,string Fingerprint,Tile[] Apps,string? Error,Guid? Desktop,bool Inventory=false,long ClientBuild=0,long PendingBuild=0,
@@ -176,6 +176,30 @@ public sealed class ApplicationDirectory
             return pending.Result.Task;
         }
     }
+    // Keep only published icons, within a per-host budget. Missing artwork in
+    // partial inventories must not erase the last image or imply availability.
+    const int IconBudget = 1024 * 1024;
+    static int RemainingIconSpace(Dictionary<string,Published> apps) =>
+        IconBudget - apps.Values.Sum(app => app.Icon?.Length ?? 0);
+
+    void RememberIcons(Registration host, Entry[] items)
+    {
+        Dictionary<string,Published>? updated = null;
+        int? remaining = null;
+        foreach (var item in items)
+        {
+            if (item.Icon is not { } icon || !host.Apps.TryGetValue(item.Id, out var app) ||
+                icon == app.Icon) continue;
+            remaining ??= RemainingIconSpace(host.Apps);
+            int growth = icon.Length - (app.Icon?.Length ?? 0);
+            if (growth > remaining) continue;
+            remaining -= growth;
+            updated ??= new(host.Apps);
+            updated[item.Id] = app with { Icon = icon };
+        }
+        if (updated != null) Commit(host with { Apps = updated });
+    }
+
     internal Order Poll(Connection c,Status status){
         lock(gate){
             if(c.Stop.IsCancellationRequested)throw new OperationCanceledException();
@@ -191,6 +215,7 @@ public sealed class ApplicationDirectory
                    i.Name.Length is <1 or >160||i.Name.Any(char.IsControl)||i.Restriction is not (null or "Approve on PC" or "Attach on PC" or "Open on PC")||i.Kind is not ("Start menu" or "Running window" or "Built in" or "Manual" or "Windows apps")||
                    (i.Icon!=null&&(i.Icon.Length>16000||!i.Icon.StartsWith("iVBOR")||i.Icon.Any(x=>!char.IsAsciiLetterOrDigit(x)&&x is not ('/' or '+' or '=')))))||
                    status.Items.DistinctBy(i=>i.Id).Count()!=status.Items.Length)throw new InvalidDataException();
+                RememberIcons(c.Host, status.Items);
                 c.Items=status.Items;
                 c.Inventory=status.Inventory;
             }
@@ -272,7 +297,13 @@ public sealed class ApplicationDirectory
             return saved.Values.Where(s => s.Owner == owner || s.Apps.Count > 0).Select(s=>{
                 var c=connected.GetValueOrDefault(s.Id);
                 var items=(c?.Items??[]).ToDictionary(i=>i.Id);
-                foreach(var (id,p) in s.Apps)items.TryAdd(id,new(id,p.Name,"Unavailable",null,false));
+                foreach (var (id, publication) in s.Apps)
+                {
+                    if (!items.TryGetValue(id, out var live))
+                        items[id] = new(id, publication.Name, "Unavailable", publication.Icon, false);
+                    else if (live.Icon == null && publication.Icon != null)
+                        items[id] = live with { Icon = publication.Icon };
+                }
                 var state=c==null||c.Seen<Now.AddSeconds(-8)?"Offline":c.State;
                 if (s.Owner != owner)
                 {
@@ -306,7 +337,8 @@ public sealed class ApplicationDirectory
             }
             var apps=new Dictionary<string,Published>(s.Apps);
             if(action=="publish"&&connected.TryGetValue(id,out var active)&&active.Ready&&
-                active.Items.SingleOrDefault(x=>x.Id==item) is {Restriction:null} entry)apps.TryAdd(item,new(entry.Name));
+                active.Items.SingleOrDefault(x=>x.Id==item) is {Restriction:null} entry)
+                apps.TryAdd(item, new(entry.Name, Icon: entry.Icon?.Length <= RemainingIconSpace(apps) ? entry.Icon : null));
             else if(action=="unpublish"&&apps.Remove(item)){}
             else if(action=="favourite"&&apps.TryGetValue(item,out var p))apps[item]=p with{Favourite=!p.Favourite};
             else return false;

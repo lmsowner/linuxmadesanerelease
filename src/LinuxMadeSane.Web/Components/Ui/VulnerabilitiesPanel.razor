@@ -4,10 +4,28 @@
 @using LinuxMadeSane.Core.Models.Vulnerabilities
 @using LinuxMadeSane.Application.Vulnerabilities
 @using LinuxMadeSane.Core.Models.Ai
+@using LinuxMadeSane.Application.Contracts.Updates
 @inject VulnerabilityCoordinator Scanner
+@inject LinuxMadeSane.Infrastructure.Services.Vulnerabilities.PackageConsumers Consumers
 @inject ILogger<VulnerabilitiesPanel> Logger
 
 <section class="vulnerability-panel" aria-label="Vulnerabilities">
+    @if (support is { } lifecycle && Expired)
+    {
+        <div class="surface-card scanner-card scanner-row scanner-header">
+            <div>
+                <strong>@Updates.OperatingSystem.PrettyName · @(lifecycle.Extended ? "Standard support ended" : "Out of support")</strong>
+                <p class="meta-text">Standard security updates stopped on @lifecycle.End.ToString("d MMMM yyyy").
+                    @(lifecycle.Extended ? "Check whether you have extended support or need an upgrade." : "Upgrade to a supported release to receive security updates.")
+                </p>
+            </div>
+            <UiCommandButton Label="Review server upgrades" HideIcon="true" OnClick="ReviewUpgrades" />
+        </div>
+    }
+    else if (support == null)
+    {
+        <p class="meta-text">OS support dates unavailable for @Updates.OperatingSystem.PrettyName. Check the release with your distributor.</p>
+    }
     @if (loadFailed)
     {
         <div class="surface-card scanner-row">
@@ -86,8 +104,12 @@
                 {
                     <p class="@(settingsFailed ? "callout warning" : "meta-text")" role="status">@settingsMessage</p>
                 }
+                @if (mode != state.Settings.Mode && !busy)
+                {
+                    <p class="meta-text">Save settings to switch scanners. Scans are paused in this tab until the modes match.</p>
+                }
                 <div class="vulnerability-settings">
-                    <UiSelectField TValue="VulnerabilityScanMode" Label="Scanning mode" @bind-Value="mode" Disabled="@(busy || state.Running)">
+                    <UiSelectField TValue="VulnerabilityScanMode" Label="Scanning mode" Value="mode" ValueChanged="SelectModeAsync" Disabled="@(busy || state.Running)">
                         <option value="@VulnerabilityScanMode.Local">Local Trivy · Free</option>
                         <option value="@VulnerabilityScanMode.Portal">LMS Portal · Paid</option>
                     </UiSelectField>
@@ -109,12 +131,12 @@
                         <h2>Scan results</h2>
                         @if (selectedReport is { } assessment)
                         {
-                            <p class="meta-text">@assessment.Mode scan · @assessment.CompletedAtUtc.ToLocalTime().ToString("g") · Inventory @assessment.InventoryAtUtc.ToLocalTime().ToString("g") · Database @(assessment.DatabaseUpdatedAtUtc?.ToLocalTime().ToString("g") ?? "not reported")</p>
+                            <p class="meta-text">@assessment.Mode scan · @assessment.CompletedAtUtc.ToLocalTime().ToString("g") · Security database updated @(assessment.DatabaseUpdatedAtUtc?.ToLocalTime().ToString("g") ?? "not reported")</p>
                         }
                     </div>
                     <div class="scan-history">
                         <UiSelectField TValue="Guid" Label="Scan history" Value="@historyId" ValueChanged="SelectHistoryAsync">
-                            <option value="@Guid.Empty">Latest assessment</option>
+                            <option value="@Guid.Empty">Latest scan</option>
                             @foreach (var previous in state.History)
                             {
                                 <option value="@previous.ScanId">@previous.CompletedAtUtc.ToLocalTime().ToString("g") · @previous.Mode</option>
@@ -124,11 +146,11 @@
                 </div>
                 @if (loadingReport)
                 {
-                    <p class="meta-text" role="status">Loading assessment…</p>
+                    <p class="meta-text" role="status">Loading scan results…</p>
                 }
                 else if (selectedReport is null)
                 {
-                    <p class="callout warning" role="alert">This saved assessment could not be read. Choose another scan or select Scan now to create a fresh assessment.</p>
+                    <p class="callout warning" role="alert">We couldn’t open these results. Choose another scan or click Scan now.</p>
                 }
                 else
                 {
@@ -147,34 +169,88 @@
                         <div class="scanner-row result-filters">
                             @if (selectedReport.ResolvedFindings.Count > 0)
                             {
-                                <UiCheckboxField Label="@($"Show resolved ({Grouped(selectedReport, true).Counts.UniqueVulnerabilities})")" @bind-Value="showResolved" />
+                                <UiCheckboxField Label="@($"Show resolved ({Grouped(selectedReport, true).Counts.UniqueVulnerabilities})")" @bind-Value="showResolved" @bind-Value:after="ClearExpanded" />
                             }
                             <div class="scan-filter">
-                                <UiFilterInput AriaLabel="Filter vulnerabilities" @bind-Value="filter" Placeholder="CVE, package or severity" />
+                                <UiFilterInput AriaLabel="Filter vulnerabilities" @bind-Value="filter" @bind-Value:after="FilterChanged" Placeholder="CVE, package or severity" />
                             </div>
                         </div>
                     </div>
                     <p class="scanner-totals"><strong>@grouped.Counts.UniqueVulnerabilities @(showResolved ? "resolved" : "unique") @(grouped.Counts.UniqueVulnerabilities == 1 ? "vulnerability" : "vulnerabilities")</strong> · @grouped.Counts.AffectedPackages @(grouped.Counts.AffectedPackages == 1 ? "package" : "packages") · @grouped.Counts.PackageFindings @(grouped.Counts.PackageFindings == 1 ? "finding" : "findings")</p>
-                    @if (grouped.Groups.Any(Matches))
+                    @if (Current && grouped.Groups.Count > 0)
+                    {
+                        <div class="scanner-row scanner-header">
+                            <div class="scanner-row">
+                                <UiCheckboxField Label="@($"Patch available ({guidance.Values.Count(x => x.Fix != null)})")" @bind-Value="patchOnly" @bind-Value:after="FilterChanged" />
+                                <UiCheckboxField Label="@($"In use during the scan ({guidance.Values.Count(x => x.Loaded)})")" @bind-Value="usedOnly" @bind-Value:after="FilterChanged" />
+                                <span class="meta-text">Packages checked @(CheckedAt?.UtcDateTime.ToString("d MMM yyyy, HH:mm 'UTC'") ?? "— date unknown")</span>
+                            </div>
+                            <UiCommandButton Label="Review packages" HideIcon="true" OnClick="ReviewPackages" />
+                        </div>
+                    }
+                    var matches = grouped.Groups.Where(Matches).ToArray();
+                    var start = Math.Min(packagePage, Math.Max(0, (matches.Length-1)/PageSize));
+                    @if (matches.Length > 0)
                     {
                         <div class="vulnerability-groups">
                             <div class="package-columns" aria-hidden="true"><span>Package</span><span>Highest severity</span><span>CVEs</span></div>
-                            @foreach(var package in grouped.Groups.Where(Matches).Take(200))
+                            @foreach(var package in matches.Skip(start*PageSize).Take(PageSize))
                             {
-                                <details class="vulnerability-group" @key="package" open="@expandedPackages.Contains(package.Package)">
-                                    <summary @onclick="@(() => TogglePackage(package.Package))" @onclick:preventDefault="true">
+                                var info = Current ? guidance.GetValueOrDefault(package.Package) : null;
+                                var check = Current ? checks.GetValueOrDefault(package.Package) : null;
+                                var expanded = expandedPackages.Contains(package.Package);
+                                <div class="vulnerability-group" @key="package.Package">
+                                    <button type="button" class="package-toggle" aria-expanded="@(expanded ? "true" : "false")"
+                                            @onclick="@(() => TogglePackage(package.Package))">
+                                        <span aria-hidden="true">@(expanded ? "▾" : "▸")</span>
                                         <span class="vulnerability-heading">
-                                            <strong>@package.Package</strong>
+                                            <span><strong>@package.Package</strong>
+                                                @if (info != null)
+                                                {
+                                                    <br /><small class="meta-text">@info.Patch · @info.Use</small>
+                                                }
+                                            </span>
                                             <span class="severity" data-severity="@package.Severity">@SeverityLabel(package.Severity)</span>
                                             <span>@package.Total @(package.Total == 1 ? "CVE" : "CVEs")</span>
                                         </span>
-                                    </summary>
-                                    @if(expandedPackages.Contains(package.Package))
+                                    </button>
+                                    @if(expanded)
                                     {
                                         var matching=package.Vulnerabilities.Where(g=>g.Matches(filter)||package.Package.Contains(filter,StringComparison.OrdinalIgnoreCase)).ToArray();
                                         var page=Math.Clamp(advisoryPages.GetValueOrDefault(package.Package),0,Math.Max(0,(matching.Length-1)/VulnerabilityPackageGrouping.AdvisoryPageSize));
-                                        <p class="meta-text">Available update: @AvailableUpdate(package.Package)</p>
-                                        <div class="table-scroll"><table><thead><tr><th>CVE</th><th>Severity</th><th>Installed</th><th>Vendor fixed version</th><th class="finding-actions-heading">Actions</th></tr></thead><tbody>
+                                        @if (info != null)
+                                        {
+                                            <div>
+                                                @if (check?.Installed is { Description.Length: > 0 } installed)
+                                                {
+                                                    <details class="meta-text">
+                                                        <summary>About this package</summary>
+                                                        @if (installed.Role.Length > 0) { <p>@installed.Role</p> }
+                                                        <p>@installed.Description</p>
+                                                    </details>
+                                                }
+
+                                                @if (consumers.TryGetValue(package.Package, out var users))
+                                                {
+                                                    <p class="meta-text"><strong>What uses it?</strong> Checked @users.CheckedAt.UtcDateTime.ToString("HH:mm") UTC</p>
+                                                    @foreach (var line in users.Groups)
+                                                    {
+                                                        <p class="meta-text">@line</p>
+                                                    }
+                                                }
+                                                else
+                                                {
+                                                    <p class="meta-text" role="status">Checking which apps and services use this package…</p>
+                                                }
+                                                @if (check?.Installed?.Dependents is { Length: > 0 } requiredBy)
+                                                {
+                                                    <p class="meta-text"><strong>Installed packages that need it</strong> · @string.Join(", ", requiredBy.Take(6))@(requiredBy.Length > 6 ? " and others" : "")</p>
+                                                }
+                                                <p class="meta-text"><strong>What to do</strong> · @(check?.Change(package.Vulnerabilities[0].Finding.InstalledVersion) ?? info.Next)</p>
+                                                @if (info.Evidence.Length > 0) { <p class="meta-text">@info.Evidence</p> }
+                                            </div>
+                                        }
+                                        <div class="table-scroll"><table><thead><tr><th>What could happen?</th><th>Severity</th><th>At scan time</th><th>Is it patched?</th><th class="finding-actions-heading">Actions</th></tr></thead><tbody>
                                         @foreach(var group in matching.Skip(page*VulnerabilityPackageGrouping.AdvisoryPageSize).Take(VulnerabilityPackageGrouping.AdvisoryPageSize))
                                         {
                                             @for (var i = 0; i < group.Packages.Count; i++)
@@ -185,11 +261,25 @@
                                                 <tr>
                                                     @if (i == 0)
                                                     {
-                                                        <td rowspan="@group.Packages.Count"><details><summary>@finding.Id</summary><p class="meta-text">@finding.Description</p></details></td>
+                                                        <td rowspan="@group.Packages.Count">
+                                                            <strong>@IssueImpact.Describe(finding.Description)</strong>
+                                                            <details class="meta-text">
+                                                                <summary>Technical details · @finding.Id</summary>
+                                                                <p>@finding.Description</p>
+                                                            </details>
+                                                        </td>
                                                         <td rowspan="@group.Packages.Count" class="severity" data-severity="@finding.Severity">@SeverityLabel(finding.Severity)</td>
                                                     }
                                                     <td>@version.InstalledVersion</td>
-                                                    <td>@(string.IsNullOrEmpty(version.FixedVersion) ? "Not yet published" : version.FixedVersion) · @version.Assessment · @version.Source</td>
+                                                    <td>
+                                                        @if (info != null && check != null)
+                                                        {
+                                                            var result = check.Assess(finding, info, Updates.OperatingSystem.Id);
+                                                            <strong>@result.Status</strong>
+                                                            <p class="meta-text">@result.Advice</p>
+                                                        }
+                                                        <span class="meta-text">@(string.IsNullOrEmpty(version.FixedVersion) ? "No fixed version was listed." : $"Listed as fixed in {version.FixedVersion}")</span>
+                                                    </td>
                                                     <td class="finding-actions-cell">
                                                         <div class="finding-actions" role="group" aria-label="@($"Actions for {finding.Id}, {version.Package} {version.InstalledVersion}")">
                                                             <UiIconButton Label="AI analysis" Title="@(AiAvailable ? $"Start AI analysis for {finding.Id}" : "Configure an AI provider to analyse this CVE")"
@@ -217,19 +307,23 @@
                                             </div>
                                         }
                                     }
-                                </details>
+                                </div>
                             }
                         </div>
-                        @if (grouped.Groups.Where(Matches).Skip(200).Any())
+                        @if (matches.Length > PageSize)
                         {
-                            <p class="meta-text">Showing the first 200 matching packages. Filter by CVE or package to narrow the list.</p>
+                            <div class="scanner-row">
+                                <UiCommandButton Label="Previous packages" HideIcon="true" Disabled="@(start == 0)" OnClick="@(() => SetPage(start-1))" />
+                                <span class="meta-text">Packages @(start*PageSize+1)–@Math.Min(matches.Length,(start+1)*PageSize) of @matches.Length</span>
+                                <UiCommandButton Label="Next packages" HideIcon="true" Disabled="@((start+1)*PageSize >= matches.Length)" OnClick="@(() => SetPage(start+1))" />
+                            </div>
                         }
                     }
                     else
                     {
-                        <p class="meta-text" role="status">@(string.IsNullOrWhiteSpace(filter) ? "No vulnerabilities reported." : "No packages match this filter.")</p>
+                        <p class="meta-text" role="status">@(grouped.Groups.Count == 0 ? "No vulnerabilities reported." : "No packages match these filters. Clear a filter to see more results.")</p>
                     }
-                    <p class="meta-text">Totals count each CVE once across packages. Vendor advisories include backported fixes. Severity does not measure network exposure.</p>
+                    <p class="meta-text">An app can use a package without using the part that has the security problem.</p>
                 }
             </section>
         }
@@ -246,9 +340,49 @@
 </UiModal>
 @code {
     [Parameter] public bool AiAvailable {get;set;}
-    [Parameter] public IReadOnlyDictionary<string,string> AvailableUpdates {get;set;}=new Dictionary<string,string>();
+    [Parameter, EditorRequired] public HostSystemUpdateSnapshot Updates { get; set; } = default!;
+    [Parameter] public EventCallback ReviewPackages { get; set; }
+    [Parameter] public EventCallback ReviewUpgrades { get; set; }
+    private HostOsReleaseInfo? release;
+    private ReleaseSupport? support;
+    private bool Expired => support != null && DateOnly.FromDateTime(DateTime.UtcNow) >= support.End;
+    private bool patchOnly, usedOnly;
+    private bool Current => !showResolved && historyId == Guid.Empty;
+    private DateTimeOffset? CheckedAt;
+    private readonly Dictionary<string, PackageGuidance> guidance = [];
+    private readonly Dictionary<string, PackageCheck> checks = [];
+    private const int PageSize = 50;
+    private int packagePage;
+    private void SetPage(int page) { ClearExpanded(); packagePage = page; }
+    private readonly Dictionary<string, PackageUsers> consumers = [];
+    private HostSystemUpdateSnapshot? checkedSnapshot;
+    protected override void OnParametersSet()
+    {
+        if (release == Updates.OperatingSystem) return;
+        release = Updates.OperatingSystem;
+        support = ReleaseSupport.Read(release);
+    }
+    private void BuildGuidance(VulnerabilityReport report)
+    {
+        guidance.Clear();
+        var actions = report.Actions;
+        var rows = actions?.Packages.DistinctBy(x => x.Package).ToDictionary(x => x.Package);
+        var usage = actions?.Usage?.Packages.DistinctBy(x => x.Package).ToDictionary(x => x.Package);
+        var offers = Updates.Packages.DistinctBy(x => x.Name).ToDictionary(x => x.Name);
+        bool newer = Updates.LastRefreshedAtUtc.HasValue && Updates.LastRefreshedAtUtc >= (actions?.UpdatesCheckedAtUtc ?? DateTimeOffset.MinValue);
+        CheckedAt = newer ? Updates.LastRefreshedAtUtc : actions?.UpdatesCheckedAtUtc;
+        bool fresh = CheckedAt >= DateTimeOffset.UtcNow.AddHours(-24) && Updates.Job.State is HostSystemUpdateJobState.Idle or HostSystemUpdateJobState.Completed;
+        foreach (var group in openGroups!.Groups)
+        {
+            var package = group.Package;
+            var row = rows?.GetValueOrDefault(package);
+            var offer = newer ? offers.GetValueOrDefault(package) :
+                row?.CandidateVersion.Length > 0 ? new HostUpgradeablePackage(package,row.InstalledVersion,row.CandidateVersion,"",false) : null;
+            guidance[package] = PackageGuidance.Describe(row, actions?.Usage, usage?.GetValueOrDefault(package), offer, fresh, Expired);
+        }
+    }
     private VulnerabilityState? state;private VulnerabilityFinding? aiFinding, rescanFinding;
-    private bool ScanDisabled => busy || state is null || state.Running || (state.Settings.Mode == VulnerabilityScanMode.Local && !state.Installed);
+    private bool ScanDisabled => busy || state is null || state.Running || mode != state.Settings.Mode || (state.Settings.Mode == VulnerabilityScanMode.Local && !state.Installed);
     private Task RescanFromRowAsync(VulnerabilityFinding finding)
     {
         rescanFinding = finding;
@@ -265,6 +399,9 @@
 
     private Task SelectHistoryAsync(Guid id)
     {
+        if (id == historyId) return Task.CompletedTask;
+        ClearExpanded();
+        selectedReport = null;
         historyId = id;
         return LoadAsync();
     }
@@ -285,17 +422,53 @@
             loadFailed = false;
             if (initialize) ApplySettings();
             if (historyId != Guid.Empty && !status.History.Any(item => item.ScanId == historyId))
+            {
+                ClearExpanded();
+                selectedReport = null;
                 historyId = Guid.Empty;
+            }
             var id = historyId == Guid.Empty ? status.Latest?.ScanId : historyId;
             if (id == selectedReport?.ScanId) return;
-            selectedReport = groupedReport = null;
+            // Leave the current rows mounted until the replacement scan is ready.
+            if (id is null)
+            {
+                selectedReport = groupedReport = null;
+                openGroups = resolvedGroups = null;
+                ClearExpanded();
+                return;
+            }
+            loadingReport = selectedReport == null;
+            if (loadingReport) StateHasChanged();
+            var result = await Scanner.GetReportAsync(id.Value, lifetime.Token);
+            if (disposed || version != loadVersion) return;
+            bool refresh = selectedReport != null && Current && result != null;
+            selectedReport = result;
+            groupedReport = null;
             openGroups = resolvedGroups = null;
             showResolved = false;
-            if (id is null) return;
-            loadingReport = true;
+            if (!refresh)
+            {
+                ClearExpanded();
+                patchOnly = usedOnly = false;
+                return;
+            }
+            var groups = Grouped(result!, false);
+            // Drop removed packages and stale evidence, not the user's open rows.
+            expandedPackages.IntersectWith(groups.Groups.Select(g => g.Package));
+            checks.Clear();
+            consumers.Clear();
+            pending.Clear();
+            loadingReport = false;
             StateHasChanged();
-            var result = await Scanner.GetReportAsync(id.Value, lifetime.Token);
-            if (!disposed && version == loadVersion) selectedReport = result;
+            foreach (var name in expandedPackages.ToArray())
+            {
+                if (!ReferenceEquals(result, selectedReport) || disposed) return;
+                if (expandedPackages.Contains(name))
+                {
+                    await LoadPackageAsync(name, result!);
+                    if (!disposed) StateHasChanged();
+                }
+            }
         }
         catch (OperationCanceledException) when (disposed) { }
         catch (Exception error)
@@ -314,6 +487,13 @@
     private VulnerabilitySettings? submittedSettings;
     private string? settingsMessage;
     private bool settingsFailed;
+    private async Task SelectModeAsync(VulnerabilityScanMode selected)
+    {
+        mode = selected;
+        settingsMessage = feedback = null;
+        if (selected != VulnerabilityScanMode.Local || state?.Settings.Mode == selected) return;
+        await ActionAsync("Checking local Trivy…", () => Scanner.UseLocalAsync());
+    }
     private async Task SaveAsync()
     {
         busy = true;
@@ -322,6 +502,7 @@
         settingsMessage = "Saving settings…";
         try
         {
+            feedback = null;
             await Scanner.SaveSettingsAsync(submittedSettings);
             settingsMessage = "Settings saved.";
         }
@@ -337,7 +518,7 @@
         }
     }
     private Task ManageAsync(string action)=>ActionAsync(action=="remove"?"Removing scanner; finding history is preserved…":"Installing checksum-verified scanner…",()=>Scanner.ManageInstallationAsync(action));
-    private Task ScanAsync()=>ActionAsync("Starting OS package assessment…",async()=>{await Scanner.RequestScanAsync();});
+    private Task ScanAsync()=>ActionAsync("Starting OS package assessment…",async()=>{await Scanner.RequestScanForModeAsync(mode);});
     private Task RefreshDbAsync()=>ActionAsync("Updating vulnerability database…",()=>Scanner.RefreshDatabaseAsync());
     private Task CancelAsync()=>Scanner.CancelAsync();
     private Task VerifiedAsync(string evidence)=>ScanAsync();
@@ -346,8 +527,66 @@
     private VulnerabilityPackageGrouping? openGroups,resolvedGroups;
     private readonly Dictionary<string,int> advisoryPages=new(StringComparer.Ordinal);
     private readonly HashSet<string> expandedPackages=new(StringComparer.Ordinal);
-    private void TogglePackage(string package){if(!expandedPackages.Add(package))expandedPackages.Remove(package);}
-    private bool Matches(VulnerabilityPackageGroup package)=>string.IsNullOrWhiteSpace(filter)||package.Package.Contains(filter,StringComparison.OrdinalIgnoreCase)||package.Vulnerabilities.Any(g=>g.Matches(filter));
+    private readonly Dictionary<string,object> pending = [];
+    private void FilterChanged()
+    {
+        packagePage = 0;
+        advisoryPages.Clear();
+        if (selectedReport == null) return;
+        var visible = Grouped(selectedReport,showResolved).Groups.Where(Matches).Take(PageSize)
+            .Select(g => g.Package).ToHashSet(StringComparer.Ordinal);
+        foreach (var name in expandedPackages.Where(name => !visible.Contains(name)).ToArray()) ClosePackage(name);
+    }
+    private void ClosePackage(string name)
+    {
+        expandedPackages.Remove(name);
+        checks.Remove(name);
+        consumers.Remove(name);
+        pending.Remove(name);
+    }
+    private void ClearExpanded()
+    {
+        pending.Clear();
+        expandedPackages.Clear();
+        packagePage = 0;
+        checks.Clear();
+        consumers.Clear();
+        advisoryPages.Clear();
+    }
+    private async Task TogglePackage(string package)
+    {
+        if (!expandedPackages.Add(package))
+        {
+            ClosePackage(package);
+            return;
+        }
+        if (Current && selectedReport is { } report) await LoadPackageAsync(package,report);
+    }
+
+    private async Task LoadPackageAsync(string package, VulnerabilityReport report)
+    {
+        var request = pending[package] = new object();
+        bool Active() => !disposed && ReferenceEquals(report, selectedReport) && pending.GetValueOrDefault(package) == request;
+        try
+        {
+            var token = lifetime.Token;
+            var entries = await Task.Run(() => PackageNotes.CheckAsync(package, token), token);
+            if (!Active()) return;
+            checks[package] = entries;
+            StateHasChanged();
+            var result = await Consumers.ReadAsync(package, token);
+            if (Active()) consumers[package] = PackageUsers.Describe(result.CheckedAt, result.Programs);
+        }
+        catch (OperationCanceledException) when (disposed) { }
+        finally { if (Active()) pending.Remove(package); }
+    }
+    private bool Matches(VulnerabilityPackageGroup package)
+    {
+        if (Current && guidance.TryGetValue(package.Package, out var info) &&
+            ((patchOnly && info.Fix == null) || (usedOnly && !info.Loaded))) return false;
+        return string.IsNullOrWhiteSpace(filter) || package.Package.Contains(filter,StringComparison.OrdinalIgnoreCase) ||
+            package.Vulnerabilities.Any(g => g.Matches(filter));
+    }
     private static UiPillTone SeverityTone(string severity) => severity switch
     {
         "CRITICAL" => UiPillTone.Failure,
@@ -361,9 +600,20 @@
     private static int SeverityCount(VulnerabilityCounts counts,string severity)=>severity switch{"CRITICAL"=>counts.Critical,"HIGH"=>counts.High,"MEDIUM"=>counts.Medium,"LOW"=>counts.Low,_=>0};
     private VulnerabilityPackageGrouping Grouped(VulnerabilityReport report,bool resolved)
     {
-        if(!ReferenceEquals(report,groupedReport)){groupedReport=report;openGroups=null;resolvedGroups=null;advisoryPages.Clear();}
+        if (!ReferenceEquals(report,groupedReport))
+        {
+            groupedReport = report;
+            openGroups = resolvedGroups = null;
+            checkedSnapshot = null;
+        }
+        if (!resolved && !ReferenceEquals(checkedSnapshot, Updates))
+        {
+            openGroups ??= new(report.Findings);
+            BuildGuidance(report);
+            checkedSnapshot = Updates;
+        }
         return resolved ? resolvedGroups??=new(report.ResolvedFindings) : openGroups??=new(report.Findings);
     }
-    private string AvailableUpdate(string package)=>AvailableUpdates.TryGetValue(package,out var version)?version:"No pending update reported";
+
     public void Dispose(){disposed=true;Scanner.Changed-=Changed;lifetime.Cancel();lifetime.Dispose();}
 }

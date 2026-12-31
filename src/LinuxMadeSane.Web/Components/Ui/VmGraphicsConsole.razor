@@ -1,0 +1,87 @@
+@* Copyright (c) 2026 LMS Developer. See LICENSE.md. *@
+@page "/virtualisation/{Id:guid}/console"
+@layout PopupLayout
+@using LinuxMadeSane.Core.Abstractions
+@using LinuxMadeSane.Web.Services.Virtualisation
+@inject IHostAdministrationContext Access
+
+<PageTitle>VM console | Linux Made Sane</PageTitle>
+<main class="vm-console">
+    <header>
+        <h1>VM console</h1>
+        <span class="meta-text" role="status" id="vm-console-status">@message</span>
+        @if (available)
+        {
+            <UiCommandButton Label="Paste" Glyph="UiIconGlyph.Paste" Disabled="true" id="vm-paste" aria-controls="vm-paste-panel" />
+            <UiCommandButton Label="Eject media" Glyph="UiIconGlyph.Eject" Disabled="true" id="vm-eject" aria-controls="vm-eject-panel" />
+            <UiCommandButton Label="Reset" Title="Force the VM to restart" Glyph="UiIconGlyph.Restart" Disabled="true" id="vm-reset" aria-controls="vm-reset-panel" />
+            <UiCommandButton Label="Force stop" Title="Cut power immediately. Unsaved work will be lost." Glyph="UiIconGlyph.Interrupt" Disabled="true" id="vm-force-stop" />
+            <UiCommandButton Label="Reconnect" Glyph="UiIconGlyph.Refresh" Disabled="true" id="vm-reconnect" />
+        }
+        <UiCommandButton Label="Close" Glyph="UiIconGlyph.Clear" OnClientClick="window.close()" />
+    </header>
+    @if (available)
+    {
+        <div class="tools">
+            <section hidden id="vm-paste-panel" aria-label="Paste into guest">
+                <UiTextAreaField Label="Text to send" Value="@draft" ValueExpression="@(() => draft)" Rows="3" id="vm-text"
+                    aria-label="Text to send" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off"
+                    Placeholder="Paste text here with Ctrl+V or ⌘V" />
+                <div class="commands">
+                    <label for="vm-map">Guest keyboard</label>
+                    <UiSelect TValue="string" id="vm-map">
+                        <option value="">Choose layout</option>
+                        <option value="gb">English (UK)</option>
+                        <option value="us">English (US)</option>
+                        <option value="tty">Linux text console · Unicode</option>
+                    </UiSelect>
+                    <UiCommandButton Label="Send text" Glyph="UiIconGlyph.Send" Variant="UiButtonVariant.Primary" id="vm-send" Disabled="true" />
+                    <UiCommandButton Label="Cancel" HideIcon="true" id="vm-cancel-paste" />
+                </div>
+                <div class="meta-text" id="vm-paste-help" role="status"></div>
+            </section>
+            <section hidden id="vm-eject-panel" aria-label="Confirm ejection">
+                <div class="commands">
+                    <strong>Eject the CD/DVD?</strong>
+                    <span>Finish installing first. Your disk and the downloaded image will be kept.</span>
+                    <UiCommandButton Label="Eject" Glyph="UiIconGlyph.Eject" Variant="UiButtonVariant.Primary" id="vm-confirm-eject" />
+                    <UiCommandButton Label="Cancel" HideIcon="true" id="vm-cancel-eject" />
+                </div>
+            </section>
+            <section hidden id="vm-reset-panel" aria-label="Confirm reset">
+                <AntiforgeryToken />
+                <div class="commands">
+                    <strong>Reset this VM now?</strong>
+                    <span>Unsaved work will be lost. Files could be damaged.</span>
+                    <UiCommandButton Label="Reset VM" Glyph="UiIconGlyph.Restart" Variant="UiButtonVariant.Danger" id="vm-confirm-reset" />
+                    <UiCommandButton Label="Cancel" HideIcon="true" id="vm-cancel-reset" />
+                </div>
+            </section>
+        </div>
+        <div class="screen" data-vm-console="@Id.ToString("D")"></div>
+        <script type="module" src="@Assets["lib/novnc/viewer.js"]"></script>
+    }
+</main>
+
+@code {
+    [Parameter] public Guid Id { get; set; }
+    [CascadingParameter] private HttpContext Context { get; set; } = default!;
+    private bool available;
+    private string draft = "";
+    private string message = "This connection does not allow access to the guest display.";
+
+    protected override async Task OnParametersSetAsync()
+    {
+        Context.Response.Headers.CacheControl = "no-store";
+        if (!Context.Request.IsHttps)
+        {
+            message = "Open LMS over HTTPS to use the console.";
+            return;
+        }
+        // The static popup does not establish another interactive server circuit.
+        // The socket independently checks the viewer, machine and session lifetime.
+        available = Id != Guid.Empty && !ManagementAccess.ExplicitSession(Context) &&
+            await VirtualOperations.AdministratorAsync(Access, Context.RequestAborted) != null;
+        if (available) message = "Connecting to the guest display…";
+    }
+}

@@ -1,0 +1,14 @@
+[Unit]
+Description=LMS restricted local journal rotation pilot
+
+[Socket]
+ListenStream=/run/lms-journal-rotation.sock
+SocketUser=root
+SocketGroup=lms-journal-operators
+SocketMode=0660
+Accept=yes
+MaxConnections=1
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

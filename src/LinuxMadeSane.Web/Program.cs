@@ -53,6 +53,28 @@ public class Program
 
     public static void Main(string[] args)
     {
+        const string rotateJournal = "--rotate-local-journal";
+        if (args.Any(arg => arg.Equals(rotateJournal, StringComparison.OrdinalIgnoreCase) ||
+                            arg.StartsWith(rotateJournal + "=", StringComparison.OrdinalIgnoreCase)))
+        {
+            if (args is not [rotateJournal])
+            {
+                Console.Error.WriteLine("Usage: LinuxMadeSane.Web --rotate-local-journal");
+                Environment.ExitCode = 2;
+                return;
+            }
+
+            // This console request never starts the application or falls back to sudo.
+            var receipt = LocalJournalRotation.RotateAsync(CancellationToken.None).GetAwaiter().GetResult();
+            Console.WriteLine(JsonSerializer.Serialize(new
+            {
+                operation = "rotate", resource = "local-journal", request = receipt.Request.ToString("N"),
+                state = receipt.Result.ToString().ToLowerInvariant()
+            }));
+            Environment.ExitCode = receipt.Result == LocalJournalRotation.Outcome.Rotated ? 0 : 1;
+            return;
+        }
+
         if (args is [ChromiumPageRenderer.InstallCommand])
         {
             Environment.ExitCode = ChromiumPageRenderer.InstallBrowser();
@@ -78,7 +100,7 @@ public class Program
 
         // Add services to the container.
         builder.Services.AddRazorComponents()
-            .AddInteractiveServerComponents()
+            .AddInteractiveServerComponents(options => BrowserCircuitPolicy.Apply(options, builder.Configuration))
             .AddHubOptions(options =>
             {
                 options.AddFilter<ConnectedUserHubFilter>();
@@ -118,16 +140,28 @@ public class Program
         builder.Services.AddScoped<PortalVulnerabilityClient>();
         builder.Services.AddHttpClient("PortalVulnerabilityScanning",client=>{client.Timeout=TimeSpan.FromSeconds(60);client.MaxResponseContentBufferSize=32*1024*1024;})
             .ConfigurePrimaryHttpMessageHandler(()=>new SocketsHttpHandler{AllowAutoRedirect=false,ConnectTimeout=TimeSpan.FromSeconds(10)});
+        builder.Services.AddSingleton<LinuxMadeSane.Infrastructure.Services.Vulnerabilities.PackageConsumers>();
         builder.Services.AddSingleton<VulnerabilityCoordinator>();
         builder.Services.AddSingleton<LinuxMadeSane.Core.Models.Vulnerabilities.IVulnerabilityScanner>(sp=>sp.GetRequiredService<VulnerabilityCoordinator>());
         builder.Services.AddHostedService(sp=>sp.GetRequiredService<VulnerabilityCoordinator>());
 
         builder.Services.AddScoped<OverviewRefreshPreference>();
+        builder.Services.AddScoped<Microsoft.AspNetCore.Components.Server.Circuits.CircuitHandler>(
+            sp => sp.GetRequiredService<OverviewRefreshPreference>());
+        builder.Services.AddSingleton(sp => new OverviewSampler(
+            sp.GetRequiredService<ILocalSystemMonitorService>(), TimeProvider.System));
         builder.Services.AddScoped<RemoteDesktopMenuNames>();
         builder.Services.AddSingleton<ConnectedUserHubFilter>();
         builder.Services.AddCascadingAuthenticationState();
         builder.Services.AddHttpContextAccessor();
         builder.Services.AddMemoryCache();
+        if (OperatingSystem.IsLinux() && builder.Configuration.GetValue("Memory:CompactWhenQuiet", true))
+        {
+            builder.Services.AddSingleton<CircuitRetirement>();
+            builder.Services.AddSingleton<Microsoft.AspNetCore.Components.Server.Circuits.CircuitHandler>(
+                sp => sp.GetRequiredService<CircuitRetirement>());
+            builder.Services.AddHostedService<IdleHeapMaintenance>();
+        }
         builder.Services.AddScoped<HostAiAvailabilityService>();
         builder.Services.AddScoped<LinuxMadeSane.Infrastructure.Licensing.SqliteLicensingStore>();
         builder.Services.AddScoped<LinuxMadeSane.Web.Services.Licensing.LocalLicensingService>();
@@ -225,8 +259,34 @@ public class Program
         builder.Services.AddScoped<ShareMountsWorkspaceService>();
         builder.Services.AddScoped<ConnectionProfileUserResolver>();
         builder.Services.AddScoped<ISavedCredentialAccessContext, SavedCredentialAccessContext>();
+        builder.Services.AddScoped<Services.Virtualisation.VirtualInventory>();
+        builder.Services.AddScoped<Services.Virtualisation.VirtualOperations>();
+        builder.Services.AddSingleton<Services.Virtualisation.LinuxGuide>();
+        builder.Services.AddSingleton<Services.Virtualisation.OsDiscoveryCache>();
+        builder.Services.AddScoped<Services.Virtualisation.OsDiscovery>();
+        builder.Services.AddScoped<Services.Virtualisation.VirtualSetup>();
+        builder.Services.AddScoped<Services.Virtualisation.GuestLifecycle>();
+        builder.Services.AddScoped<Services.Virtualisation.GuestDevices>();
+        builder.Services.AddScoped<Services.Virtualisation.GuestDisks>();
+        builder.Services.AddScoped<Services.Virtualisation.GuestPci>();
+        builder.Services.AddScoped<Services.Virtualisation.GuestConnections>();
+        builder.Services.AddSingleton<LinuxMadeSane.Application.Interfaces.IEdgeGatewayGuestLease, Services.Virtualisation.EdgeGatewayGuestLease>();
+        builder.Services.AddScoped<Services.Virtualisation.BackupPlanner>();
+        builder.Services.AddScoped<Services.Virtualisation.GuestSnapshots>();
+        builder.Services.AddScoped<Services.Virtualisation.Provisioner>();
+        builder.Services.AddScoped<Services.Virtualisation.NetworkPlanner>();
+        builder.Services.AddSingleton<Services.Virtualisation.VirtualJournal>();
+        builder.Services.AddHostedService<Services.Virtualisation.MediaExpiry>();
+        builder.Services.AddScoped<Services.Virtualisation.VirtualSerialConsole>();
+        builder.Services.AddScoped<Microsoft.AspNetCore.Components.Server.Circuits.CircuitHandler>(
+            sp => sp.GetRequiredService<Services.Virtualisation.VirtualSerialConsole>());
+        builder.Services.AddScoped<HostAdministrationContext>();
+        builder.Services.AddScoped<IHostAdministrationContext>(sp => sp.GetRequiredService<HostAdministrationContext>());
+        builder.Services.AddScoped<Microsoft.AspNetCore.Components.Server.Circuits.CircuitHandler>(
+            sp => sp.GetRequiredService<HostAdministrationContext>());
         builder.Services.AddScoped<IHostAdministratorCredentials, HostAdministratorCredentials>();
         builder.Services.AddSingleton<RemoteLmsTunnelAccessService>();
+        builder.Services.AddScoped<Microsoft.AspNetCore.Components.Server.Circuits.CircuitHandler, PortalOperationCircuit>();
         builder.Services.AddSingleton<PairedMachineAccess>();
         builder.Services.AddSingleton<DirectLmsChallenges>();
         builder.Services.AddSingleton<ManagementCheckLimits>();
@@ -296,7 +356,8 @@ public class Program
         builder.Services.AddSingleton<FleetPortalRegistrationService>();
         builder.Services.Configure<ApplicationUpdateOptions>(builder.Configuration.GetSection("ApplicationUpdates"));
         builder.Services.AddHttpClient("ApplicationUpdates", client =>
-            client.Timeout = TimeSpan.FromSeconds(30));
+            client.Timeout = TimeSpan.FromSeconds(30))
+            .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false, PooledConnectionLifetime = TimeSpan.FromMinutes(5) });
         builder.Services.AddSingleton(provider =>
             new ApplicationUpdateService(
                 provider.GetRequiredService<IHttpClientFactory>().CreateClient("ApplicationUpdates"),
@@ -368,6 +429,7 @@ public class Program
         });
         app.UseLmsInterfaceAccess();
         app.UseForwardedHeaders();
+        app.Use(PortalOperationCircuit.RestrictRequestAsync);
         app.Use(Endpoints.BrowserAccessAsync);
         app.Use(WorkspaceEndpoints.IsolateAsync);
         app.Use(SftpApiAccess.AuthenticateAsync);
@@ -458,7 +520,8 @@ public class Program
                 var recoveryService = context.RequestServices.GetRequiredService<LocalAccessRecoveryService>();
                 if (await context.RequestServices.GetRequiredService<InstallationAdministrator>().LoginFormStateAsync(context.RequestAborted) == null &&
                     !await recoveryService.HasActiveTemporarySetupAsync(context.RequestAborted) &&
-                    !await context.RequestServices.GetRequiredService<InitialSetupAccessService>().CanConfigureAsync(context))
+                    !await context.RequestServices.GetRequiredService<InitialSetupAccessService>().CanConfigureAsync(context) &&
+                    !await context.RequestServices.GetRequiredService<InitialSetupAccessService>().CanShowMigrationAsync(context))
                 {
                     context.Response.StatusCode = StatusCodes.Status404NotFound;
                     return;
@@ -477,14 +540,14 @@ public class Program
             }
             if ((context.Request.Path.Value?.Equals("/login", StringComparison.OrdinalIgnoreCase) == true ||
                  context.Request.Path.Value?.Equals("/LMSMFALogin", StringComparison.OrdinalIgnoreCase) == true) &&
-                !await context.RequestServices.GetRequiredService<InitialSetupAccessService>().HasUsableLoginAsync(context.RequestAborted) &&
+                !await context.RequestServices.GetRequiredService<InitialSetupAccessService>().HasSignInMethodAsync(context.RequestAborted) &&
                 await context.RequestServices.GetRequiredService<InstallationAdministrator>().StatusAsync(context.RequestAborted) == null)
             {
                 context.Response.Redirect("/setup");
                 return;
             }
 
-            if (IsAlwaysAnonymousAllowedPath(context.Request.Path))
+            if (AllowsAnonymousEntry(context.Request.Path))
             {
                 await next();
                 return;
@@ -510,7 +573,9 @@ public class Program
                 await HasTemporaryRecoveryAccessAsync(context))
             {
                 var setupAccess = context.RequestServices.GetRequiredService<InitialSetupAccessService>();
+                var consoleSession = context.Items[typeof(ConsoleSetupGrant)] as string;
                 if (!context.User.HasClaim(c => c.Type == InstallationAdministrator.SessionClaim) &&
+                    !(consoleSession != null && context.Request.Path == "/shares/identities") &&
                     !await setupAccess.HasUsableLoginAsync(context.RequestAborted) &&
                     !IsSetupPath(context.Request.Path) && !IsInitialSetupPath(context.Request.Path) &&
                     !context.Request.Path.StartsWithSegments("/auth/initial-setup") &&
@@ -520,13 +585,21 @@ public class Program
                     return;
                 }
 
-                // A fresh installation stays in setup until verified MFA or an
-                // explicit network authentication change provides permanent access.
+                context.Items[typeof(ManagementGrant)] = context.User.HasClaim(c => c.Type == InstallationAdministrator.SessionClaim)
+                    ? ManagementGrant.Installation : ManagementGrant.Recovery;
                 context.Items["LmsTrustedNetworkAccess"] = new TrustedNetworkAccessResult(
                     context.Connection.RemoteIpAddress?.ToString() ?? "unknown",
                     context.Request.Host.Host, true, context.User.HasClaim(c => c.Type == InstallationAdministrator.SessionClaim) ? InstallationAdministrator.Name : "Temporary setup code", true,
                     false, true, true, false);
-                await next();
+                if (consoleSession == null)
+                {
+                    await next();
+                    return;
+                }
+                var connections = context.RequestServices.GetRequiredService<InstallationSessionConnections>();
+                connections.TrackRecovery(context, consoleSession);
+                try { await next(); }
+                finally { connections.Remove(context); }
                 return;
             }
 
@@ -535,6 +608,7 @@ public class Program
             if (IsOriginalLoopbackRequest(context) && context.User.Identity?.IsAuthenticated != true &&
                 context.RequestServices.GetRequiredService<PairedMachineAccess>().Read(context) is { } machine)
             {
+                context.Items[typeof(ManagementGrant)] = ManagementGrant.PairedMachine;
                 context.Items["LmsTrustedNetworkAccess"] = new TrustedNetworkAccessResult(
                     context.Connection.RemoteIpAddress?.ToString() ?? "unknown", machine.Host,
                     true, "Paired LMS machine", true, false, true, true, false);
@@ -543,10 +617,10 @@ public class Program
             }
 
             var remoteTunnelAccessService = context.RequestServices.GetRequiredService<RemoteLmsTunnelAccessService>();
-            if (remoteTunnelAccessService.IsAuthorized(
-                    context.Connection.RemoteIpAddress,
-                    context.Request.Cookies[RemoteLmsTunnelAccessService.CookieName]))
+            if (remoteTunnelAccessService.TryAuthorizeRequest(context, out var tunnelRegistration))
             {
+                using var requestLifetime = tunnelRegistration;
+                context.Items[typeof(ManagementGrant)] = ManagementGrant.Tunnel;
                 context.Items["LmsTrustedNetworkAccess"] = new TrustedNetworkAccessResult(
                     context.Connection.RemoteIpAddress?.ToString() ?? "unknown",
                     context.Request.Host.Host,
@@ -572,14 +646,9 @@ public class Program
             accessResult = await TryEvaluateNoAccessCloudflareLocalExposureAsync(
                 context,
                 trustedNetworkAccessService) ?? accessResult;
+            accessResult = ManagementAccess.ForManagement(accessResult, context);
             context.Items["LmsTrustedNetworkAccess"] = accessResult;
-            if (accessResult is { IsTrusted: true, IsAllowed: true, RequiresAuthentication: false } &&
-                context.User.Identity?.IsAuthenticated != true && context.Request.IsHttps &&
-                context.Request.Headers.Origin.ToString() == $"https://{context.Request.Host}")
-                context.Items[typeof(PairedMachineAccess)] = true;
-
-            if (accessResult.IsTrusted ||
-                (accessResult.RequiresAuthentication && context.User.Identity?.IsAuthenticated == true))
+            if (ManagementAccess.Admit(accessResult, context))
             {
                 await next();
                 return;
@@ -602,10 +671,17 @@ public class Program
                 return;
             }
 
-            if (accessResult.RequiresAuthentication &&
-                !await context.RequestServices.GetRequiredService<InitialSetupAccessService>().HasUsableLoginAsync(context.RequestAborted) &&
-                !IsSetupPath(context.Request.Path) && !IsInitialSetupPath(context.Request.Path) &&
-                !context.Request.Path.StartsWithSegments("/auth/initial-setup"))
+            // A server circuit can invoke management services. Never admit an unauthorised
+            // circuit or redirect a negotiation, upgrade or API call to an HTML page.
+            if (accessResult.IsAllowed && ManagementAccess.RequiresStatusCode(context.Request))
+            {
+                context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                return;
+            }
+
+            if (accessResult.RequiresAuthentication && HttpMethods.IsGet(context.Request.Method) &&
+                !IsAuthenticationEntryPath(context.Request.Path) &&
+                !await context.RequestServices.GetRequiredService<InitialSetupAccessService>().HasSignInMethodAsync(context.RequestAborted))
             {
                 context.Response.Redirect("/setup");
                 return;
@@ -637,7 +713,7 @@ public class Program
 
             // Recovery does not permanently bypass interface policy. If access is
             // still protected when the recovery session ends, return to its code entry.
-            // Trusted/direct access and signed-in sessions were already admitted above.
+            // Validated sessions were already admitted above.
             if ((HttpMethods.IsGet(context.Request.Method) || HttpMethods.IsHead(context.Request.Method)) &&
                 await context.RequestServices.GetRequiredService<LocalAccessRecoveryService>()
                     .HasActiveTemporarySetupAsync(context.RequestAborted))
@@ -701,7 +777,7 @@ public class Program
                 accessResult = await TryEvaluateNoAccessCloudflareLocalExposureAsync(
                     context,
                     trustedNetworkAccessService) ?? accessResult;
-                requiresAuthentication = accessResult.RequiresAuthentication;
+                requiresAuthentication = ManagementAccess.ForManagement(accessResult, context).RequiresAuthentication;
             }
 
             return Results.Json(new
@@ -721,8 +797,13 @@ public class Program
             status = "ok",
             product = "linux-made-sane",
             name = "Linux Made Sane",
+            // Older clients fall back to an SSH installer if the protocol is missing.
             supportsManagedUpdates = true,
+            signedCeUpdates = true,
+            allowsManagedInstallation = updates.AllowsManagedInstallation,
             version = ResolveProductVersion(),
+            buildType = updates.GetStatus().BuildType,
+            buildId = CeFeedback.BuildId,
             releaseChannel = updates.GetStatus().Channel
         }));
         app.MapGet("/on-demand-apps/open", (
@@ -1310,15 +1391,9 @@ public class Program
             try { await relays.EnsurePortalBrowserNamespaceAsync(context.RequestAborted); return Results.Ok(new { ready = true }); }
             catch (InvalidOperationException e) { return Results.Problem(e.Message, statusCode: 409); }
         }).DisableAntiforgery();
-        app.MapPost("/internal/lms-tunnel/portal-session", (HttpContext context, RemoteLmsTunnelAccessService tunnelAccessService, RemoteLmsPortalSessionRequest request) =>
-        {
-            if (!IsLoopbackRequest(context.Connection.RemoteIpAddress) || !IsLoopbackRequestHost(context.Request.Host)) return Results.NotFound();
-            if (string.IsNullOrWhiteSpace(request.UserEmail) || request.UserEmail.Length > 254 ||
-                !System.Net.Mail.MailAddress.TryCreate(request.UserEmail, out _)) return Results.BadRequest();
-            context.Response.Headers.CacheControl = "no-store";
-            var session = tunnelAccessService.IssuePortalSession(request.UserEmail);
-            return Results.Json(new { session.SessionToken, session.ExpiresAtUtc });
-        }).DisableAntiforgery();
+        app.MapPost("/internal/lms-tunnel/portal-session", OpenPortalBrowserSessionAsync).DisableAntiforgery();
+        app.MapGet(PortalBrowserReview.Page, PortalBrowserReview.Show).RequireAuthorization();
+        app.MapPost(PortalBrowserReview.Page, PortalBrowserReview.DecideAsync).RequireAuthorization();
         app.MapPost("/internal/lms-tunnel/portal-registration",async(HttpContext context, RemoteLmsTunnelAccessService access,
             PortalAddonBootstrapService registration, ApplicationUpdateService updates)=>
         {
@@ -1331,7 +1406,7 @@ public class Program
             if(!request.Code.StartsWith("PORTAL-",StringComparison.Ordinal) || request.Code.Length!=71) return Results.BadRequest();
             try
             {
-                await registration.ActivateAsync(request.Code,updates.GetStatus().Channel,token:context.RequestAborted,beforeRestart:async()=>
+                await registration.ActivateAsync(request.Code,updates.ConnectorChannel,token:context.RequestAborted,beforeRestart:async()=>
                 {
                     var saved=await registration.StatusAsync(CancellationToken.None);
                     await context.Response.WriteAsJsonAsync(new RemotePortalRegistrationStatus(current.LocalInstanceId,saved!.PortalOrganizationId,saved.PortalInstanceId,true,"Registered. LMS is restarting to connect to Portal."));
@@ -1373,6 +1448,7 @@ public class Program
             var request = await context.Request.ReadFromJsonAsync<RemoteLmsUpdateRequest>(cancellationToken: context.RequestAborted);
             if (request is null || !tunnelAccessService.AuthorizeUpdate(context.Connection.RemoteIpAddress, context.Request.Host.Host, request.Token))
                 return Results.Unauthorized();
+            if (!updates.AllowsManagedInstallation) return Results.StatusCode(StatusCodes.Status403Forbidden);
             // No caller-supplied command, account or channel: the remote LMS owns
             // its updater and preserves its own selected release channel.
             return Results.Json(await updates.InstallLatestAsync(context.RequestAborted));
@@ -1440,7 +1516,8 @@ public class Program
                         context.Request.Headers["X-Forwarded-Uri"].ToString(), context.Request.Host.Host),
                     workspaceIdentity.Resource, workspaceIdentity.Email,
                     IsOriginalLoopbackRequest(context) && context.User.Identity?.IsAuthenticated != true
-                        ? context.RequestServices.GetRequiredService<PairedMachineAccess>().Read(context)?.RouteId : null),
+                        ? context.RequestServices.GetRequiredService<PairedMachineAccess>().Read(context)?.RouteId : null,
+                    GuestRoute: context.Request.Headers["X-LMS-Guest-Route"].FirstOrDefault()),
                 context.RequestAborted);
 
             context.Response.StatusCode = result.StatusCode;
@@ -1529,17 +1606,6 @@ public class Program
 
             return Results.Redirect(target);
         });
-        app.MapPost("/auth/setup/network-access", async (HttpContext context,
-            InitialSetupAccessService setupAccess, ISecuritySettingsService settings, TemporarySetupAuthorizationService setupAuthorization) =>
-        {
-            if (!await setupAccess.CanConfigureAsync(context)) return Results.Unauthorized();
-            if (!await ValidateInitialSetupAntiforgeryAsync(context)) return Results.BadRequest("Reload setup and try again.");
-            var network = await setupAccess.GetCurrentLocalNetworkAsync(context);
-            if (network is null) return Results.BadRequest("This connection has no eligible local network. Set up MFA instead.");
-            await settings.SetTrustedNetworkAuthenticationEnabledAsync(network.Id, false, context.RequestAborted);
-            setupAuthorization.Clear(context.Response);
-            return Results.Redirect("/setup?networkAccess=enabled");
-        }).DisableAntiforgery().RequireRateLimiting("lms-auth-verify");
         app.MapPost("/auth/initial-setup/start", async (
             HttpContext context,
             ISecuritySettingsService securitySettingsService,
@@ -2188,11 +2254,10 @@ public class Program
                     var request = await context.Request.ReadFromJsonAsync<PasskeyEnrollmentOptionsRequest>(
                         cancellationToken: context.RequestAborted) ?? new PasskeyEnrollmentOptionsRequest(null, null);
                     var localAdministrator = IsTrustedLocalAdministrator(context);
-                    var currentUserId = TryResolveAuthenticatedUserId(context.User);
                     PasskeyOptionsResult result;
                     if (request.TargetUserId is { } targetUserId)
                     {
-                        if (!localAdministrator && currentUserId != targetUserId)
+                        if (!ManagementAccess.CanEnrolPasskey(context, targetUserId))
                         {
                             result = PasskeyOptionsResult.Fail("You can only add a passkey to your own LMS account.");
                         }
@@ -2601,6 +2666,7 @@ public class Program
         app.MapStorageApi();
         app.MapWorkspace();
         app.MapRemoteDesktop();
+        Services.Virtualisation.VirtualGraphicsConsole.MapVirtualGraphicsConsole(app);
         app.MapApplicationWorkspace();
         app.MapPortalDirectDns();
         app.MapLicensing();
@@ -2624,7 +2690,9 @@ public class Program
             return;
         }
 
-        app.AddLocalAiServiceAddressesAsync().GetAwaiter().GetResult();
+        // A disposable login test must bind only its loopback HTTP address.
+        if (!builder.Configuration.GetValue<bool>("LocalAi:DisablePeerListeners"))
+            app.AddLocalAiServiceAddressesAsync().GetAwaiter().GetResult();
         app.Run();
     }
 
@@ -2842,7 +2910,7 @@ public class Program
 
         Console.WriteLine("Linux Made Sane console access has been restored for localhost.");
         Console.WriteLine($"Updated security rules in: {dbContext.Database.GetDbConnection().DataSource}");
-        Console.WriteLine("Open http://127.0.0.1:5080 on the server console, or use SSH port forwarding, then fix the LMS Accounts rules.");
+        Console.WriteLine("Sign in on the server console or through SSH port forwarding. If necessary, run the installation administrator console-setup command and open /setup.");
     }
 
     internal static bool IsWorkspaceNavigation(HttpRequest request) =>
@@ -2852,11 +2920,13 @@ public class Program
         path.StartsWithSegments("/remote-desktop") ||
         path.StartsWithSegments(LinuxMadeSane.NativeWorkspace.Wire.Root);
 
+    // Viewers and circuits need CE session checks even for scripts and styles.
+    internal static bool AllowsAnonymousEntry(PathString path) =>
+        !IsDesktopViewerPath(path) && !path.StartsWithSegments("/_blazor") &&
+        IsAlwaysAnonymousAllowedPath(path);
+
     private static bool IsAlwaysAnonymousAllowedPath(PathString path)
     {
-        // Both viewers need CE trust evaluation even for scripts and styles.
-        if (IsDesktopViewerPath(path)) return false;
-
         if (!path.HasValue)
         {
             return true;
@@ -2889,6 +2959,8 @@ public class Program
             return true;
         }
 
+        // API resources can have file names. An extension alone is not a public route.
+        if (path.StartsWithSegments("/api")) return false;
         var value = path.Value ?? string.Empty;
         return value.Equals("/favicon.png", StringComparison.OrdinalIgnoreCase) ||
                value.Equals("/app.css", StringComparison.OrdinalIgnoreCase) ||
@@ -3201,15 +3273,7 @@ public class Program
         remoteIpAddress is not null && IPAddress.IsLoopback(remoteIpAddress);
 
     private static bool IsTrustedLocalAdministrator(HttpContext context) =>
-        context.User.Identity?.IsAuthenticated != true &&
-        context.Items.TryGetValue("LmsTrustedNetworkAccess", out var value) &&
-        value is TrustedNetworkAccessResult { IsTrusted: true };
-
-    private static Guid? TryResolveAuthenticatedUserId(ClaimsPrincipal principal)
-    {
-        var value = principal.FindFirstValue(ClaimTypes.NameIdentifier);
-        return Guid.TryParse(value, out var userId) ? userId : null;
-    }
+        ManagementAccess.ConsoleRecovery(context);
 
     private static bool TokenMatches(string configuredToken, string suppliedToken)
     {
@@ -3315,6 +3379,20 @@ public class Program
                     workspace.ProposedFix.Title,
                     workspace.ProposedFix.Description),
             workspace.SessionApprovalGranted);
+    }
+
+    internal static async Task<IResult> OpenPortalBrowserSessionAsync(HttpContext context, RemoteLmsTunnelAccessService access,
+        RemoteLmsPortalSessionRequest request)
+    {
+        if (!IsOriginalLoopbackRequest(context) || !IsOriginalLoopbackRequestHost(context) ||
+            !IsLoopbackRequest(context.Connection.RemoteIpAddress) || !IsLoopbackRequestHost(context.Request.Host))
+            return Results.NotFound();
+        if (string.IsNullOrWhiteSpace(request.UserEmail) || request.UserEmail.Length > 254 ||
+            !System.Net.Mail.MailAddress.TryCreate(request.UserEmail, out _)) return Results.BadRequest();
+        context.Response.Headers.CacheControl = "no-store";
+        var outcome = await access.OpenPortalBrowserAsync(context, request);
+        if (outcome.Session is not { } session) return Results.StatusCode(outcome.Status);
+        return Results.Json(new { session.SessionToken, session.ExpiresAtUtc });
     }
 
     private static bool IsOriginalLoopbackRequest(HttpContext context) =>

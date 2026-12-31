@@ -21,7 +21,7 @@ public sealed class PortalAddonUpdateService(IServiceScopeFactory scopes,Applica
             // downloads only a newer connector, and uses its normal atomic install.
             // A successful install restarts LMS once. The version marker prevents
             // another install/restart on the following startup.
-            var message=await addons.UpdateAsync(updates.GetStatus().Channel,token:stoppingToken,onlyIfNewer:true);
+            var message=await addons.UpdateAsync(updates.ConnectorChannel,token:stoppingToken,onlyIfNewer:true);
             logger.LogInformation("Portal connector startup check: {Message}",message);
         }
         catch(OperationCanceledException)when(stoppingToken.IsCancellationRequested){}

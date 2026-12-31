@@ -10,4 +10,9 @@ public sealed record AiProviderTurnRequest(
     IReadOnlyList<AiProviderInputItem> InputItems,
     IReadOnlyList<AiToolDefinition> AvailableTools,
     bool StreamingEnabled,
-    bool InternetResearchAllowed);
+    bool InternetResearchAllowed)
+{
+    // Explicit, stateless web-only requests. Normal chat keeps its existing tool policy.
+    public IReadOnlyList<string>? LiveSearchDomains { get; init; }
+    public string? LiveSearchJsonSchema { get; init; }
+}

@@ -69,6 +69,9 @@ public interface ILocalFileBrowsingService
         string path,
         CancellationToken cancellationToken = default);
 
+    Task DeleteListedItemAsync(string workingDirectory, SftpItem expected, CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException("This local adapter cannot verify a listed delete.");
+
     Task DeleteAsync(
         string workingDirectory,
         string path,

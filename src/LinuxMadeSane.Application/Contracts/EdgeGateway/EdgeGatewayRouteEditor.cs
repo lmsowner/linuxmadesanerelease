@@ -9,6 +9,7 @@ namespace LinuxMadeSane.Application.Contracts.EdgeGateway;
 public sealed class EdgeGatewayRouteEditor
 {
     public Guid? Id { get; set; }
+    public Guid? VirtualMachineId { get; set; }
     public bool Enabled { get; set; } = true;
 
     [Required]

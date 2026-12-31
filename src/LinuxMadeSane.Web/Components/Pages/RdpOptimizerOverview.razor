@@ -303,6 +303,7 @@
     private PendingDesktopFix? pendingDesktopFix;
     private CancellationTokenSource? desktopHelperAutoRefreshCancellation;
     private bool isPageDisposed;
+    private readonly CancellationTokenSource pageLifetime = new();
     private ElementReference desktopChatMessageListElement;
     private int lastDesktopChatMessageCount = -1;
     private Guid? lastDesktopChatScrollSessionId;
@@ -340,18 +341,26 @@
 
     private async Task LoadAsync()
     {
-        var workspaceTask = RdpOptimizationService.GetWorkspaceAsync();
-        var desktopHelperSetupTask = DesktopHelperSetupService.GetStatusAsync();
-        var graphicalDesktopStatusTask = DesktopHelperSetupService.GetGraphicalDesktopStatusAsync();
-        viewModel = await workspaceTask;
-        desktopHelperSetup = await desktopHelperSetupTask;
-        graphicalDesktopStatus = await graphicalDesktopStatusTask;
-        desktopHelperEnabledEditor = desktopHelperSetup.IsEnabled;
-        editor = viewModel.Editor;
-        activeDesktopAssistantTab = HasDesktopHelperSession ? "assistant" : "setup";
-        await EnsureDesktopProviderContextAsync();
-        await LoadDesktopAssistantChatAsync();
-        UpdateDesktopHelperAutoRefreshLoop();
+        if (isPageDisposed) return;
+        var token = pageLifetime.Token;
+        try
+        {
+            var workspaceTask = RdpOptimizationService.GetWorkspaceAsync(token);
+            var desktopHelperSetupTask = DesktopHelperSetupService.GetStatusAsync(token);
+            var graphicalDesktopStatusTask = DesktopHelperSetupService.GetGraphicalDesktopStatusAsync(token);
+            await Task.WhenAll(workspaceTask, desktopHelperSetupTask, graphicalDesktopStatusTask);
+            if (isPageDisposed) return;
+            viewModel = await workspaceTask;
+            desktopHelperSetup = await desktopHelperSetupTask;
+            graphicalDesktopStatus = await graphicalDesktopStatusTask;
+            desktopHelperEnabledEditor = desktopHelperSetup.IsEnabled;
+            editor = viewModel.Editor;
+            activeDesktopAssistantTab = HasDesktopHelperSession ? "assistant" : "setup";
+            await EnsureDesktopProviderContextAsync();
+            await LoadDesktopAssistantChatAsync();
+            UpdateDesktopHelperAutoRefreshLoop();
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
     }
 
     private void SelectMode(RdpOptimizationProfile profile)
@@ -415,14 +424,15 @@
 
     private async Task LoadDesktopAssistantChatAsync()
     {
-        if (viewModel is null)
+        if (isPageDisposed || viewModel is null)
         {
             return;
         }
 
         desktopChatWorkspace = await DesktopAssistantChatService.GetWorkspaceAsync(
             activeDesktopChatSessionId,
-            viewModel.Inspection.DesktopSessionBroker);
+            viewModel.Inspection.DesktopSessionBroker, pageLifetime.Token);
+        if (isPageDisposed) return;
         activeDesktopChatSessionId = desktopChatWorkspace.ActiveSessionId;
         SyncDesktopProviderSelectionFromWorkspace();
         RequestDesktopChatScrollToBottom();
@@ -759,7 +769,7 @@ Use the helper diagnostics and desktop evidence, investigate with the command wo
 
     private async Task EnsureDesktopProviderContextAsync()
     {
-        if (desktopAiProviderContext is not null || isDesktopProviderContextLoading)
+        if (isPageDisposed || desktopAiProviderContext is not null || isDesktopProviderContextLoading)
         {
             return;
         }
@@ -767,7 +777,7 @@ Use the helper diagnostics and desktop evidence, investigate with the command wo
         isDesktopProviderContextLoading = true;
         try
         {
-            desktopAiProviderContext = await ThreadService.GetEditorAsync();
+            desktopAiProviderContext = await ThreadService.GetEditorAsync(cancellationToken: pageLifetime.Token);
             SyncDesktopProviderSelection();
         }
         catch (Exception ex)
@@ -1229,7 +1239,10 @@ Use the helper diagnostics and desktop evidence, investigate with the command wo
 
     public ValueTask DisposeAsync()
     {
+        if (isPageDisposed) return ValueTask.CompletedTask;
         isPageDisposed = true;
+        pageLifetime.Cancel();
+        pageLifetime.Dispose();
         desktopHelperAutoRefreshCancellation?.Cancel();
         desktopHelperAutoRefreshCancellation?.Dispose();
         desktopHelperAutoRefreshCancellation = null;

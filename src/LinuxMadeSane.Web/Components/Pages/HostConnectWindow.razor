@@ -4,7 +4,6 @@
 @layout PopupLayout
 @using LinuxMadeSane.Core.Abstractions
 @inject IManagedHostStore Hosts
-@inject ISavedCredentialAccessContext Access
 
 <PageTitle>Connect to LMS | Linux Made Sane</PageTitle>
 <main class="connect-shell">
@@ -62,17 +61,14 @@
                 </div>
                 <div class="pair-actions">
                     <UiCommandButton Label="Pair and connect" Glyph="UiIconGlyph.Key" Variant="UiButtonVariant.Primary" data-save-pair="true" />
-                    <UiCommandButton Label="Load LMS accounts" Glyph="UiIconGlyph.Connect" Variant="UiButtonVariant.Primary" data-use-login="true" />
-                    <UiCommandButton Label="Change SSH login" Glyph="UiIconGlyph.Key" data-change-login="true" />
                     <UiCommandButton Label="Open relay" Glyph="UiIconGlyph.Connect" data-pair-relay="true" />
+                    <UiCommandButton Label="Continue pairing" Glyph="UiIconGlyph.Key" data-use-login="true" />
+                    <UiCommandButton Label="Change SSH login" Glyph="UiIconGlyph.Key" data-change-login="true" />
                     <UiCommandButton Label="Check again" Glyph="UiIconGlyph.Refresh" data-check="true" />
                     <UiCommandButton Label="Back" HideIcon="true" data-back="true" />
                 </div>
             </div>
             <div class="connect-actions" data-local-actions hidden>
-                <UiCommandButton Label="@($"Sign in on {Context.Request.Host.Host}")" Glyph="UiIconGlyph.Key"
-                                 Variant="UiButtonVariant.Primary" data-local-signin="true" data-enhance-nav="false"
-                                 Href="@($"/login?returnUrl={Uri.EscapeDataString(ReturnPath)}")" />
                 <UiCommandButton Label="@($"Open {name} directly")" Glyph="UiIconGlyph.Connect" data-local-open="true" />
                 <UiCommandButton Label="Retry connection" Glyph="UiIconGlyph.Refresh" data-local-retry="true" />
             </div>
@@ -98,7 +94,7 @@
         Context.Response.Headers.CacheControl = "no-store";
         Context.Response.Headers["Referrer-Policy"] = "strict-origin";
         var token = Context.RequestAborted;
-        if (await Access.GetAuthenticatedUserIdAsync(token) is not null &&
+        if (HostBrowserConnect.CanLaunch(Context) &&
             await Hosts.GetAsync(HostId, token) is { Kind: ManagedHostKind.LmsHost } host)
             name = host.Name;
     }

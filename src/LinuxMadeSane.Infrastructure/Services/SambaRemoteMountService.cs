@@ -289,6 +289,13 @@ internal sealed class SambaRemoteMountService(
             throw new InvalidOperationException($"A permanent LMS mount already manages `{localMountPath}`.");
         }
 
+        if (keepSavedPassword && string.IsNullOrWhiteSpace(request.Password) &&
+            (!string.Equals(entity.RemoteHost, remoteHost, StringComparison.OrdinalIgnoreCase) ||
+             NullIfWhiteSpace(entity.RemoteAddress) != NullIfWhiteSpace(request.RemoteAddress) ||
+             NullIfWhiteSpace(entity.UserName) != NullIfWhiteSpace(request.UserName) ||
+             NullIfWhiteSpace(entity.Domain) != NullIfWhiteSpace(request.Domain)))
+            throw new InvalidOperationException("Choose credentials for the new server or user.");
+
         var credentialFileSnapshot = await CaptureCredentialFileSnapshotAsync(entity.CredentialFilePath, cancellationToken);
         var existingCredentials = await ReadCredentialFileAsync(entity.CredentialFilePath, cancellationToken);
         var password = !string.IsNullOrWhiteSpace(request.Password)
@@ -431,8 +438,9 @@ internal sealed class SambaRemoteMountService(
 
         var remoteUncPath = BuildRemoteUncPath(entity.RemoteHost, entity.ShareName, entity.RemotePath);
         var currentMounts = await ReadCurrentMountsAsync(cancellationToken);
-        var currentMount = currentMounts.FirstOrDefault(mount =>
-            mount.LocalMountPath.Equals(entity.LocalMountPath, StringComparison.Ordinal));
+        // systemd keeps an autofs placeholder even when CIFS is disconnected.
+        var atPath = currentMounts.Where(mount => mount.LocalMountPath.Equals(entity.LocalMountPath, StringComparison.Ordinal)).ToArray();
+        var currentMount = atPath.LastOrDefault(mount => mount is not { FileSystemType: "autofs", SourcePath: "systemd-1" });
         if (currentMount is not null && !currentMount.SourcePath.Equals(remoteUncPath, StringComparison.Ordinal))
             throw new InvalidOperationException($"{entity.LocalMountPath} is mounted from {currentMount.SourcePath}, but the saved folder is {remoteUncPath}. Edit the mount to apply the saved folder, or unmount it before reconnecting.");
         if (currentMount is not null)
@@ -445,19 +453,32 @@ internal sealed class SambaRemoteMountService(
                 $"{remoteUncPath} is already mounted.");
         }
 
-        await RunRequiredCommandAsync(
-            "mkdir",
-            ["-p", entity.LocalMountPath],
-            $"Create LMS mount path {entity.LocalMountPath}",
-            requiresSudo: true,
-            cancellationToken);
+        if (!string.IsNullOrWhiteSpace(entity.CredentialFilePath) && !File.Exists(entity.CredentialFilePath))
+            throw new InvalidOperationException("This mount's saved credentials file is missing. Edit the mount and save its credentials again before reconnecting.");
+        var hasCredentials = !string.IsNullOrWhiteSpace(entity.CredentialFilePath) && File.Exists(entity.CredentialFilePath);
+        if (atPath.Length == 0)
+        {
+            await RunRequiredCommandAsync(
+                "mkdir",
+                ["-p", entity.LocalMountPath],
+                $"Create LMS mount path {entity.LocalMountPath}",
+                requiresSudo: true,
+                cancellationToken);
+        }
+        else
+        {
+            // Let systemd mount its own entry. Never layer a second mount over it.
+            await RunRequiredCommandAsync("stat", [entity.LocalMountPath + "/."],
+                "Open the automatic mount", requiresSudo: true, cancellationToken);
+            var active = await ReadCurrentMountsAsync(cancellationToken);
+            if (!active.Any(m => m.LocalMountPath == entity.LocalMountPath && m.SourcePath == remoteUncPath && m.FileSystemType is "cifs" or "smb3"))
+                throw new InvalidOperationException("The automatic mount did not connect the saved folder.");
+            return new RemoteShareMountResult(id, remoteUncPath, entity.LocalMountPath, Persisted: true, $"Reconnected {remoteUncPath}.");
+        }
 
         var request = new RemoteShareMountRequest(entity.RemoteHost, entity.RemoteAddress, entity.ShareName,
             entity.LocalMountPath, entity.UserName, null, entity.Domain, true,
             entity.LocalOwner, entity.FileMode, entity.DirectoryMode, entity.RemotePath);
-        if (!string.IsNullOrWhiteSpace(entity.UserName) && !string.IsNullOrWhiteSpace(entity.CredentialFilePath) && !File.Exists(entity.CredentialFilePath))
-            throw new InvalidOperationException("This mount's saved credentials file is missing. Edit the mount and save its credentials again before reconnecting.");
-        var hasCredentials = !string.IsNullOrWhiteSpace(entity.CredentialFilePath) && File.Exists(entity.CredentialFilePath);
         var options = BuildPersistentMountOptions(hasCredentials, entity.CredentialFilePath, request);
         // Upgrade old share-root fstab entries when explicitly reconnecting the saved folder.
         await WriteOrUpdateFstabAsync(id, remoteUncPath, entity.LocalMountPath, options, cancellationToken);

@@ -2,6 +2,8 @@
    Applicable licence and release scope: see LICENSE.md for details. *@
 
 @using System.Text
+@using LinuxMadeSane.Web.Services
+@inject LinuxMadeSane.Core.Abstractions.ILinuxCommandRunner Commands
 @using LinuxMadeSane.Application.Contracts.Caddy
 @using LinuxMadeSane.Application.Contracts.EdgeGateway
 @using LinuxMadeSane.Application.Interfaces
@@ -9,6 +11,7 @@
 @using LinuxMadeSane.Core.Models.Ai
 @using LinuxMadeSane.Core.Models.Caddy
 @using LinuxMadeSane.Core.Models.RdpOptimizer
+@inject LinuxMadeSane.Core.Abstractions.IHostAdministrationContext Administration
 @inject ICaddyIntegrationService CaddyIntegrationService
 @inject EdgeGatewayOptions EdgeGatewayOptions
 
@@ -33,7 +36,8 @@ else if (!isLoaded || dashboard is null)
 else
 {
     <div class="caddy-workspace-shell">
-        <ServiceWatchdogControls UnitName="caddy.service" />
+        <ServiceWatchdogControls UnitName="caddy.service" CanAdminister="@(canAdminister && dashboard.IsInstalled && !IsBusy)"
+            Saved="RefreshCaddyStateAsync" />
         @if (!string.IsNullOrWhiteSpace(statusMessage))
         {
             <p class="callout @(statusIsError ? "error" : "success")">@statusMessage</p>
@@ -148,12 +152,56 @@ else
             <p class="callout warning">The LMS import line is missing from the main Caddyfile. Reloading or saving a route will rewrite the managed import.</p>
         }
 
+        @if (dashboard.IsInstalled)
+        {
+            <section class="surface-card caddy-routes-card" aria-label="Caddy listeners">
+                <div class="table-header">
+                    <div>
+                        <h3>Where Caddy is listening</h3>
+                        <span class="meta-text">Checked @listeners.Checked.ToString("HH:mm:ss") UTC · Includes services outside these routes. Firewall and VPN rules still apply.</span>
+                    </div>
+                    <UiCommandButton Label="Refresh listeners" Glyph="UiIconGlyph.Refresh" Variant="UiButtonVariant.Ghost"
+                                     Disabled="@(readingListeners || IsBusy)" OnClick="RefreshListenersAsync" />
+                </div>
+                @if (listeners.Sockets == null)
+                {
+                    <span class="meta-text">Couldn’t verify Caddy’s open ports. The routes below show saved settings.</span>
+                }
+                else if (listeners.Sockets.Count == 0)
+                {
+                    <span class="meta-text">No ports identified as belonging to Caddy.</span>
+                }
+                else
+                {
+                    @foreach (var socket in listeners.Sockets)
+                    {
+                        <div class="caddy-binding">
+                            <strong>@listeners.Network(socket.Address)</strong>
+                            <span>@socket.Endpoint · @socket.Protocol</span>
+                            <span class="meta-text">@SocketRoute(socket)</span>
+                        </div>
+                    }
+                    @if (listeners.Sockets.Any(s => CaddyListeners.Any(s.Address)))
+                    {
+                        <details class="meta-text">
+                            <summary>Which addresses can “All interfaces” include?</summary>
+                            @foreach (var nic in listeners.Interfaces)
+                            {
+                                <div>@listeners.Network(nic.Address) · @nic.Address</div>
+                            }
+                            A wildcard can also accept new addresses. The address family and firewall determine which connections can get through.
+                        </details>
+                    }
+                }
+            </section>
+        }
+
         <section class="surface-card caddy-routes-card">
             <div class="table-header">
                 <div>
                     <p class="eyebrow">Routes</p>
                     <h3>Reverse proxy routes</h3>
-                    <p class="meta-text">Keep the list clean, expand the generated Caddy block only when you need to inspect what LMS will write.</p>
+                    <p class="meta-text">Port forwards use the addresses you select. Hostname routes share Caddy’s web listeners.</p>
                 </div>
                 <span>@dashboard.Routes.Count item(s)</span>
             </div>
@@ -183,7 +231,14 @@ else
                                     </div>
 
                                     <div class="caddy-route-meta">
-                                        <span><strong>@GetRouteAddressLabel(route):</strong> @route.AddressLabel</span>
+                                        @if (route.Kind == CaddyProxyRouteKind.PortForward)
+                                        {
+                                            @foreach (var ip in CaddyBindAddressFormatter.NormalizeMany(route.SourceIp))
+                                            {
+                                                <span><strong>@(CaddyListeners.Any(ip) ? "All interfaces" : listeners.Network(ip))</strong> · @CaddyBindAddressFormatter.FormatEndpointLabel(ip, route.SourcePort) · @listeners.Status(ip, route.SourcePort)</span>
+                                            }
+                                        }
+                                        else { <span><strong>Shared web listener</strong> · @route.AddressLabel</span> }
                                         <span><strong>@GetRouteTargetLabel(route):</strong> @route.TargetLabel</span>
                                         <span><strong>Updated:</strong> @route.UpdatedAtUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm")</span>
                                     </div>
@@ -362,15 +417,42 @@ else
 
                     @if (editor.Kind == CaddyProxyRouteKind.PortForward)
                     {
+                        var selected = SelectedAddresses;
+                        <fieldset class="caddy-interfaces">
+                            <legend>Listen on TCP port @editor.SourcePort</legend>
+                            <span class="meta-text">Choose one or more addresses. This forwards HTTP without adding sign-in. Firewall rules stay the same.</span>
+                            <div class="caddy-choices">
+                                @foreach (var ip in AddressChoices(selected))
+                                {
+                                    var chosen = selected.Contains(ip);
+                                    <UiCheckboxField @key="ip" Compact="true" Label="@($"{listeners.Network(ip)} · {ip}")"
+                                                     Value="@chosen" Disabled="@isSavingRoute" ValueChanged="_ => ToggleAddress(ip)" />
+                                }
+                                <UiCheckboxField Compact="true" Label="All interfaces, including future addresses"
+                                                 Value="@selected.Any(CaddyListeners.Any)" Disabled="@isSavingRoute" ValueChanged="_ => ToggleAll()" />
+                            </div>
+                            @if (dashboard.Routes.FirstOrDefault(r => r.Id == editor.Id && r.Kind == CaddyProxyRouteKind.PortForward) is { } saved)
+                            {
+                                <div class="meta-text">Saved settings · @saved.AddressLabel</div>
+                                @if (saved.SourcePort != editor.SourcePort || CaddyBindAddressFormatter.NormalizeMany(saved.SourceIp).Except(selected).Any())
+                                {
+                                    <div role="status"><strong>Access will change.</strong> The new selection replaces the saved addresses and port. Keep 127.0.0.1 and the original port if Edge Gateway connects through them.</div>
+                                }
+                            }
+                            @if (selected.Count == 0)
+                            {
+                                <span role="status">Choose at least one address before saving.</span>
+                            }
+                            @foreach (var ip in selected)
+                            {
+                                <div class="meta-text"><strong>@(CaddyListeners.Any(ip) ? "All interfaces" : CaddyBindAddressFormatter.FormatEndpointLabel(ip, editor.SourcePort))</strong> · @listeners.Guidance(ip)</div>
+                            }
+                            @if (selected.Any(ip => !CaddyListeners.Any(ip) && !System.Net.IPAddress.IsLoopback(System.Net.IPAddress.Parse(ip))))
+                            {
+                                <span class="meta-text">Caddy needs every selected IP at startup. Removing an address stops access through it.</span>
+                            }
+                        </fieldset>
                         <div class="caddy-editor-port-grid">
-                            <UiNetworkInterfaceIpPicker Label="Source interfaces"
-                                                        Helper="Bind Caddy to one or more local interface IPs."
-                                                        @bind-Value="editor.SourceIp"
-                                                        IncludeAllIpv4="true"
-                                                        IncludeLoopback="true"
-                                                        FallbackValue="127.0.0.1"
-                                                        Class="caddy-source-bind-field" />
-
                             <UiNumberField TValue="int"
                                            Value="@editor.SourcePort"
                                            ValueChanged="SetEditorSourcePortAsync"
@@ -418,6 +500,7 @@ else
                     }
                     else
                     {
+                        <p class="meta-text">Hostname routes share web listeners. Changing a shared listener could affect other sites. Use a port forward to select individual IP addresses.</p>
                         <div class="caddy-editor-address-grid">
                             <UiTextField Value="@editor.Hostname"
                                          ValueChanged="SetEditorHostnameAsync"
@@ -478,7 +561,7 @@ else
                 <UiCommandButton Label="@(isSavingRoute ? "Saving..." : "Save route")"
                                  Glyph="UiIconGlyph.Save"
                                  Variant="UiButtonVariant.Primary"
-                                 Disabled="@isSavingRoute"
+                                 Disabled="@(isSavingRoute || MissingAddress)"
                                  Type="submit"
                                  form="@editorFormId" />
             </footer>
@@ -550,6 +633,40 @@ else
     private bool isConfigLoading;
     private Guid? checkingRouteId;
 
+    private bool canAdminister;
+    private CaddyListeners listeners = new([], null, DateTimeOffset.UtcNow);
+    private bool readingListeners;
+    private async Task RefreshListenersAsync()
+    {
+        if (readingListeners) return;
+        readingListeners = true;
+        try { listeners = await CaddyListeners.ReadAsync(Commands, canAdminister); }
+        finally { readingListeners = false; }
+    }
+
+    private string SocketRoute(CaddySocket socket)
+    {
+        var routes = dashboard!.Routes.Where(r => socket.Protocol == "TCP" && r.Kind == CaddyProxyRouteKind.PortForward &&
+            r.SourcePort == socket.Port && CaddyBindAddressFormatter.NormalizeMany(r.SourceIp).Any(ip =>
+                ip == socket.Address || CaddyListeners.Any(ip) && CaddyListeners.Any(socket.Address))).Select(r => r.Name);
+        var names = string.Join(", ", routes);
+        return names.Length > 0 ? names : "Shared or separately configured";
+    }
+
+    private bool MissingAddress => editor.Kind == CaddyProxyRouteKind.PortForward && string.IsNullOrWhiteSpace(editor.SourceIp);
+    private IReadOnlyList<string> SelectedAddresses => MissingAddress ? [] : CaddyBindAddressFormatter.NormalizeMany(editor.SourceIp);
+    private IEnumerable<string> AddressChoices(IReadOnlyList<string> selected) =>
+        listeners.Interfaces.OrderByDescending(i => i.InterfaceName.StartsWith("tailscale", StringComparison.OrdinalIgnoreCase) || i.Scope == UiNetworkInterfaceIpScope.Loopback)
+            .ThenBy(i => i.InterfaceName.StartsWith("br-") || i.InterfaceName.StartsWith("docker"))
+            .Select(i => i.Address).Concat(selected.Where(ip => !CaddyListeners.Any(ip))).Distinct();
+    private void ToggleAddress(string ip) => editor.SourceIp = CaddyListeners.Toggle(editor.SourceIp, ip);
+    private void ToggleAll() => editor.SourceIp = SelectedAddresses.Any(CaddyListeners.Any) ? "" : "0.0.0.0";
+
+    private async Task RefreshCaddyStateAsync()
+    {
+        dashboard = await CaddyIntegrationService.GetDashboardAsync();
+        await RefreshListenersAsync();
+    }
     private bool IsLocalHost => AiLocalMachine.IsLocalMachine(HostId);
     private bool IsBusy => isInstalling || isReloading || isRestarting || isSavingRoute || isDeletingRoute || checkingRouteId.HasValue;
     private CaddyConfigFileOption? SelectedConfigFile => configFileOptions.FirstOrDefault(option => option.Key == selectedConfigKey);
@@ -581,6 +698,7 @@ else
             return;
         }
 
+        canAdminister = await Administration.GetAdministratorIdAsync() is not null;
         await LoadDashboardAsync(clearStatus: true);
     }
 
@@ -595,6 +713,7 @@ else
         }
 
         dashboard = await CaddyIntegrationService.GetDashboardAsync();
+        await RefreshListenersAsync();
         await RefreshConfigFileOptionsAsync();
         isLoaded = true;
     }
@@ -723,7 +842,7 @@ else
 
         editor = await CaddyIntegrationService.GetEditorAsync(null);
         editor.Kind = CaddyProxyRouteKind.PortForward;
-        editor.Name = "Tailnet port forward";
+        editor.Name = "Port forward";
         editor.SourceIp = "127.0.0.1";
         editor.SourcePort = 8080;
         editor.DestinationIp = "127.0.0.1";
@@ -771,6 +890,7 @@ else
 
     private async Task HandleSaveRouteAsync()
     {
+        if (MissingAddress) return;
         isSavingRoute = true;
         editorStatusMessage = string.Empty;
         editorStatusIsError = false;
@@ -946,7 +1066,7 @@ else
         {
             if (string.IsNullOrWhiteSpace(editor.Name))
             {
-                editor.Name = "Tailnet port forward";
+                editor.Name = "Port forward";
             }
 
             if (string.IsNullOrWhiteSpace(editor.SourceIp))
@@ -1094,7 +1214,7 @@ else
 
         if (CaddyBindAddressFormatter.IsAnyAddressList(editor.SourceIp))
         {
-            warnings.Add("0.0.0.0 listens on every interface. Use a Tailnet or LAN IP when possible.");
+            warnings.Add("This includes every network. Choose specific addresses to restrict access.");
         }
 
         return warnings;

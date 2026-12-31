@@ -5,6 +5,7 @@
 @using LinuxMadeSane.Connect.Protocol.Models
 @using LinuxMadeSane.Infrastructure.Services
 @using LinuxMadeSane.Infrastructure.Persistence
+@inject LinuxMadeSane.Core.Abstractions.IHostAdministrationContext HostAdmin
 @inject IServiceScopeFactory Scopes
 @inject ActiveDefenceMonitoring Monitoring
 @inject ILogger<ActiveDefencePanel> Log
@@ -216,6 +217,11 @@
     }
     private async Task SavePolicyAsync()
     {
+        if (await HostAdmin.GetAdministratorIdAsync() is null)
+        {
+            policyFeedback = "Host administrator access is required. Reload this page to continue.";
+            return;
+        }
         if (busy) return;
         busy = true;
         policyFeedback = "Checking management access and policy…";
@@ -237,6 +243,11 @@
     }
     private async Task ChangeAsync(string action, string value)
     {
+        if (await HostAdmin.GetAdministratorIdAsync() is null)
+        {
+            feedback = "Host administrator access is required. Reload this page to continue.";
+            return;
+        }
         if (busy) return;
         busy = true;
         feedback = "Verifying management access and firewall state…";

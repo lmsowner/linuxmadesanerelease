@@ -10,6 +10,21 @@ public sealed class TrustedNetworkAccessTrialService
     private readonly object sync = new();
     private readonly TimeProvider timeProvider;
     private TrustedNetworkAccessTrial? activeTrial;
+    private long revision;
+
+    // Long-lived streams can observe a policy transition without querying
+    // SQLite for every message. Expiry is also a change in effective policy.
+    public long PolicyRevision
+    {
+        get
+        {
+            if (Volatile.Read(ref activeTrial) is { } trial && trial.ExpiresAtUtc <= timeProvider.GetUtcNow())
+                lock (sync) ClearExpiredTrial();
+            return Interlocked.Read(ref revision);
+        }
+    }
+
+    public void PolicyChanged() => Interlocked.Increment(ref revision);
 
     public TrustedNetworkAccessTrialService()
         : this(TimeProvider.System)
@@ -71,6 +86,7 @@ public sealed class TrustedNetworkAccessTrialService
                 string.IsNullOrWhiteSpace(summary) ? "Network access change" : summary.Trim(),
                 timeProvider.GetUtcNow().Add(duration),
                 plannedEntries.ToArray());
+            PolicyChanged();
             return activeTrial;
         }
     }
@@ -106,6 +122,7 @@ public sealed class TrustedNetworkAccessTrialService
             }
 
             activeTrial = null;
+            PolicyChanged();
             return true;
         }
     }
@@ -115,6 +132,7 @@ public sealed class TrustedNetworkAccessTrialService
         if (activeTrial is not null && activeTrial.ExpiresAtUtc <= timeProvider.GetUtcNow())
         {
             activeTrial = null;
+            PolicyChanged();
         }
     }
 }

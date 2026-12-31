@@ -221,7 +221,7 @@ public sealed class InfrastructureDiagnosticsService(
                 }
             }
             catch (InvalidOperationException e) { notices.Add(e.Message); }
-            foreach (var device in devices.Where(device => device.Mac.Length > 0)) device.Vendor = await ReadVendor(device.Mac, cancellationToken);
+            await ResolveVendorsAsync(devices, "/usr/share/ieee-data/oui.txt", cancellationToken);
             // Use Linux's configured NSS/DNS resolver for reverse names, without
             // GetHostEntry's additional forward lookup or a 400ms cutoff.
             await Parallel.ForEachAsync(devices.Where(device => device.Addresses.Count > 0 &&
@@ -578,15 +578,31 @@ public sealed class InfrastructureDiagnosticsService(
             }
         }
         if (candidates.Count(unit => unit.IsActive) > 1) notices.Add("Multiple time providers appear active. Check the host configuration; LMS will not replace them.");
-        var synced = timedate.StandardOutput.Contains("NTPSynchronized=yes", StringComparison.Ordinal);
+        var synced = timedate.ExitCode == 0 && timedate.StandardOutput.Contains("NTPSynchronized=yes", StringComparison.Ordinal);
         if (!synced) notices.Add("Synchronization is not confirmed. Check the provider's source status and network connectivity.");
         if (selected?.IsActive != true) notices.Add("No active supported time service was found. Containers may share their host's clock.");
         var timezone = timedate.StandardOutput.Split('\n').FirstOrDefault(line => line.StartsWith("Timezone="))?[9..] ?? TimeZoneInfo.Local.Id;
         if (timezone != TimeZoneInfo.Local.Id) notices.Add("System timezone differs from the timezone cached by LMS. Check timezone settings and restart LMS if it changed while LMS was running.");
         var summary = ParseTimeSource(provider, source);
+        if (provider.StartsWith("systemd-timesyncd", StringComparison.Ordinal))
+            summary.LastSync = LastTimesyncdUpdate("/run/systemd/timesync/synchronized");
         return new(DateTimeOffset.Now, DateTimeOffset.UtcNow, timezone, provider, provider,
             selected?.ActiveState ?? "Unknown", synced ? "Synchronized" : "Not confirmed", source, notices)
-        { ActiveSource = summary.Source, EstimatedOffset = summary.Offset, LastSynchronization = summary.LastSync };
+        { StartsAtBoot = selected?.IsEnabled, ActiveSource = summary.Source, EstimatedOffset = summary.Offset, LastSynchronization = summary.LastSync };
+    }
+
+    // This boot-scoped marker records a successful sync. The persistent clock file
+    // can also be written on a timer, so it cannot confirm contact with an NTP source.
+    internal static string LastTimesyncdUpdate(string path)
+    {
+        try
+        {
+            var marker = new FileInfo(path);
+            if (marker.Exists && marker.LastWriteTimeUtc > DateTime.UnixEpoch)
+                return marker.LastWriteTimeUtc.ToString("yyyy-MM-dd HH:mm:ss 'UTC'", System.Globalization.CultureInfo.InvariantCulture);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        return "No synchronization timestamp available this boot";
     }
 
     public static (string Source, string Offset, string LastSync) ParseTimeSource(string provider, string details)
@@ -669,17 +685,53 @@ public sealed class InfrastructureDiagnosticsService(
         var hex = mac.Replace(":", "").Replace("-", "").ToUpperInvariant();
         return Regex.IsMatch(hex, "^[0-9A-F]{12}$") ? string.Join(":", Enumerable.Range(0, 6).Select(index => hex.Substring(index * 2, 2))) : "";
     }
-    private static async Task<string> ReadVendor(string mac, CancellationToken token)
+    // Scan the local distribution file once per inventory. Keep only the
+    // requested prefixes, with no permanent vendor database or external lookup.
+    internal static async Task ResolveVendorsAsync(IEnumerable<NetworkDevice> devices, string path, CancellationToken token)
     {
-        // Use a distribution-maintained OUI database if present, without installing or
-        // sending device identifiers to an external lookup service.
-        const string path = "/usr/share/ieee-data/oui.txt";
-        if (!File.Exists(path)) return "Unknown (local OUI database unavailable)";
-        var prefix = mac[..8].Replace(':', '-');
+        var pending = new Dictionary<string, List<NetworkDevice>>(StringComparer.OrdinalIgnoreCase);
+        var available = File.Exists(path);
+        foreach (var device in devices)
+        {
+            token.ThrowIfCancellationRequested();
+            if (device.Mac.Length == 0) continue;
+            device.Vendor = available ? "Unknown" : "Unknown (local OUI database unavailable)";
+            if (!available || device.Mac.Length < 8) continue;
+            var prefix = device.Mac[..8].Replace(':', '-');
+            if (!pending.TryGetValue(prefix, out var group)) pending[prefix] = group = [];
+            group.Add(device);
+        }
+        if (pending.Count == 0) return;
+
+        void Match(ReadOnlySpan<char> line)
+        {
+            line = line.TrimStart();
+            if (line.Length < 13 || line[2] != '-' || line[5] != '-') return;
+            var marker = line.IndexOf("(hex)", StringComparison.Ordinal);
+            if (marker < 8 || !pending.GetAlternateLookup<ReadOnlySpan<char>>().Remove(line[..8], out _, out var matches)) return;
+            var vendor = line[(marker + 5)..].Trim().ToString();
+            foreach (var device in matches) device.Vendor = vendor;
+        }
+
         using var reader = File.OpenText(path);
-        while (await reader.ReadLineAsync(token) is { } line)
-            if (line.TrimStart().StartsWith(prefix, StringComparison.OrdinalIgnoreCase) && line.Contains("(hex)"))
-                return line[(line.IndexOf("(hex)", StringComparison.Ordinal) + 5)..].Trim();
-        return "Unknown";
+        var buffer = new char[16384];
+        var carry = "";
+        while (pending.Count > 0)
+        {
+            token.ThrowIfCancellationRequested();
+            var count = await reader.ReadAsync(buffer.AsMemory(), token);
+            if (count == 0) { Match(carry); break; }
+            var remaining = buffer.AsSpan(0, count);
+            while (!remaining.IsEmpty)
+            {
+                var end = remaining.IndexOf('\n');
+                if (end < 0) break;
+                var line = remaining[..end];
+                if (carry.Length == 0) Match(line);
+                else { Match(string.Concat(carry.AsSpan(), line)); carry = ""; }
+                remaining = remaining[(end + 1)..];
+            }
+            if (!remaining.IsEmpty) carry = string.Concat(carry.AsSpan(), remaining);
+        }
     }
 }

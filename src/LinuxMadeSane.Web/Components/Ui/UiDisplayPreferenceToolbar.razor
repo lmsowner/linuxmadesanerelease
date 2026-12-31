@@ -91,30 +91,44 @@ else
 
         initialized = true;
 
-        // Both toolbar variants restore the same account/verified-host profile.
-        // The sidebar exists on every page, including the CE layout.
-        if (!string.IsNullOrWhiteSpace(storedThemeMode))
+        try
         {
-            await JSRuntime.InvokeVoidAsync("lmsTheme.applyUserPreferences", new
+            // Both toolbar variants restore the same account/verified-host profile.
+            // The sidebar exists on every page, including the CE layout.
+            if (!string.IsNullOrWhiteSpace(storedThemeMode))
             {
-                paletteId, mode = storedThemeMode, fontScalePercent
-            });
+                await JSRuntime.InvokeVoidAsync("lmsTheme.applyUserPreferences", new
+                {
+                    paletteId, mode = storedThemeMode, fontScalePercent
+                });
+            }
+
+            if (disposed) return;
+            var settings = await JSRuntime.InvokeAsync<ThemePreferenceState>("lmsTheme.getThemeSettings");
+            if (disposed) return;
+            // The active window may inherit a different appearance from its launching host.
+            paletteId = settings.PaletteId;
+            fontScalePercent = settings.FontScalePercent;
+            storedThemeMode = settings.Mode;
+            darkModeEnabled = string.Equals(settings.Scheme, "dark", StringComparison.OrdinalIgnoreCase) ||
+                              string.Equals(settings.Mode, "dark", StringComparison.OrdinalIgnoreCase);
+
+            if (!settings.InheritedFromHost)
+                NativeThemeStore.Update(paletteId, settings.PaletteName, settings.Mode, settings.Scheme, fontScalePercent);
+
+            dotNetReference = DotNetObjectReference.Create(this);
+            themeObserverId = await JSRuntime.InvokeAsync<int>("lmsTheme.registerObserver", dotNetReference);
+            if (disposed)
+            {
+                await JSRuntime.InvokeVoidAsync("lmsTheme.unregisterObserver", themeObserverId.Value);
+                return;
+            }
+            StateHasChanged();
         }
-
-        var settings = await JSRuntime.InvokeAsync<ThemePreferenceState>("lmsTheme.getThemeSettings");
-        // The active window may inherit a different appearance from its launching host.
-        paletteId = settings.PaletteId;
-        fontScalePercent = settings.FontScalePercent;
-        storedThemeMode = settings.Mode;
-        darkModeEnabled = string.Equals(settings.Scheme, "dark", StringComparison.OrdinalIgnoreCase) ||
-                          string.Equals(settings.Mode, "dark", StringComparison.OrdinalIgnoreCase);
-
-        if (!settings.InheritedFromHost)
-            NativeThemeStore.Update(paletteId, settings.PaletteName, settings.Mode, settings.Scheme, fontScalePercent);
-
-        dotNetReference = DotNetObjectReference.Create(this);
-        themeObserverId = await JSRuntime.InvokeAsync<int>("lmsTheme.registerObserver", dotNetReference);
-        StateHasChanged();
+        catch (JSDisconnectedException)
+        {
+            // The tab closed before the first interactive render finished.
+        }
     }
 
     private async Task HandlePaletteChangedAsync(string value)
@@ -179,8 +193,11 @@ else
         return InvokeAsync(StateHasChanged);
     }
 
+    private bool disposed;
+
     public async ValueTask DisposeAsync()
     {
+        disposed = true;
         if (themeObserverId.HasValue)
         {
             try

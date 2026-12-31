@@ -22,7 +22,7 @@
 @inject IJSRuntime JSRuntime
 @inject ILogger<HostTerminal> Logger
 @inject ServerUpgradeLaunches UpgradeLaunches
-@inject ISavedCredentialAccessContext UpgradeUser
+@inject IHostAdministrationContext UpgradeUser
 
 <PageTitle>@TerminalPageTitle</PageTitle>
 
@@ -500,7 +500,7 @@
         if (requestedHost is not null && !string.IsNullOrEmpty(ServerUpgrade) && handledUpgradeLaunch != ServerUpgrade)
         {
             handledUpgradeLaunch = ServerUpgrade;
-            var owner = await UpgradeUser.GetAuthenticatedUserIdAsync();
+            var owner = await UpgradeUser.GetAdministratorIdAsync();
             if (AiLocalMachine.IsLocalMachine(HostId) && owner.HasValue && UpgradeLaunches.Consume(ServerUpgrade, owner.Value))
             {
                 upgradeTabId = TerminalWorkspace?.AddTab(requestedHost, activate: true).Id;

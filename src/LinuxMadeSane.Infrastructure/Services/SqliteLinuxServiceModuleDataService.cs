@@ -399,14 +399,27 @@ public sealed class SqliteLinuxServiceModuleDataService(
         await Task.WhenAll(serviceRowsTask, unitFileRowsTask);
         var serviceRows = await serviceRowsTask;
         var unitFileRows = await unitFileRowsTask;
-        var unitStates = ParseUnitFileStates(unitFileRows);
+        return MergeServiceInventory(serviceRows, unitFileRows);
+    }
 
-        return serviceRows
+    internal static IReadOnlyList<LinuxServiceDefinition> MergeServiceInventory(string serviceRows, string unitFileRows)
+    {
+        var unitStates = ParseUnitFileStates(unitFileRows);
+        var loaded = serviceRows
             .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Select(ParseListUnitRow)
-            .Where(row => row is not null)
-            .Select(row => Map(row!, unitStates))
-            .ToArray();
+            .Select(ParseListUnitRow).OfType<ServiceListRow>()
+            .ToDictionary(row => row.UnitName, StringComparer.Ordinal);
+
+        // systemd unloads stopped units without dependants. Preserve concrete
+        // installed services so Stop does not remove their Start action.
+        foreach (var (name, state) in unitStates)
+        {
+            if (state is not ("disabled" or "enabled" or "enabled-runtime" or "masked" or "masked-runtime")
+                || name.EndsWith("@.service", StringComparison.Ordinal) || loaded.ContainsKey(name)) continue;
+            loaded.Add(name, new ServiceListRow(name, state.StartsWith("masked", StringComparison.Ordinal) ? "masked" : "loaded",
+                "inactive", "dead", name));
+        }
+        return loaded.Values.Select(row => Map(row, unitStates)).ToArray();
     }
 
     private async Task<LinuxServiceDefinition?> GetLiveServiceDetailsAsync(string unitName, CancellationToken cancellationToken)

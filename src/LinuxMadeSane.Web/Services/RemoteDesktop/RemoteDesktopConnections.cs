@@ -12,15 +12,43 @@ namespace LinuxMadeSane.Web.Services.RemoteDesktop;
 
 public sealed class RemoteDesktopConnections(IRemoteDesktopConnectionStore store, IManagedHostStore hosts,
     ISavedConnectionCredentialService credentials, ISavedCredentialAccessContext access,
-    ISecurityUserStore users, RemoteDesktopSessionRegistry registry, LinuxMadeSane.Infrastructure.Persistence.LinuxMadeSaneDbContext db, RemoteDesktopDiscoveryJobs? discoveryJobs = null)
+    ISecurityUserStore users, RemoteDesktopSessionRegistry registry, LinuxMadeSane.Infrastructure.Persistence.LinuxMadeSaneDbContext db, RemoteDesktopDiscoveryJobs? discoveryJobs = null,
+    IHostAdministrationContext? administration = null, RemoteDesktopTrustedAccess? trusted = null)
 {
     public async Task<Guid> UserAsync(CancellationToken token = default)
     {
         var id = await access.GetAuthenticatedUserIdAsync(token);
+        // LAN desktop ownership is separate from access to the general vault.
+        if (id is null && administration is not null && await administration.GetAdministratorIdAsync(token) == Guid.Empty)
+            return Guid.Empty;
         if (id is null || id != Guid.Empty && (await users.GetAsync(id.Value, token))?.IsEnabled != true)
             throw new UnauthorizedAccessException("LMS trusted access or an authenticated session is required.");
         return id.Value;
     }
+    public async Task<IReadOnlyList<SavedConnectionCredentialSummary>> CredentialNamesAsync(CancellationToken token = default)
+    {
+        var user = await UserAsync(token);
+        if (user != Guid.Empty) return await credentials.ListAsync(user, token);
+        var entries = await db.SavedConnectionCredentials.AsNoTracking()
+            .Where(c => c.UserId == Guid.Empty && (c.Kind == ConnectionCredentialKind.Rdp || c.Kind == ConnectionCredentialKind.Vnc))
+            .OrderBy(c => c.Name).ToArrayAsync(token);
+        return entries.Select(LinuxMadeSane.Infrastructure.Services.SavedConnectionCredentialService.Summary).ToArray();
+    }
+
+    public async Task<SavedConnectionCredentialSummary> SaveCredentialAsync(SavedConnectionCredentialEditor editor, CancellationToken token = default)
+    {
+        var user = await UserAsync(token);
+        if (editor.Kind is not (ConnectionCredentialKind.Rdp or ConnectionCredentialKind.Vnc))
+            throw new UnauthorizedAccessException("Choose a desktop login.");
+        if (user != Guid.Empty) return await credentials.SaveAsync(user, editor, token);
+        if (trusted is null || editor.StoredCredentialId is Guid id && !await db.SavedConnectionCredentials.AsNoTracking()
+                .AnyAsync(c => c.Id == id && c.UserId == Guid.Empty && c.Kind == editor.Kind, token))
+            throw new UnauthorizedAccessException("Choose a host-owned desktop login.");
+        // Restrict the existing credential writer to this validated operation.
+        using var write = trusted.Enter(user);
+        return await credentials.SaveAsync(user, editor, token);
+    }
+
     public async Task<IReadOnlyList<RemoteDesktopConnection>> ListAsync(CancellationToken token = default) => (await store.ListAsync(await UserAsync(token), token)).Where(connection => !connection.Options.ManagedLmsDesktop).ToArray();
     public async Task<(Guid[] Audience, IReadOnlyDictionary<Guid,string> Accounts)> SharingAsync(Guid id, CancellationToken token = default)
     {
@@ -72,7 +100,7 @@ public sealed class RemoteDesktopConnections(IRemoteDesktopConnectionStore store
             item.CredentialId != old.CredentialId || item.Options.ManagedDesktopSessionId != old.Options.ManagedDesktopSessionId))
             throw new InvalidOperationException("Use View desktop to manage this connection’s target.");
         Validate(item);
-        var credential = (await credentials.ListAsync(user, token)).FirstOrDefault(c => c.Id == item.CredentialId);
+        var credential = (await CredentialNamesAsync(token)).FirstOrDefault(c => c.Id == item.CredentialId);
         if (!item.Options.ManagedLmsDesktop && (credential is null || !credential.HasPassword || credential.Kind != CredentialKind(item.Protocol)))
             throw new InvalidOperationException("Choose an existing target credential for this protocol. Missing restored credentials must be configured again.");
         RequireAppleUsername(item, credential?.Username);
@@ -112,7 +140,7 @@ public sealed class RemoteDesktopConnections(IRemoteDesktopConnectionStore store
         var old=await store.GetAsync(draft.Id,token);
         if(old is not null && old.OwnerUserId!=user)throw new UnauthorizedAccessException();
         Validate(draft);
-        var credential=(await credentials.ListAsync(user,token)).FirstOrDefault(c=>c.Id==draft.CredentialId);
+        var credential=(await CredentialNamesAsync(token)).FirstOrDefault(c=>c.Id==draft.CredentialId);
         if(credential is null || !credential.HasPassword || credential.Kind!=CredentialKind(draft.Protocol))throw new InvalidOperationException("Choose a saved credential for this protocol before testing the draft.");
         RequireAppleUsername(draft, credential.Username);
         if(draft.HostId is { } host && await hosts.GetAsync(host,token) is null)throw new InvalidOperationException("The associated LMS host no longer exists.");

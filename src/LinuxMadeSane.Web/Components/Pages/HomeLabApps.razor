@@ -26,7 +26,7 @@
 <PageTitle>Docker | Linux Made Sane</PageTitle>
 
 <div class="page-shell home-lab-page">
-    <UiHeroPanel Title="Docker" Compact="true">
+    <UiHeroPanel Title="Virtualisation" Compact="true">
         <Actions>
             <UiCommandButton Label="Proxy Servers" Glyph="UiIconGlyph.Connection" Href="/network/proxy-servers" />
             @if (activeTab != "containers")
@@ -39,6 +39,7 @@
             }
         </Actions>
     </UiHeroPanel>
+    <VmTabs Active="docker" />
 
     @if (!string.IsNullOrWhiteSpace(message))
     {
@@ -51,6 +52,12 @@
     }
     else
     {
+        @if (pendingImageUpdate is { } update)
+        {
+            <ContainerImageUpdate Name="@update.DisplayName" Image="@update.Image" Gateway="@IsVpnGateway(update)"
+                                  Busy="@busy" Confirm="ApplyImageUpdateAsync" Cancel="CloseImageUpdate" />
+        }
+
         @if (renamingGateway is { } gatewayToRename)
         {
             <UiModal IsOpen="true"
@@ -155,12 +162,12 @@
             </UiModal>
         }
 
-        <TabControl NavigationKey="homelabapps-1" ActiveValue="@(activeTab == "containers" ? "containers" : "homelab")"
+        <TabControl RouteManaged="true" ActiveValue="@(activeTab == "containers" ? "containers" : "homelab")"
                     ActiveValueChanged="HandleSectionChangedAsync"
                     Class="home-lab-tabs"
                     PanelClass="home-lab-tab-panel">
             <TabPage Value="containers" Title="Docker containers">
-                <ContainersPanel @ref="inventoryPanel" Interfaces="@RecipeListenInterfaces" OnEditHomeLab="EditInventoryContainerAsync" ParentBusy="@busy">
+                <ContainersPanel @ref="inventoryPanel" Interfaces="@RecipeListenInterfaces" OnEditHomeLab="EditInventoryContainerAsync" OnUpdateHomeLab="ReviewInventoryImage" ParentBusy="@busy">
                     <HomeLabEditor Context="name">
                         @if (openedFromContainers && selectedInstallation?.ContainerName == name &&
                             effectiveConfiguration?.Containers.FirstOrDefault(c => c.ContainerName == name) is { } details)
@@ -187,7 +194,7 @@
             </TabPage>
 
             <TabPage Value="homelab" Title="Home Lab">
-                <TabControl NavigationKey="homelabapps-2" ActiveValue="@activeTab" ActiveValueChanged="HandleTabChangedAsync" PanelClass="home-lab-tab-panel">
+                <TabControl RouteManaged="true" ActiveValue="@activeTab" ActiveValueChanged="HandleTabChangedAsync" PanelClass="home-lab-tab-panel">
             <TabPage Value="apps" Title="Managed containers">
                 @if (configuringApp is { } appToConfigure)
                 {
@@ -267,7 +274,7 @@
 
                 @if (!openedFromContainers && selectedInstallation is not null && effectiveConfiguration is not null)
                 {
-                    var selectedDetails = effectiveConfiguration.Containers.FirstOrDefault(item => item.AppId.Equals(selectedInstallation.AppId, StringComparison.OrdinalIgnoreCase));
+                    var selectedDetails = effectiveConfiguration.Containers.FirstOrDefault(item => item.ContainerName.Equals(selectedInstallation.ContainerName, StringComparison.Ordinal));
                     if (selectedDetails is not null)
                     {
                         <UiModal IsOpen="true"
@@ -296,10 +303,63 @@
                                                 </div>
                                                 <div class="home-lab-detail-block">
                                                     <h3>Access</h3>
-                                                    <ul class="home-lab-detail-list">
+                                                    @if (IsEdgeGatewaySession)
+                                                    {
+                                                        @if (BuildOpenUrl(selectedInstallation) is { } publicLink)
+                                                        {
+                                                            <a href="@publicLink" target="_blank" rel="noopener noreferrer">Open via Edge Gateway</a>
+                                                        }
+                                                        else
+                                                        {
+                                                            <p class="meta-text">No verified Edge Gateway link for this app. See External access to review publishing.</p>
+                                                        }
+                                                    }
+                                                    @if (selectedInstallation.WebListener is { ViaCaddy: true } route && selectedInstallation.CaddyRouteId.HasValue)
+                                                    {
+                                                        var editing = selectedInstallation;
+                                                        <HomeLabWebAccess @key="(editing.Id, route)" App="editing" ViaGateway="IsEdgeGatewaySession" Busy="busy" Saved="value => AddressesSaved(editing.Id, value)" />
+                                                    }
+                                                    else if (selectedInstallation.WebListener is { } listener)
+                                                    {
+                                                        var addresses = HomeLabAccess.Describe(listener, selectedInstallation.BrowserEntry, accessInterfaces, accessSockets).ToArray();
+                                                        <div class="meta-text">@(listener.ViaCaddy ? "Caddy" : "Docker") · TCP · Checked when settings opened</div>
+                                                        @foreach (var address in addresses)
+                                                        {
+                                                            <div class="home-lab-listener">
+                                                                <strong>@address.Network</strong>
+                                                                @if (!IsEdgeGatewaySession && address.Url is { } link)
+                                                                {
+                                                                    <a href="@link" target="_blank" rel="noopener noreferrer">@link</a>
+                                                                }
+                                                                else { <span>@address.Endpoint</span> }
+                                                                <span class="meta-text">@(address.Listening switch { true => "Listening", false => "No listener found", null => "Configured · status unknown" })</span>
+                                                            </div>
+                                                        }
+                                                        @foreach (var tail in accessInterfaces.Where(i => i.IsTailnet && addresses.Any(a => a.Endpoint.Address.AddressFamily == IPAddress.Parse(i.Address).AddressFamily) && !addresses.Any(a => a.Endpoint.Address.ToString() == i.Address)))
+                                                        {
+                                                            <div class="home-lab-listener">
+                                                                <strong>Tailscale</strong>
+                                                                <span>@tail.Address:@listener.Port</span>
+                                                                <span class="meta-text">Not configured</span>
+                                                            </div>
+                                                        }
+                                                        @if (addresses.Length == 0)
+                                                        {
+                                                            <div class="meta-text">Configured on @listener.Address, port @listener.Port. No matching interface found.</div>
+                                                        }
+                                                        @if (!IsEdgeGatewaySession) { <div class="meta-text">Use the IP link if the server name points to a different network.</div> }
+                                                    }
+                                                    else if (selectedInstallation.CaddyRouteId.HasValue)
+                                                    {
+                                                        <div class="meta-text">The Caddy route could not be found. Check the route before connecting.</div>
+                                                    }
+                                                    <ul class="home-lab-detail-list home-lab-bindings">
                                                         @foreach (var item in selectedDetails.Access)
                                                         {
-                                                            <li>@RenderAccessItem(item)</li>
+                                                            @if (!IsEdgeGatewaySession || !item.Contains("://", StringComparison.Ordinal))
+                                                            {
+                                                                <li>@RenderAccessItem(item)</li>
+                                                            }
                                                         }
                                                     </ul>
                                                     <label class="meta-text" for="home-lab-browser-entry">Open link path or URL</label>
@@ -824,6 +884,11 @@
                                                              Rel="noopener"
                                                              referrerpolicy="@(installation.AppId.Equals("qbittorrent", StringComparison.OrdinalIgnoreCase) ? "no-referrer" : null)" />
                                         }
+                                        @if (!installation.IsExternallyManaged && !IsDockerManagerMode)
+                                        {
+                                            <UiCommandButton Label="Update image" Glyph="UiIconGlyph.Refresh" Disabled="@busy"
+                                                             OnClick="@(() => ReviewImage(installation))" />
+                                        }
                                         <UiCommandButton Label="Terminal AI"
                                                          Title="Open a troubleshooting chat for this Docker container"
                                                          Glyph="UiIconGlyph.Ai"
@@ -855,7 +920,6 @@
                                             {
                                                 <option value="repair">Repair</option>
                                             }
-                                            <option value="update">Update</option>
                                             @if (IsVpnGateway(installation))
                                             {
                                                 <option value="rename">Rename</option>
@@ -1116,10 +1180,7 @@
                             }
                             @if (IsDockerManagerRecipe(selectedRecipe))
                             {
-                                <label class="home-lab-manager-handoff-consent">
-                                    <input type="checkbox" @bind="dockerManagerHandoffAccepted" />
-                                    <span>I will manage all HomeLab containers in this Docker manager. After it is installed and verified, LMS will hand over every container, including the manager, and stop all container lifecycle changes and new installs.</span>
-                                </label>
+                                <UiCheckboxField Label="I will manage all HomeLab containers in this Docker manager. After it is installed and verified, LMS will hand over every container, including the manager, and stop all container lifecycle changes and new installs." @bind-Value="dockerManagerHandoffAccepted" />
                             }
                             <div class="home-lab-recipe-network-grid" aria-label="Recipe storage paths">
                                 @foreach (var role in storagePaths.Keys.Where(role => role == HomeLabFilesRole || selectedRecipe.AppIds.Any(id => HomeLabCatalog.GetApp(id).Volumes.Any(volume => volume.SharedRole == role))).ToArray())
@@ -1245,6 +1306,7 @@
     private HomeLabNetworkSecurity? networkSecurity;
     private EdgeGatewayDashboardViewModel? edgeGatewayDashboard;
     private IReadOnlyList<EdgeGatewayRouteListItem> edgeGatewayRoutes = [];
+    private bool routeListKnown;
     private readonly Dictionary<Guid, HomeLabNetworkSecurity> summaryNetworkSecurity = [];
     private readonly HashSet<string> collapsedInstallationGroups = new(StringComparer.Ordinal);
     private string? selectedLogs;
@@ -1272,6 +1334,12 @@
 
     [SupplyParameterFromQuery(Name = "tab")]
     public string? RequestedTab { get; set; }
+
+    [SupplyParameterFromQuery(Name = "nav-homelabapps-1")]
+    public string? LegacySection { get; set; }
+
+    [SupplyParameterFromQuery(Name = "nav-homelabapps-2")]
+    public string? LegacyTab { get; set; }
 
     private IEnumerable<HomeLabAppInstallation> InstalledVpnGateways =>
         workspace?.Installations
@@ -1450,14 +1518,15 @@
         Guid? RecipeRunId = null,
         string? PromptRecipeId = null);
 
-    private static IReadOnlyList<HomeLabRecipeListenInterface> LoadRecipeListenInterfaces()
+    private static IReadOnlyList<HomeLabRecipeListenInterface> LoadRecipeListenInterfaces(bool includeV6 = false)
     {
         try
         {
             return NetworkInterface.GetAllNetworkInterfaces()
                 .Where(item => item.OperationalStatus == OperationalStatus.Up)
                 .SelectMany(item => item.GetIPProperties().UnicastAddresses
-                    .Where(address => address.Address.AddressFamily == AddressFamily.InterNetwork &&
+                    .Where(address => (address.Address.AddressFamily == AddressFamily.InterNetwork ||
+                                       includeV6 && !address.Address.IsIPv6LinkLocal) &&
                                       !IPAddress.IsLoopback(address.Address))
                     .Select(address => new HomeLabRecipeListenInterface(item.Name, address.Address.ToString(),
                         item.GetIPProperties().GatewayAddresses.Any(gateway => gateway.Address.AddressFamily == AddressFamily.InterNetwork && !gateway.Address.Equals(IPAddress.Any)),
@@ -1499,7 +1568,14 @@
 
     protected override void OnParametersSet()
     {
-        activeTab = RequestedTab is "apps" or "prompts" or "storage" ? RequestedTab : "containers";
+        activeTab = RequestedTab switch
+        {
+            "containers" => "containers",
+            "storage" or "prompts" => RequestedTab,
+            _ when LegacyTab is "storage" or "prompts" => LegacyTab,
+            "apps" => "apps",
+            _ => LegacySection == "homelab" ? "apps" : "containers"
+        };
     }
 
     private async Task LoadAsync()
@@ -1507,6 +1583,16 @@
         busy = true;
         try
         {
+            // Resolve the audience before rendering links, independently of slow VPN probes.
+            try
+            {
+                edgeGatewayRoutes = await EdgeGatewayService.ListRoutesAsync(healthMonitorCancellation.Token);
+                routeListKnown = true;
+            }
+            catch (Exception) when (!healthMonitorCancellation.IsCancellationRequested)
+            {
+                routeListKnown = false;
+            }
             workspace = await HomeLabService.GetWorkspaceSnapshotAsync(healthMonitorCancellation.Token);
             foreach (var role in workspace.StorageRoles)
             {
@@ -1635,6 +1721,7 @@
                 if (refreshedRoutes is not null)
                 {
                     edgeGatewayRoutes = refreshedRoutes;
+                    routeListKnown = true;
                     edgeGatewayDashboard = refreshedDashboard;
                 }
 
@@ -1780,7 +1867,12 @@
     {
         if (openedFromContainers) CloseDetails();
         activeTab = value is "prompts" or "storage" or "containers" ? value : "apps";
-        Navigation.NavigateTo(Navigation.GetUriWithQueryParameter("tab", activeTab), replace: true);
+        Navigation.NavigateTo(Navigation.GetUriWithQueryParameters(new Dictionary<string, object?>
+        {
+            ["tab"] = activeTab,
+            ["nav-homelabapps-1"] = null,
+            ["nav-homelabapps-2"] = null
+        }), replace: true);
         return Task.CompletedTask;
     }
 
@@ -2255,6 +2347,62 @@
         }
     </div>;
 
+    private void AddressesSaved(Guid id, HomeLabWebListener listener)
+    {
+        if (workspace == null) return;
+        workspace = workspace with { Installations = workspace.Installations.Select(i =>
+            i.Id == id ? i with { WebListener = listener } : i).ToArray() };
+        if (selectedInstallation?.Id == id) selectedInstallation = selectedInstallation with { WebListener = listener };
+    }
+
+    private IPEndPoint[]? accessSockets;
+    private IReadOnlyList<HomeLabRecipeListenInterface> accessInterfaces = [];
+    private async Task ReadAccessAsync(HomeLabAppInstallation installation)
+    {
+        if (installation.WebListener is not { ViaCaddy: false } listener) return;
+        (accessInterfaces, accessSockets) = await Task.Run(() =>
+            (LoadRecipeListenInterfaces(true), HomeLabAccess.ReadListeners()?.Where(s => s.Port == listener.Port).ToArray()));
+    }
+
+    private HomeLabAppInstallation? pendingImageUpdate;
+
+    private void ReviewInventoryImage(Guid appId)
+    {
+        var app = workspace?.Installations.FirstOrDefault(item => item.Id == appId);
+        if (app is null) SetMessage("Refresh the page to load this installation.", true);
+        else ReviewImage(app);
+    }
+
+    private void ReviewImage(HomeLabAppInstallation app)
+    {
+        if (busy || app.IsExternallyManaged) return;
+        message = "";
+        pendingImageUpdate = app;
+    }
+
+    private void CloseImageUpdate()
+    {
+        if (!busy) pendingImageUpdate = null;
+    }
+
+    private async Task ApplyImageUpdateAsync()
+    {
+        if (busy || pendingImageUpdate is not { } app) return;
+        try
+        {
+            await RunUiOperationAsync(async () =>
+            {
+                var current = workspace?.Installations.SingleOrDefault(i => i.Id == app.Id);
+                if (current == null || current.Image != app.Image || current.IsExternallyManaged)
+                    throw new InvalidOperationException("This installation changed. Refresh the page and review its image.");
+                var result = await HomeLabService.ExecuteAsync(app.Id, HomeLabLifecycleAction.Update);
+                SetMessage($"{result.Summary} {result.Detail}", !result.Succeeded);
+                if (activeTab == "containers" && inventoryPanel != null) await inventoryPanel.RefreshImagesAsync();
+            });
+        }
+        finally { pendingImageUpdate = null; }
+    }
+
     private async Task EditInventoryContainerAsync(string name)
     {
         var installation = workspace?.Installations.FirstOrDefault(item => item.ContainerName == name);
@@ -2262,6 +2410,7 @@
         var configuration = await HomeLabService.GetEffectiveConfigurationAsync(installation.DeploymentId);
         if (!configuration.Containers.Any(c => c.ContainerName == name))
             throw new InvalidOperationException("The saved container settings are unavailable.");
+        await ReadAccessAsync(installation);
         openedFromContainers = true;
         selectedInstallation = installation;
         effectiveConfiguration = configuration;
@@ -2280,6 +2429,7 @@
         {
             var loadedConfiguration = await HomeLabService.GetEffectiveConfigurationAsync(installation.DeploymentId);
             var loadedConnectionGuide = await HomeLabService.GetConnectionGuideAsync(installation.Id);
+            await ReadAccessAsync(installation);
             effectiveConfiguration = loadedConfiguration;
             connectionGuide = loadedConnectionGuide;
             networkSecurity = GetSummaryNetworkSecurity(installation);
@@ -3051,9 +3201,6 @@
             case "repair":
                 await RunAsync(installation.Id, HomeLabLifecycleAction.Repair);
                 break;
-            case "update":
-                await RunAsync(installation.Id, HomeLabLifecycleAction.Update);
-                break;
             case "rename":
                 BeginGatewayRename(installation);
                 break;
@@ -3266,6 +3413,7 @@
     private async Task RefreshEdgeGatewayStateAsync()
     {
         edgeGatewayRoutes = await EdgeGatewayService.ListRoutesAsync();
+        routeListKnown = true;
         try
         {
             edgeGatewayDashboard = await EdgeGatewayService.GetDashboardAsync();
@@ -3402,9 +3550,8 @@
                 return false;
             }
 
-            return edgeGatewayRoutes.Any(route =>
-                route.Enabled &&
-                route.Hostname.Trim().TrimEnd('.').Equals(baseUri.Host.Trim().TrimEnd('.'), StringComparison.OrdinalIgnoreCase)) == true;
+            return !routeListKnown || edgeGatewayRoutes.Any(route =>
+                route.Hostname.Trim().TrimEnd('.').Equals(baseUri.Host.Trim().TrimEnd('.'), StringComparison.OrdinalIgnoreCase));
         }
     }
 
@@ -3418,12 +3565,21 @@
             primaryPortName is null || endpoint.PortName.Equals(primaryPortName, StringComparison.OrdinalIgnoreCase);
         if (IsEdgeGatewaySession)
         {
-            return endpoints.FirstOrDefault(endpoint =>
-                endpoint.Scope == HomeLabEndpointScope.Public &&
-                IsPrimary(endpoint) &&
-                endpoint.EdgeGatewayRouteId.HasValue &&
-                endpoint.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase)) is { } endpoint ? HomeLabBrowserUrl.Resolve(endpoint.Url, installation.BrowserEntry) : null;
+            if (!routeListKnown) return null;
+            return HomeLabAccess.PublishedUrl(endpoints.Where(IsPrimary), edgeGatewayRoutes, installation.BrowserEntry);
         }
+
+        if (installation.WebListener is { } listener)
+        {
+            var options = HomeLabAccess.Describe(listener, installation.BrowserEntry, RecipeListenInterfaces)
+                .Where(a => a.Url != null).ToArray();
+            if (options.Length <= 1) return options.FirstOrDefault()?.Url;
+            var current = Navigation.ToAbsoluteUri(Navigation.BaseUri).DnsSafeHost;
+            return (options.FirstOrDefault(a => a.Endpoint.Address.ToString() == current)
+                ?? options.FirstOrDefault(a => RecipeListenInterfaces.Any(i => i.HasGateway && i.Address == a.Endpoint.Address.ToString()))
+                ?? options[0]).Url;
+        }
+        if (installation.CaddyRouteId.HasValue) return null;
 
         // A local LMS session should stay on the host/LAN route even when this
         // installation also has a published Edge Gateway endpoint. The Client

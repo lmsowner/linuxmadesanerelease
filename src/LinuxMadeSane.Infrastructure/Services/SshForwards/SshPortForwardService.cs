@@ -11,7 +11,7 @@ public sealed class SshPortForwardService(SshForwardStore store, SshForwardSuper
     IEdgeGatewayService gateway, ISshForwardProcessFactory processes) : ISshPortForwardService
 {
     private static readonly SemaphoreSlim Operations = new(1, 1);
-    private async Task<Guid> AuthorizeAsync(CancellationToken token) => await access.GetAuthenticatedUserIdAsync(token)
+    private async Task<Guid> AuthorizeAsync(CancellationToken token) => await access.GetInventoryActorAsync(token)
         ?? throw new UnauthorizedAccessException("This session cannot administer SSH forwards.");
     public async Task<IReadOnlyList<SshForwardView>> ListAsync(CancellationToken token = default)
     {
@@ -30,10 +30,9 @@ public sealed class SshPortForwardService(SshForwardStore store, SshForwardSuper
     public async Task TestConnectionAsync(SshPortForward input, CancellationToken token = default)
     {
         var actor = await AuthorizeAsync(token);
-        var credential = await credentials.ResolveAsync(actor, input.CredentialId, token)
-            ?? throw new InvalidOperationException("Choose an available saved SSH credential.");
-        ValidateCredential(input, credential);
         var rule = SshForwardDefinition.Validate(input with { Name = input.Name.Length > 0 ? input.Name : "SSH login test" });
+        var credential = await credentials.ResolveAsync(actor, rule, metadataOnly: false, token);
+        ValidateCredential(rule, credential);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token); timeout.CancelAfter(TimeSpan.FromSeconds(30));
         await using var process = await processes.StartAsync(rule, credential, timeout.Token, loginOnly: true);
         try
@@ -53,10 +52,9 @@ public sealed class SshPortForwardService(SshForwardStore store, SshForwardSuper
         await Operations.WaitAsync(token);
         try
         {
-            var credential = await credentials.ResolveAsync(actor, input.CredentialId, token)
-                ?? throw new InvalidOperationException("Choose an available saved SSH credential.");
-            ValidateCredential(input, credential);
             var rule = SshForwardDefinition.Validate(input);
+            var credential = await credentials.ResolveAsync(actor, rule, metadataOnly: true, token);
+            ValidateCredential(rule, credential);
             var rules = await store.ReadAsync(token); var existing = rules.SingleOrDefault(x => x.Id == rule.Id);
             rule.EdgeGatewayRouteId = existing?.EdgeGatewayRouteId; rule.PublicUrl = existing?.PublicUrl ?? "";
             if (rule.EdgeGatewayRouteId is not null && !rule.CanLinkCaddy)
@@ -200,9 +198,15 @@ public sealed class SshPortForwardService(SshForwardStore store, SshForwardSuper
         return a.ListenKind == SshForwardEndpointKind.UnixSocket ? a.ListenSocket == b.ListenSocket :
             a.ListenPort == b.ListenPort && (a.ListenAddress == b.ListenAddress || a.ListenAddress is "*" or "0.0.0.0" or "::" || b.ListenAddress is "*" or "0.0.0.0" or "::");
     }
-    public static void ValidateCredential(SshPortForward rule, SavedConnectionCredential credential)
+    public static void ValidateCredential(SshPortForward rule, SavedConnectionCredential credential) =>
+        ValidateCredential(rule, credential.Summary);
+
+    internal static void ValidateCredential(SshPortForward rule, SavedConnectionCredentialSummary summary)
     {
-        var summary = credential.Summary;
+        if (rule.CredentialId != summary.Id) throw new InvalidOperationException("Choose the credential saved for this forward.");
+        if (summary.Kind != ConnectionCredentialKind.SshKeyPair &&
+            (string.IsNullOrWhiteSpace(summary.Server) || string.IsNullOrWhiteSpace(summary.Username)))
+            throw new InvalidOperationException("Only reusable keypairs may omit their server or username.");
         if (!summary.Kind.IsSshLogin()) throw new InvalidOperationException("Choose SSH, SFTP or SSH keypair credentials.");
         if (summary.Server.Length > 0 && (!summary.Server.TrimEnd('.').Equals(rule.Server.Trim().TrimEnd('.'), StringComparison.OrdinalIgnoreCase) || summary.Port != rule.SshPort))
             throw new InvalidOperationException("Use the server and SSH port saved with this credential, or select a reusable keypair.");

@@ -13,6 +13,19 @@ public sealed class SavedCredentialConnectionService(ISavedConnectionCredentialS
 {
     public async Task TestAsync(Guid userId, SavedConnectionCredentialEditor editor, CancellationToken token = default)
     {
+        if (editor.Kind == ConnectionCredentialKind.Smb && userId == Guid.Empty && await access.HasDirectLanAdminAsync(token))
+        {
+            var password = editor.Password;
+            if (password.Length == 0 && editor.Id is Guid id && !editor.ClearPassword)
+                password = await store.ResolveSmbPasswordAsync(id, editor.Server, editor.Username, editor.Domain, token);
+            if (string.IsNullOrEmpty(password)) throw new InvalidOperationException("Enter the SMB password.");
+            await transport.TestAsync(new SavedConnectionCredentialEditor
+            {
+                Kind = ConnectionCredentialKind.Smb, Server = editor.Server.Trim(), Port = 445,
+                Username = editor.Username.Trim(), Domain = editor.Domain.Trim(), Password = password
+            }, token);
+            return;
+        }
         var connection = await ResolveAsync(userId, editor, token);
         if (connection.UsesPrivateKey && string.IsNullOrWhiteSpace(connection.PrivateKey))
             throw new InvalidOperationException("Add the matching private key to test an SSH login.");

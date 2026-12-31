@@ -200,20 +200,15 @@
     {
         var context = HttpContext;
         var principal = context?.User;
-        isTrustedLocalAdministrator = principal?.Identity?.IsAuthenticated != true &&
-            context?.Items.TryGetValue("LmsTrustedNetworkAccess", out var access) == true &&
-            access is TrustedNetworkAccessResult { IsTrusted: true };
+        isTrustedLocalAdministrator = ManagementAccess.ConsoleRecovery(context);
 
-        var authenticatedUserId = Guid.TryParse(
-            principal?.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value,
-            out var parsedUserId)
-            ? parsedUserId
-            : (Guid?)null;
-        var requestedUserId = TargetUserId ?? authenticatedUserId;
-        if (!requestedUserId.HasValue ||
-            (!isTrustedLocalAdministrator && requestedUserId != authenticatedUserId))
+        var requestedUserId = TargetUserId ?? ManagementAccess.UserId(principal);
+        if (requestedUserId is null || !ManagementAccess.CanEnrolPasskey(context, requestedUserId.Value))
         {
-            Error = "You can only add a passkey to your own LMS account unless you are using trusted local administration.";
+            Error = principal?.Identity?.IsAuthenticated != true &&
+                    context?.Items["LmsTrustedNetworkAccess"] is TrustedNetworkAccessResult { IsAllowed: true }
+                ? "Sign in to your LMS account to add a passkey. Network access alone cannot enrol a device."
+                : "You can only add a passkey to your own LMS account unless you have a verified console recovery session.";
             return;
         }
 

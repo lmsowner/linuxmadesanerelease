@@ -23,9 +23,10 @@ internal sealed class PersistentStorageMigrationHostedService(
         try
         {
             var result = await scope.ServiceProvider.GetRequiredService<ILinuxCommandRunner>().RunAsync(
-                new LinuxCommandRequest("python3", [script, "--previous-release", settings.ContentRoot,
+                // Migrate application data as its owner. System mounts require console maintenance.
+                new LinuxCommandRequest("python3", ["-I", script, "--previous-release", settings.ContentRoot,
                     "--data-root", settings.DataDirectory, "--connection-string", settings.ConnectionString],
-                    true, TimeSpan.FromMinutes(5), "Preserve LMS state outside versioned application releases"),
+                    false, TimeSpan.FromMinutes(5), "Preserve LMS state outside versioned application releases"),
                 dryRun: false, token);
             if (result.ExitCode != 0)
                 logger.LogError("Persistent storage migration failed: {Detail}", result.StandardError);

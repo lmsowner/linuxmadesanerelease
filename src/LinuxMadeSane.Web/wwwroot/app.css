@@ -3118,7 +3118,7 @@ body.split-resize-active-y * {
 }
 
 .workspace-thread-title input {
-    font-size: 1rem;
+    font-size: var(--lms-body-size);
     font-weight: 700;
 }
 
@@ -3783,30 +3783,18 @@ body.split-resize-active-y * {
     padding: 0.6rem 0.95rem;
 }
 
-.ai-chat-shell .provider-type-label {
-    display: grid;
-    gap: 0.26rem;
-    min-width: 0;
+/* Empty validation containers otherwise reserve a gap below the model selector. */
+.ai-chat-shell .ai-provider-model-row .ui-field-validation:empty {
+    display: none;
 }
 
-.ai-chat-shell .provider-type-value {
-    align-items: center;
-    background:
-        linear-gradient(180deg, rgba(255, 255, 255, 0.18), rgba(255, 255, 255, 0.045)),
-        var(--surface-soft-2);
-    border: 1px solid var(--color-line);
-    border-radius: var(--radius-button);
-    box-shadow:
-        inset 0 1px 0 rgba(255, 255, 255, 0.14),
-        0 0.28rem 0.7rem rgba(0, 0, 0, 0.08);
-    color: var(--color-text);
-    display: flex;
-    font-size: 0.8rem;
-    font-weight: 700;
-    letter-spacing: -0.01em;
-    min-height: 1.68rem;
-    min-width: 0;
-    padding: 0.26rem 0.64rem;
+@media (min-width: 960px) {
+    /* Keep the service URL and token aligned when only one has a hint. */
+    .ai-chat-shell .ai-provider-identity + .field-row:not(.ai-provider-model-row) > .ui-field-shell {
+        display: grid;
+        grid-row: span 2;
+        grid-template-rows: subgrid;
+    }
 }
 
 .ai-chat-shell .ai-provider-model-row {
@@ -4680,3 +4668,27 @@ html[data-portal-appearance="managed"] .display-preference-context-actions { dis
 .defence-panel .data-table :is(th, td) { vertical-align: middle; }
 .defence-panel .ui-command-button { text-decoration: none; }
 .defence-panel .table-scroll { max-width: 100%; overflow-x: auto; }
+
+/* System > Time */
+.time-toolbar, .time-heading { display:flex; flex-wrap:wrap; align-items:center; gap:.45rem .75rem; }
+.time-toolbar .meta-text { margin:0; line-height:1.25; }
+.time-status { container-type:inline-size; min-width:0; }
+.time-heading h2 { font-size:var(--lms-section-size); }
+.time-heading strong { color:var(--color-text-muted); font-weight:500; font-size:var(--lms-detail-size); }
+.time-columns { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:0 1.4rem; margin:.8rem 0; }
+.time-status .time-columns dl { grid-template-columns:7rem minmax(0,1fr); gap:.32rem .6rem; align-content:start; margin:0; }
+.time-status dt { font-weight:500; color:var(--color-text-muted); }
+.time-status dd { font-variant-numeric:tabular-nums; }
+.time-status details { border-top:1px solid var(--color-line); padding:.5rem 0; }
+.time-status summary { cursor:pointer; font-weight:600; }
+.time-status ol { padding-left:1.25rem; max-width:88ch; }
+.time-status li + li { margin-top:.4rem; }
+.time-status pre { padding:.55rem .7rem; margin:.45rem 0; border-radius:var(--radius-sm); background:var(--surface-soft-1); }
+.time-status .infrastructure-actions { border-top:1px solid var(--color-line); padding-top:.7rem; }
+@container (max-width:43rem) {
+    .time-columns { grid-template-columns:minmax(0,1fr); row-gap:.32rem; }
+}
+@container (max-width:21rem) {
+    .time-status .time-columns dl { grid-template-columns:minmax(0,1fr); gap:.1rem; }
+    .time-status dd { margin-bottom:.3rem; }
+}

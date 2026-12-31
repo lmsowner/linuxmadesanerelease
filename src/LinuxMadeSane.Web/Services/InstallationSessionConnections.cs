@@ -8,8 +8,9 @@ namespace LinuxMadeSane.Web.Services;
 // WebSocket requests outlive cookie validation. Close them when their bootstrap grant ends.
 public sealed class InstallationSessionConnections(InstallationAdministrator administrator, ILogger<InstallationSessionConnections> logger) : BackgroundService
 {
-    private readonly ConcurrentDictionary<HttpContext, string> connections = new();
-    public void Track(HttpContext context, string session) => connections.TryAdd(context, session);
+    private readonly ConcurrentDictionary<HttpContext, (string Session, bool Recovery)> connections = new();
+    public void Track(HttpContext context, string session) => connections.TryAdd(context, (session, false));
+    internal void TrackRecovery(HttpContext context, string session) => connections.TryAdd(context, (session, true));
     public void Remove(HttpContext context) => connections.TryRemove(context, out _);
 
     public async Task RevokeInvalidAsync(CancellationToken ct)
@@ -18,10 +19,15 @@ public sealed class InstallationSessionConnections(InstallationAdministrator adm
         foreach (var group in connections.ToArray().GroupBy(x => x.Value))
         {
             bool valid;
-            try { valid = await administrator.ValidSessionAsync(group.Key, ct); }
+            try
+            {
+                valid = group.Key.Recovery
+                    ? await administrator.ValidConsoleRecoveryAsync(group.Key.Session, ct)
+                    : await administrator.ValidSessionAsync(group.Key.Session, ct);
+            }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                logger.LogWarning(ex, "Could not verify the Installation Administrator session. Closing its connections.");
+                logger.LogWarning(ex, "Could not verify the installation or recovery session. Closing its connections.");
                 valid = false;
             }
             if (!valid)

@@ -12,62 +12,56 @@ using LinuxMadeSane.Core.Models.RdpOptimizer;
 
 namespace LinuxMadeSane.Infrastructure.Services;
 
-public sealed class LocalProcSystemMonitorService(ILinuxCommandRunner? commandRunner = null) : ILocalSystemMonitorService
+public sealed class LocalProcSystemMonitorService : ILocalSystemMonitorService
 {
     private const int ScClockTicks = 2;
     private const int PrivilegedSocketOwnershipFailureTolerance = 1;
-    private static readonly TimeSpan MinimumSampleSpacing = TimeSpan.FromMilliseconds(350);
     private static readonly long ClockTicksPerSecond = ResolveClockTicksPerSecond();
     private static readonly string HostName = Dns.GetHostName();
     private static readonly string OperatingSystemName = ReadOperatingSystemName();
     private static readonly string KernelVersion =
         ReadTrimmedText("/proc/sys/kernel/osrelease") ?? RuntimeInformation.OSDescription;
-    private readonly SemaphoreSlim captureGate = new(1, 1);
-    // Capture options are four flags. Retain only counters from the last reading for each mode.
+    private readonly ILinuxCommandRunner? commandRunner;
+    private readonly LocalMonitorSampleCache samples;
+    // Manual and scheduled summaries share rate counters, never a partial result. Retain only counters from the last reading for each mode.
     private readonly Dictionary<LocalSystemMonitorCaptureOptions, RateBaseline> baselines = [];
-    private LocalSystemMonitorSnapshot? lastSnapshot;
-    private LocalSystemMonitorCaptureOptions? lastCaptureOptions;
     private PrivilegedSocketOwnership? lastSuccessfulPrivilegedSocketOwnership;
     private int consecutivePrivilegedSocketOwnershipFailures;
+
+    public LocalProcSystemMonitorService(ILinuxCommandRunner? commandRunner = null)
+    {
+        this.commandRunner = commandRunner;
+        samples = new(TimeProvider.System, CaptureFreshAsync);
+    }
 
     public Task<LocalSystemMonitorSnapshot> CaptureAsync(CancellationToken cancellationToken = default) =>
         CaptureAsync(LocalSystemMonitorCaptureOptions.Overview, cancellationToken);
 
-    public async Task<LocalSystemMonitorSnapshot> CaptureAsync(
+    public Task<LocalSystemMonitorSnapshot> CaptureAsync(
         LocalSystemMonitorCaptureOptions options,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        samples.CaptureAsync(options, cancellationToken);
+
+    private async Task<LocalSystemMonitorSnapshot> CaptureFreshAsync(
+        LocalSystemMonitorCaptureOptions options, CancellationToken cancellationToken)
     {
-        ArgumentNullException.ThrowIfNull(options);
-        cancellationToken.ThrowIfCancellationRequested();
-        await captureGate.WaitAsync(cancellationToken);
-        try
+        var rateMode = options.TopCpuOnly ? options with { TopCpuOnly = false } : options;
+        if (!baselines.TryGetValue(rateMode, out var baseline) ||
+            DateTimeOffset.UtcNow - baseline.CapturedAtUtc > TimeSpan.FromMinutes(5))
         {
-            if (lastSnapshot is not null &&
-                options == lastCaptureOptions &&
-                DateTimeOffset.UtcNow - lastSnapshot.CapturedAtUtc < MinimumSampleSpacing)
+            // The cold baseline retains counters only. No user names or command lines are consumed.
+            var first = await ReadSampleAsync(options with
             {
-                return lastSnapshot;
-            }
-
-            if (!baselines.TryGetValue(options, out var baseline) ||
-                DateTimeOffset.UtcNow - baseline.CapturedAtUtc > TimeSpan.FromMinutes(5))
-            {
-                var first = await ReadSampleAsync(options with { IncludeListeningPorts = false, IncludeSocketSummary = false }, cancellationToken);
-                baseline = RateBaseline.From(first);
-                await Task.Delay(MinimumSampleSpacing, cancellationToken);
-            }
-
-            var current = await ReadSampleAsync(options, cancellationToken);
-            var snapshot = BuildSnapshot(current, baseline);
-            baselines[options] = RateBaseline.From(current);
-            lastSnapshot = snapshot;
-            lastCaptureOptions = options;
-            return snapshot;
+                IncludeListeningPorts = false, IncludeSocketSummary = false, TopCpuOnly = true
+            }, cancellationToken);
+            baseline = RateBaseline.From(first);
+            await Task.Delay(LocalMonitorSampleCache.MinimumSampleSpacing, cancellationToken);
         }
-        finally
-        {
-            captureGate.Release();
-        }
+
+        var current = await ReadSampleAsync(options, cancellationToken);
+        var snapshot = BuildSnapshot(current, baseline, options.TopCpuOnly);
+        baselines[rateMode] = RateBaseline.From(current);
+        return snapshot;
     }
 
     private async Task<RawSample> ReadSampleAsync(LocalSystemMonitorCaptureOptions options, CancellationToken token)
@@ -98,7 +92,7 @@ public sealed class LocalProcSystemMonitorService(ILinuxCommandRunner? commandRu
         }
 
         var capturedAtUtc = DateTimeOffset.UtcNow;
-        var users = ReadUserNames();
+        var users = options.TopCpuOnly ? null : ReadUserNames();
         var socketSnapshot = options.IncludeSocketSummary || options.IncludeListeningPorts
             ? ReadSocketSnapshot()
             : SocketSnapshot.Empty;
@@ -122,17 +116,18 @@ public sealed class LocalProcSystemMonitorService(ILinuxCommandRunner? commandRu
             privilegedSocketOwnership.IsAvailable);
     }
 
-    private static LocalSystemMonitorSnapshot BuildSnapshot(RawSample current, RateBaseline previous)
+    private static LocalSystemMonitorSnapshot BuildSnapshot(RawSample current, RateBaseline previous, bool summary)
     {
         var elapsedSeconds = Math.Max(0.001, (current.CapturedAtUtc - previous.CapturedAtUtc).TotalSeconds);
         var cpu = BuildCpuMetric(current.Cpu, previous.Cpu);
-        var processes = current.Processes
-            .Select(process => BuildProcessMetric(
-                process,
-                previous.Processes.GetValueOrDefault((process.ProcessId, process.StartTimeTicks)),
-                elapsedSeconds))
-            .OrderBy(process => process.ProcessId)
-            .ToArray();
+        ProcessRateCounters? Prior(RawProcess row) =>
+            previous.Processes.GetValueOrDefault((row.ProcessId, row.StartTimeTicks));
+        // Rank raw counters before constructing display models or resolving identities.
+        IEnumerable<RawProcess> selected = summary
+            ? LocalSystemMonitorSnapshot.TopCpu(current.Processes, row =>
+                (ProcessCpu(row, Prior(row), elapsedSeconds), row.ResidentMemoryBytes, row.ProcessId))
+            : current.Processes.OrderBy(row => row.ProcessId);
+        var processes = selected.Select(row => BuildProcessMetric(row, Prior(row), elapsedSeconds));
         var network = current.NetworkInterfaces
             .Select(item => BuildNetworkMetric(item, previous.Interfaces.GetValueOrDefault(item.Name), elapsedSeconds))
             .OrderBy(item => item.IsLoopback)
@@ -155,14 +150,36 @@ public sealed class LocalProcSystemMonitorService(ILinuxCommandRunner? commandRu
             current.Load,
             current.Memory,
             current.RootFileSystem,
-            processes.Length,
-            processes.Count(process => process.State == "Running"),
-            processes.Count(process => process.State == "Zombie"),
+            current.Processes.Count,
+            current.Processes.Count(process => process.State == 'R'),
+            current.Processes.Count(process => process.State == 'Z'),
             current.TcpEstablishedConnectionCount,
             current.ListeningPortOwnershipIsPrivileged,
-            processes,
+            summary ? processes.Select(LoadIdentity(ReadUserNames())).ToArray() : processes.ToArray(),
             network,
             disks);
+    }
+
+    private static Func<LocalProcessMetric, LocalProcessMetric> LoadIdentity(IReadOnlyDictionary<int, string> users) =>
+        row => ReadIdentity(row, "/proc/" + row.ProcessId.ToString(CultureInfo.InvariantCulture), users);
+
+    internal static LocalProcessMetric ReadIdentity(LocalProcessMetric row, string directory, IReadOnlyDictionary<int, string> users)
+    {
+        try
+        {
+            var uid = ReadProcessUserId(directory);
+            var command = ReadProcessCommandLine(directory, row.Name);
+            // A process could exit and its PID be reused between ranking and display.
+            if (TryReadProcessStat(directory, out var stat) && stat.Start == row.ProcessStartTimeTicks)
+                return row with
+                {
+                    User = users.TryGetValue(uid, out var name) ? name : uid.ToString(CultureInfo.InvariantCulture),
+                    CommandLine = command
+                };
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        return row;
     }
 
     internal static LocalCpuMetric BuildCpuMetric(CpuCounters current, CpuCounters? previous)
@@ -194,38 +211,28 @@ public sealed class LocalProcSystemMonitorService(ILinuxCommandRunner? commandRu
             Percent(steal, total));
     }
 
+    private static double? ProcessCpu(RawProcess current, ProcessRateCounters? previous, double elapsedSeconds)
+    {
+        if (previous is null || current.CpuTicks < previous.CpuTicks || ClockTicksPerSecond <= 0) return null;
+        return (current.CpuTicks - previous.CpuTicks) / (double)ClockTicksPerSecond / elapsedSeconds * 100d;
+    }
+
     private static LocalProcessMetric BuildProcessMetric(
         RawProcess current,
         ProcessRateCounters? previous,
-        double? elapsedSeconds)
+        double elapsedSeconds)
     {
-        double? cpuPercent = null;
-        double? readBytesPerSecond = null;
-        double? writeBytesPerSecond = null;
-
-        if (previous is not null && elapsedSeconds.HasValue)
-        {
-            var cpuDelta = current.CpuTicks - previous.CpuTicks;
-            if (cpuDelta >= 0 && ClockTicksPerSecond > 0)
-            {
-                cpuPercent = cpuDelta / (double)ClockTicksPerSecond / elapsedSeconds.Value * 100d;
-            }
-
-            readBytesPerSecond = Rate(current.ReadBytes, previous.ReadBytes, elapsedSeconds.Value);
-            writeBytesPerSecond = Rate(current.WriteBytes, previous.WriteBytes, elapsedSeconds.Value);
-        }
-
         return new LocalProcessMetric(
             current.ProcessId,
             current.ParentProcessId,
             current.Name,
             current.User,
             MapProcessState(current.State),
-            cpuPercent,
+            ProcessCpu(current, previous, elapsedSeconds),
             current.ResidentMemoryBytes,
             current.ThreadCount,
-            readBytesPerSecond,
-            writeBytesPerSecond,
+            Rate(current.ReadBytes, previous?.ReadBytes, elapsedSeconds),
+            Rate(current.WriteBytes, previous?.WriteBytes, elapsedSeconds),
             current.ListeningPortsAccessible,
             current.ListeningPorts,
             current.CommandLine,
@@ -406,7 +413,7 @@ public sealed class LocalProcSystemMonitorService(ILinuxCommandRunner? commandRu
     }
 
     private static IReadOnlyList<RawProcess> ReadProcesses(
-        IReadOnlyDictionary<int, string> users,
+        IReadOnlyDictionary<int, string>? users,
         IReadOnlyDictionary<long, LocalProcessListeningPortMetric> listeningSockets,
         PrivilegedSocketOwnership privilegedSocketOwnership,
         IReadOnlyDictionary<int, ProcessIoCounters> privilegedProcessIo,
@@ -423,29 +430,15 @@ public sealed class LocalProcSystemMonitorService(ILinuxCommandRunner? commandRu
 
             try
             {
-                var stat = File.ReadAllText(Path.Combine(directory, "stat"));
-                var closeName = stat.LastIndexOf(')');
-                var openName = stat.IndexOf('(');
-                if (openName < 0 || closeName <= openName || closeName + 2 >= stat.Length)
-                {
-                    continue;
-                }
-
-                var name = stat[(openName + 1)..closeName];
-                var fields = stat[(closeName + 2)..]
-                    .Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
-                if (fields.Length < 24)
-                {
-                    continue;
-                }
-
-                var userId = ReadProcessUserId(directory);
+                if (!TryReadProcessStat(directory, out var stat)) continue;
+                var name = stat.Name;
+                var userId = users is null ? -1 : ReadProcessUserId(directory);
                 var io = includeProcessIo
                     ? privilegedProcessIo.TryGetValue(processId, out var privilegedIo)
                         ? (privilegedIo.ReadBytes, privilegedIo.WriteBytes)
                         : ReadProcessIo(directory)
                     : ((long? ReadBytes, long? WriteBytes))(null, null);
-                var commandLine = ReadProcessCommandLine(directory, name);
+                var commandLine = users is null ? name : ReadProcessCommandLine(directory, name);
                 var processPorts = !includeListeningPorts
                     ? new ProcessPortReadResult(true, [])
                     : privilegedSocketOwnership.IsAvailable
@@ -456,14 +449,10 @@ public sealed class LocalProcSystemMonitorService(ILinuxCommandRunner? commandRu
                         : ReadProcessListeningPorts(directory, listeningSockets);
                 processes.Add(new RawProcess(
                     processId,
-                    (int)ParseLong(fields[1]),
+                    stat.Parent,
                     name,
-                    users.GetValueOrDefault(userId, userId.ToString(CultureInfo.InvariantCulture)),
-                    fields[0].Length == 0 ? '?' : fields[0][0],
-                    ParseLong(fields[11]) + ParseLong(fields[12]),
-                    ParseLong(fields[19]),
-                    Math.Max(0, ParseLong(fields[21])) * Environment.SystemPageSize,
-                    (int)Math.Max(0, ParseLong(fields[17])),
+                    users is null ? string.Empty : users.TryGetValue(userId, out var user) ? user : userId.ToString(CultureInfo.InvariantCulture),
+                    stat.State, stat.CpuTicks, stat.Start, stat.Resident, stat.Threads,
                     io.ReadBytes,
                     io.WriteBytes,
                     processPorts.IsAccessible,
@@ -497,21 +486,53 @@ public sealed class LocalProcSystemMonitorService(ILinuxCommandRunner? commandRu
         }
     }
 
-    private static int ReadProcessUserId(string directory)
+    internal readonly record struct ProcessStat(string Name, int Parent, char State, long CpuTicks,
+        long Start, long Resident, int Threads);
+
+    // procfs files report zero length. Avoid a StreamReader and dozens of field strings per PID.
+    internal static bool TryReadProcessStat(string directory, out ProcessStat stat)
     {
-        foreach (var line in File.ReadLines(Path.Combine(directory, "status")))
+        using var file = new FileStream(Path.Combine(directory, "stat"), FileMode.Open,
+            FileAccess.Read, FileShare.ReadWrite, bufferSize: 1);
+        Span<byte> buffer = stackalloc byte[4096];
+        var length = file.ReadAtLeast(buffer, buffer.Length, throwOnEndOfStream: false);
+        var text = buffer[..length];
+        var open = text.IndexOf((byte)'(');
+        var close = text.LastIndexOf((byte)')');
+        stat = default;
+        if (open < 0 || close <= open || close + 2 >= length) return false;
+
+        var fields = text[(close + 2)..];
+        Span<long> counters = stackalloc long[22];
+        var state = (char)fields[0];
+        for (var i = 0; i < 22; i++)
         {
-            if (!line.StartsWith("Uid:", StringComparison.Ordinal))
-            {
-                continue;
-            }
-
-            return (int)ParseLong(line[4..]
-                .Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)
-                .FirstOrDefault());
+            var end = fields.IndexOf((byte)' ');
+            if (end <= 0) return false;
+            if (i is 1 or 11 or 12 or 17 or 19 or 21 &&
+                !long.TryParse(fields[..end], NumberStyles.Integer, CultureInfo.InvariantCulture, out counters[i]))
+                return false;
+            fields = fields[(end + 1)..];
         }
+        stat = new(Encoding.UTF8.GetString(text[(open + 1)..close]), (int)counters[1], state,
+            counters[11] + counters[12], counters[19], Math.Max(0, counters[21]) * Environment.SystemPageSize,
+            (int)Math.Max(0, counters[17]));
+        return true;
+    }
 
-        return -1;
+    internal static int ReadProcessUserId(string directory)
+    {
+        using var file = new FileStream(Path.Combine(directory, "status"), FileMode.Open,
+            FileAccess.Read, FileShare.ReadWrite, bufferSize: 1);
+        Span<byte> buffer = stackalloc byte[1024];
+        var length = file.ReadAtLeast(buffer, buffer.Length, throwOnEndOfStream: false);
+        var offset = buffer[..length].IndexOf("\nUid:"u8);
+        if (offset < 0) return -1;
+        var field = buffer[(offset + 5)..length];
+        while (!field.IsEmpty && field[0] is (byte)' ' or (byte)'\t') field = field[1..];
+        var end = field.IndexOfAny((byte)' ', (byte)'\t', (byte)'\n');
+        return end > 0 && int.TryParse(field[..end], NumberStyles.None, CultureInfo.InvariantCulture, out var uid)
+            ? uid : -1;
     }
 
     private static (long? ReadBytes, long? WriteBytes) ReadProcessIo(string directory)

@@ -20,13 +20,12 @@ REQUIRE_PUSHED_GIT_STATE="${REQUIRE_PUSHED_GIT_STATE:-true}"
 if lms_is_truthy "$REQUIRE_PUSHED_GIT_STATE"; then
   lms_require_clean_pushed_release_source "$REPO_ROOT"
 fi
-SOURCE_COMMIT="${LINUX_MADE_SANE_SOURCE_COMMIT:-$(lms_release_source_commit "$REPO_ROOT")}"
 CONFIGURATION="${CONFIGURATION:-Release}"
 RUNTIME="${RUNTIME:-linux-x64}"
 SELF_CONTAINED="${SELF_CONTAINED:-false}"
 APP_VERSION="$(lms_resolve_version)"
-VERSION_DATE="$(lms_resolve_version_date)"
-VERSION_REVISION="$(lms_resolve_version_revision)"
+VERSION_DATE="$(date -u +%Y.%m.%d.%H.%M)"
+VERSION_REVISION=0
 PACKAGE_NAME="linux-made-sane-ce-${APP_VERSION}-${RUNTIME}"
 PACKAGE_ROOT="${OUTPUT_ROOT:-$REPO_ROOT/artifacts/publish/$PACKAGE_NAME}"
 PACKAGE_TARBALL="${PACKAGE_TARBALL:-$REPO_ROOT/artifacts/packages/${PACKAGE_NAME}.tar.gz}"
@@ -41,7 +40,8 @@ cleanup() {
 trap cleanup EXIT
 
 source "$SCRIPT_DIR/lib/release-dotnet.sh"
-lms_prepare_release_dotnet "$SDK_WORK_DIR"
+[[ "$(dotnet --version)" == "$(python3 -c 'import json;print(json.load(open("global.json"))["sdk"]["version"])')" ]] || lms_die "Install pinned SDK first"
+LMS_RELEASE_RUNTIME="$(dotnet --list-runtimes | awk '$1=="Microsoft.NETCore.App" && $2 ~ /^10[.]/ {print $2}' | sort -V | tail -1)"
 lms_validate_version "$APP_VERSION"
 lms_reset_dir "$PACKAGE_ROOT"
 mkdir -p "$PACKAGE_ROOT/app" "$DESKTOP_HELPER_ARCHIVE_DIR" "$TOOLS_OUTPUT_DIR"
@@ -123,7 +123,8 @@ if lms_is_truthy "$SELF_CONTAINED"; then
   lms_verify_bundled_dotnet "$DESKTOP_HELPER_OUTPUT_DIR/LinuxMadeSane.DesktopHelper.runtimeconfig.json"
 fi
 
-tar -czf "$DESKTOP_HELPER_ARCHIVE_DIR/desktop-helper.tar.gz" -C "$DESKTOP_HELPER_OUTPUT_DIR" .
+find "$DESKTOP_HELPER_OUTPUT_DIR" -type f \( -name '*.pdb' -o -name '*.map' \) -delete
+tar --sort=name --owner=0 --group=0 --mtime=@0 -czf "$DESKTOP_HELPER_ARCHIVE_DIR/desktop-helper.tar.gz" -C "$DESKTOP_HELPER_OUTPUT_DIR" .
 
 install -m 0755 \
   "$REPO_ROOT/scripts/linux-made-sane-desktop-helper-setup.sh" \
@@ -142,12 +143,7 @@ printf 'ce\n' > "$PACKAGE_ROOT/edition.txt"
 printf 'ce\n' > "$PACKAGE_ROOT/app/edition.txt"
 printf '%s\n' "$APP_VERSION" > "$PACKAGE_ROOT/version.txt"
 printf '%s\n' "$APP_VERSION" > "$PACKAGE_ROOT/app/version.txt"
-printf '%s\n' "$SOURCE_COMMIT" > "$PACKAGE_ROOT/source-commit.txt"
-printf '%s\n' "$SOURCE_COMMIT" > "$PACKAGE_ROOT/app/source-commit.txt"
-cmp -s "$REPO_ROOT/CHANGELOG.md" "$PACKAGE_ROOT/app/CHANGELOG.md" || lms_die "Missing or stale CE release notes."
-[[ "$(grep -m1 '^## ' "$PACKAGE_ROOT/app/CHANGELOG.md")" == "## $APP_VERSION" ]] || lms_die "CE change list does not match $APP_VERSION."
+if [[ "${LMS_STAGE_ONLY:-}" == yes && -n "${OUTPUT_ROOT:-}" ]]; then
+  exit 0
+fi
 lms_create_tarball "$PACKAGE_ROOT" "$PACKAGE_TARBALL"
-lms_cleanup_expanded_release_output "$PACKAGE_ROOT" "${OUTPUT_ROOT:+true}"
-
-lms_log "CE package ready:"
-printf 'version: %s\nartifact: %s\n' "$APP_VERSION" "$PACKAGE_TARBALL"

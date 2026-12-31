@@ -1,0 +1,104 @@
+@* Copyright (c) 2026 LMS Developer. See LICENSE.md. *@
+@using LinuxMadeSane.Web.Services.Virtualisation
+@using LinuxMadeSane.Core.Abstractions
+@inject GuestPci Hardware
+@inject IHostAdministrationContext Access
+@implements IDisposable
+
+@if (Guest.State != "shut off")
+{
+    <p class="meta-text">Shut down this VM to manage its PCI devices.</p>
+}
+else if (Guest.Autostart)
+{
+    <p class="meta-text">Turn off Start with host in Overview so LMS can check the hardware before each start.</p>
+}
+else if (loading)
+{
+    <p role="status" class="meta-text">Checking PCI devices…</p>
+}
+else
+{
+    @if (attached.Length + free.Length > 0)
+    {
+        <table class="inventory-table inventory-ruled" aria-label="PCI passthrough">
+            <thead><tr><th>Device</th><th>PCI address</th><th>State</th><th>Action</th></tr></thead>
+            <tbody>
+                @foreach (var card in attached.Concat(free))
+                {
+                    bool attach = !attached.Contains(card);
+                    <tr @key="card">
+                        <td><strong>@card.Label</strong> · @card.Model</td>
+                        <td>@card.Address</td>
+                        <td>@(attach ? "Available" : "Assigned to " + Guest.Name)</td>
+                        <td><UiCommandButton Label="@(attach ? "Attach" : "Detach")" Disabled="Disabled"
+                            Glyph="@(attach ? UiIconGlyph.Connect : UiIconGlyph.Disconnect)"
+                            OnClick="() => Requested.InvokeAsync(new PciRequest(Guest.Id, card, attach))" /></td>
+                    </tr>
+                }
+            </tbody>
+        </table>
+    }
+    @if (notice != null)
+    {
+        <p class="meta-text" role="status">@notice</p>
+    }
+    else if (free.Length == 0)
+    {
+        <p class="meta-text">No spare PCI devices are ready. A host administrator must reserve a device with vfio-pci in its own IOMMU group. LMS leaves the host’s drivers alone.</p>
+    }
+    else
+    {
+        <p class="meta-text">An attached device is dedicated to this VM. Detach it before making a recovery copy or enabling automatic start.</p>
+    }
+}
+
+@code {
+    [Parameter, EditorRequired] public HostInventory Host { get; set; } = default!;
+    [Parameter, EditorRequired] public GuestInfo Guest { get; set; } = default!;
+    [Parameter] public bool Disabled { get; set; }
+    [Parameter] public EventCallback<object> Requested { get; set; }
+
+    private PciCard[] attached = [], free = [];
+    private string? notice;
+    private bool loading;
+    private HostInventory? displayed;
+    private Guid selected;
+    private CancellationTokenSource? pending;
+
+    protected override async Task OnParametersSetAsync()
+    {
+        if (ReferenceEquals(displayed, Host) && selected == Guest.Id) return;
+        displayed = Host;
+        selected = Guest.Id;
+        pending?.Cancel();
+        pending = null;
+        attached = free = [];
+        notice = null;
+        loading = false;
+        if (Guest.State != "shut off" || Guest.Autostart) return;
+        using var current = new CancellationTokenSource();
+        pending = current;
+        loading = true;
+        try
+        {
+            var actor = await VirtualOperations.RequireAdministrator(Access, current.Token);
+            var devices = await Hardware.ListAsync(Guest, Host, current.Token);
+            if (actor != await VirtualOperations.RequireAdministrator(Access, current.Token))
+                throw new UnauthorizedAccessException();
+            if (pending == current) (attached, free, notice) = devices;
+        }
+        catch (InvalidOperationException ex) { if (pending == current) notice = ex.Message; }
+        catch { if (pending == current) notice = "Could not check PCI devices. Refresh and check your administrator access."; }
+        finally
+        {
+            if (pending == current)
+            {
+                pending = null;
+                loading = false;
+            }
+        }
+    }
+
+    public void Dispose() => pending?.Cancel();
+}

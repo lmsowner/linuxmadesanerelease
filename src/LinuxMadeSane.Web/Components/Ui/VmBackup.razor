@@ -1,0 +1,86 @@
+@* Copyright (c) 2026 LMS Developer. See LICENSE.md. *@
+@using LinuxMadeSane.Web.Services.Virtualisation
+@using LinuxMadeSane.Core.Abstractions
+@inject BackupPlanner Backups
+@inject IHostAdministrationContext Access
+
+<details class="vm-backups">
+    <summary>Backups and recovery</summary>
+    <p class="meta-text">Back up all attached VM disks, machine settings and UEFI data. Keep another copy off this server in case the drive fails.</p>
+    <div class="backup-actions">
+        @if (Guest is { Managed: true } guest)
+        {
+            <UiCommandButton Label="Back up machine" Glyph="UiIconGlyph.Save" OnClick="() => Requested.InvokeAsync(new BackupRequest(guest.Id))" Disabled="@(Disabled || busy || guest.State != "shut off")" />
+            @if (guest.State != "shut off") { <span class="meta-text">Shut down the machine first.</span> }
+        }
+        <UiCommandButton Label="@(entries == null ? "Show backups" : "Refresh backups")" Glyph="UiIconGlyph.Refresh" Disabled="@(Disabled || busy)" OnClick="LoadAsync" />
+    </div>
+    @if (error != null) { <p role="alert">@error</p> }
+    @if (entries is { Length: 0 }) { <p class="meta-text">No backups found.</p> }
+    @if (entries is { Length: > 0 })
+    {
+        <UiSelectField TValue="string" Label="Recovery copy" @bind-Value="selection">
+            @foreach (var entry in entries)
+            {
+                <option value="@entry.ArchiveId">@entry.Created.ToString("dd MMM yyyy, HH:mm:ss 'UTC'") · @(Guest?.Name ?? entry.GuestId.ToString()) · @entry.ArchiveId.ToString("N")[..8]</option>
+            }
+        </UiSelectField>
+        @if (entries.FirstOrDefault(e => e.ArchiveId.ToString() == selection) is { } copy)
+        {
+            <p class="meta-text">For an off-site copy, securely transfer the entire folder. It contains the machine’s private data.</p>
+            <code>@BackupPlanner.Archive(copy.GuestId, copy.ArchiveId)</code>
+            <UiTextField Label="New machine name" @bind-Value="newName" maxlength="63" />
+            <UiCheckboxField Label="Reconnect saved networks with new MAC addresses" @bind-Value="networks" />
+            <UiCheckboxField Label="Restore the original Start with host setting" @bind-Value="autostart" />
+            <p class="meta-text">The restored VM starts out shut down. Leave both options off to test it in isolation.</p>
+            <UiCommandButton Label="Review restore" Glyph="UiIconGlyph.ArrowRight" Disabled="@(Disabled || busy || string.IsNullOrWhiteSpace(newName))"
+                OnClick="() => Requested.InvokeAsync(new BackupRequest(copy.GuestId, copy.ArchiveId, newName?.Trim(), networks, autostart))" />
+        }
+    }
+</details>
+
+@code {
+    [Parameter] public GuestInfo? Guest { get; set; }
+    [Parameter] public EventCallback<BackupRequest> Requested { get; set; }
+    [Parameter] public bool Disabled { get; set; }
+
+    private BackupEntry[]? entries;
+    private Guid? displayed;
+    private bool networks, autostart;
+    private string selected = "";
+    private string selection
+    {
+        get => selected;
+        set { selected = value; networks = autostart = false; }
+    }
+    private string? newName, error;
+    private bool busy;
+
+    protected override void OnParametersSet()
+    {
+        if (displayed == Guest?.Id) return;
+        displayed = Guest?.Id;
+        entries = null;
+        error = null;
+        newName = Guest?.Name + "-recovered";
+    }
+
+    private async Task LoadAsync()
+    {
+        if (busy || Disabled) return;
+        busy = true;
+        entries = null;
+        error = null;
+        var guest = Guest?.Id;
+        try
+        {
+            var actor = await VirtualOperations.RequireAdministrator(Access, default);
+            var items = await Backups.ListAsync(guest, default);
+            if (actor != await Access.GetAdministratorIdAsync() || guest != Guest?.Id) return;
+            entries = items;
+            selection = entries.FirstOrDefault()?.ArchiveId.ToString() ?? "";
+        }
+        catch { error = "Unable to list recovery copies. Check your access and the image storage folder."; }
+        finally { busy = false; }
+    }
+}

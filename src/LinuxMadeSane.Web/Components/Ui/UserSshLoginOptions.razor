@@ -4,6 +4,7 @@
 @using LinuxMadeSane.Application.Contracts.Shares
 @using LinuxMadeSane.Core.Enums
 @using LinuxMadeSane.Core.Models.Shares
+@inject LinuxMadeSane.Core.Abstractions.IHostAdministrationContext HostAdmin
 @inject IShareManagementService Shares
 @inject ISshAdminService SshAdmin
 @inject IUserCredentialTrialService Trials
@@ -193,6 +194,11 @@
 
     private async Task StartReviewTrialAsync()
     {
+        if (await HostAdmin.GetAdministratorIdAsync() is null)
+        {
+            message = "Host administrator access is required. Reload this page to continue.";
+            return;
+        }
         if (!CanAdminister || review is null) return;
         busy = true;
         try
@@ -208,6 +214,11 @@
 
     private async Task ConfirmAsync()
     {
+        if (await HostAdmin.GetAdministratorIdAsync() is null)
+        {
+            message = "Host administrator access is required. Reload this page to continue.";
+            return;
+        }
         if (trial is null) return;
         busy = true;
         try
@@ -224,6 +235,11 @@
 
     private async Task RevertAsync()
     {
+        if (await HostAdmin.GetAdministratorIdAsync() is null)
+        {
+            message = "Host administrator access is required. Reload this page to continue.";
+            return;
+        }
         if (trial is null) return;
         busy = true;
         try
@@ -249,6 +265,11 @@
 
     private async Task SaveSudoAsync()
     {
+        if (await HostAdmin.GetAdministratorIdAsync() is null)
+        {
+            sudoMessage = "Host administrator access is required. Reload this page to continue.";
+            return;
+        }
         if (!CanAdminister || review is null || sudoMode is not { } mode || busy) return;
         busy = true;
         try

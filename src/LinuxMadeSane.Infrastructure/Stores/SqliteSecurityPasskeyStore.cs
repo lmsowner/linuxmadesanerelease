@@ -6,6 +6,7 @@ using LinuxMadeSane.Core.Models;
 using LinuxMadeSane.Infrastructure.Persistence;
 using LinuxMadeSane.Infrastructure.Persistence.Entities;
 using Microsoft.EntityFrameworkCore;
+using LinuxMadeSane.Core.Security;
 
 namespace LinuxMadeSane.Infrastructure.Stores;
 
@@ -54,6 +55,7 @@ public sealed class SqliteSecurityPasskeyStore : ISecurityPasskeyStore
 
     public async Task SaveAsync(SecurityPasskeyCredential credential, CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.AccountChange);
         var entity = await dbContext.Set<SecurityPasskeyCredentialEntity>()
             .SingleOrDefaultAsync(existing => existing.Id == credential.Id, cancellationToken);
 
@@ -98,6 +100,7 @@ public sealed class SqliteSecurityPasskeyStore : ISecurityPasskeyStore
 
     public async Task DeleteAsync(Guid id, CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.AccountChange);
         var entity = await dbContext.Set<SecurityPasskeyCredentialEntity>()
             .SingleOrDefaultAsync(credential => credential.Id == id, cancellationToken);
 

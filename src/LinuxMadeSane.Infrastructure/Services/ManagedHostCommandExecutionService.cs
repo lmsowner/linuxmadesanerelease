@@ -3,6 +3,7 @@
 
 using System.Text;
 using LinuxMadeSane.Core.Abstractions;
+using LinuxMadeSane.Core.Security;
 using LinuxMadeSane.Core.Models;
 using LinuxMadeSane.Core.Models.Ai;
 using LinuxMadeSane.Core.Models.RdpOptimizer;
@@ -19,6 +20,7 @@ public sealed class ManagedHostCommandExecutionService(
 {
     public async Task<CommandExecutionResult> InstallAsync(ManagedHost host, string publicKey, CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.AccountChange);
         if (string.IsNullOrWhiteSpace(publicKey)) throw new InvalidOperationException("A public key is required.");
         var command = SshAuthorizedKeyInstallCommandBuilder.Build(publicKey);
         if (!AiLocalMachine.IsLocalMachine(host.Id))
@@ -40,6 +42,7 @@ public sealed class ManagedHostCommandExecutionService(
     public Task<CommandExecutionResult> InstallForLoginAsync(ManagedHost host, string publicKey, string username,
         ManagedHostConnectionSecrets? login, CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.AccountChange);
         if (AiLocalMachine.IsLocalMachine(host.Id) || string.IsNullOrWhiteSpace(username) ||
             (login is null ? username != host.Username : !login.HasAnyValue))
             throw new InvalidOperationException("Choose a remote SSH account with saved credentials.");
@@ -75,6 +78,7 @@ public sealed class ManagedHostCommandExecutionService(
         IProgress<CommandExecutionUpdate>? progress,
         CancellationToken cancellationToken)
     {
+        PortalOperationGuard.Demand(PortalOperation.TerminalCommand);
         cancellationToken.ThrowIfCancellationRequested();
 
         if (string.IsNullOrWhiteSpace(commandText))
@@ -160,7 +164,7 @@ public sealed class ManagedHostCommandExecutionService(
 
         try
         {
-            logger.LogInformation("Executing SSH command for host {HostId}: {CommandText}", host.Id, commandText);
+            logger.LogInformation("Executing SSH command for host {HostId}", host.Id);
 
             await client.ConnectAsync(cancellationToken);
 
@@ -200,27 +204,22 @@ public sealed class ManagedHostCommandExecutionService(
         // waits for completion, leaving both streams exclusively to these readers.
         var execution = command.ExecuteAsync(token);
         var stdin = input is null ? Task.CompletedTask : WriteInputAsync(command.CreateInputStream(), input, token);
-        await Task.WhenAll(execution,
-            PumpStreamAsync(command.OutputStream, CommandExecutionOutputChannel.StandardOutput, output, progress, token),
-            PumpStreamAsync(command.ExtendedOutputStream, CommandExecutionOutputChannel.StandardError, error, progress, token), stdin);
+        var stdout = PumpStreamAsync(command.OutputStream, CommandExecutionOutputChannel.StandardOutput, output, progress, token);
+        var stderr = PumpStreamAsync(command.ExtendedOutputStream, CommandExecutionOutputChannel.StandardError, error, progress, token);
+        await Task.WhenAll(execution, stdout, stderr, stdin);
+        if (!stdout.Result || !stderr.Result)
+            return (string.Empty, CompleteCommandOutput.Failure, -1);
         return (output.ToString(), error.ToString(), command.ExitStatus ?? -1);
     }
 
-    internal static async Task PumpStreamAsync(
+    internal static async Task<bool> PumpStreamAsync(
         Stream stream, CommandExecutionOutputChannel channel, StringBuilder builder,
         IProgress<CommandExecutionUpdate>? progress, CancellationToken token)
     {
-        // A decoder must retain partial UTF-8 characters across stream buffers.
         using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, leaveOpen: true);
-        var buffer = new char[4096];
-        while (true)
-        {
-            var count = await reader.ReadAsync(buffer.AsMemory(), token);
-            if (count == 0) break;
-            var chunk = new string(buffer, 0, count);
-            builder.Append(chunk);
-            progress?.Report(new CommandExecutionOutputUpdate(channel, chunk, false, DateTimeOffset.UtcNow));
-        }
+        return await CompleteCommandOutput.CopyAsync(reader, builder, false,
+            progress is null ? null : chunk => progress.Report(new CommandExecutionOutputUpdate(
+                channel, chunk, false, DateTimeOffset.UtcNow)), token);
     }
 
     private static async Task WriteInputAsync(

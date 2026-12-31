@@ -7,6 +7,9 @@ public sealed class ApplicationUpdateOptions
 {
     public string Channel { get; set; } = "stable";
 
+    // Scheduling and permission to invoke an installer are separate decisions.
+    public bool AllowManagedInstallation { get; set; } = true;
+
     public bool Enabled { get; set; } = true;
 
     public string ManifestUrl { get; set; } = "https://www.linuxmadesane.com/api/downloads/manifest";

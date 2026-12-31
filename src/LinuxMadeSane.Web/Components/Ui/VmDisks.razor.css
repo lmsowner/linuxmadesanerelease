@@ -1,0 +1,25 @@
+/* Copyright (c) 2026 LMS Developer. See LICENSE.md. */
+.vm-disks { container-type:inline-size; display:grid; grid-template-columns:minmax(0,1fr); gap:.65rem; justify-items:start; }
+h2 { margin:0; font-size:var(--lms-section-size); }
+p { margin:0; }
+table { width:100%; }
+.right { text-align:right; }
+td { white-space:normal; text-align:left; overflow-wrap:anywhere; vertical-align:middle; font-size:var(--lms-body-size); }
+td[data-label] { white-space:nowrap; font-variant-numeric:tabular-nums; }
+td .meta-text { margin-top:.2rem; }
+.actions, .controls, .add { display:flex; flex-wrap:wrap; gap:.6rem; align-items:end; max-width:100%; }
+.actions { justify-content:flex-end; align-items:center; }
+.add { column-gap:1.75rem; }
+.controls ::deep .ui-field-shell { min-width:0; max-width:100%; }
+.controls ::deep .ui-control-input { width:8rem; max-width:100%; }
+.controls ::deep :is(.ui-select-input, .ui-control-input) { min-height:1.82rem; font-size:var(--lms-detail-size); line-height:1.1; }
+.controls ::deep .ui-command-button, .actions ::deep .ui-command-button { flex:none; }
+@container (max-width:48rem) {
+    table, tbody { display:block; }
+    thead { position:absolute; clip-path:inset(100%); width:1px; height:1px; overflow:hidden; }
+    tr { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:.45rem; padding:.65rem 0; border-top:1px solid var(--color-line); }
+    table.data-table tbody tr td { display:block; padding:0; border:0; }
+    td[data-label]::before { content:attr(data-label); display:block; font-size:var(--lms-detail-size); opacity:.75; }
+    td:only-child, td:nth-child(5) { grid-column:1 / -1; }
+    .actions { justify-content:flex-start; }
+}

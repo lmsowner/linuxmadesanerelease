@@ -19,11 +19,11 @@ public sealed record NotificationOverview(NotificationSettings Settings, Guid Re
     DateTimeOffset? NextDigestUtc, DateTimeOffset? LastMailUtc, string Status, string Warning,
     int Pending, int AlertAttempts, int Critical, int High, DateTimeOffset? ScanTimeUtc, IReadOnlyList<ActivityRow> Rows);
 
-public sealed class NotificationService(IServiceScopeFactory scopes, ISavedCredentialAccessContext access, TimeProvider clock)
+public sealed class NotificationService(IServiceScopeFactory scopes, IHostAdministrationContext access, TimeProvider clock)
 {
     private async Task AuthorizeAsync(CancellationToken ct)
     {
-        if (await access.GetAuthenticatedUserIdAsync(ct) is null)
+        if (await access.GetAdministratorIdAsync(ct) is null)
             throw new UnauthorizedAccessException("Administrator access is required for notification settings.");
     }
 

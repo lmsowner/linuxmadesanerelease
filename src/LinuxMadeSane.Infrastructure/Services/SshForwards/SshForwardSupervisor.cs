@@ -83,7 +83,7 @@ public sealed class SshForwardSupervisor(SshForwardStore store, ISshForwardProce
             {
                 var rule = SshForwardDefinition.Validate(input);
                 statuses[rule.Id] = new("Connecting", $"Connecting to {rule.Username}@{rule.Server}:{rule.SshPort}.", null, lastFailure, retries, LastFailureDetail: lastFailureDetail);
-                var credential = await credentials.ResolveAsync(rule.CredentialId, token);
+                var credential = await credentials.ResolveAsync(rule, token);
                 SshPortForwardService.ValidateCredential(rule, credential);
                 process = await processes.StartAsync(rule, credential, token);
                 var deadline = DateTimeOffset.UtcNow.AddSeconds(35); DateTimeOffset? connected = null; string? recordedTrafficError = null;

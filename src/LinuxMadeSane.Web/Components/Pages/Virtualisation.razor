@@ -1,0 +1,512 @@
+@page "/virtualisation"
+@page "/virtualisation/{Section}"
+@rendermode InteractiveServer
+@implements IDisposable
+@using LinuxMadeSane.Web.Services.Virtualisation
+@inject VirtualInventory Inventory
+@inject VirtualOperations Operations
+@inject Provisioner Provisioning
+@inject OsDiscovery Discovery
+
+<PageTitle>Virtualisation | Linux Made Sane</PageTitle>
+<div class="page-shell vm-page">
+    <UiHeroPanel Title="Virtualisation" Compact="true">
+        <Actions>
+            @if (host is { Libvirt: true, Kvm: true } && Tab == "machines")
+            {
+                <UiCommandButton Label="Create Virtual Machine" Glyph="UiIconGlyph.Plus" Disabled="@Locked" OnClick="() => OpenWizard(null)" />
+            }
+            <UiCommandButton Label="Refresh" Glyph="UiIconGlyph.Refresh" Disabled="@(busy || review != null)" OnClick="Refresh" />
+        </Actions>
+    </UiHeroPanel>
+    <VmTabs Active="@Tab" />
+    @if (error != null && (selected == null || host == null)) { <p class="callout error" role="alert">@error</p> }
+    @if (setupCheck != null || jobs.FirstOrDefault() is { Status: "Running" })
+    {
+        <VmProgress Installing="@(installing != null)" Checking="@setupCheck" Job="@jobs.FirstOrDefault()" />
+    }
+    else if (busy) { <p class="meta-text" role="status">Checking this host…</p> }
+    @if (host is { } h)
+    {
+        @if (wizard)
+        {
+            <div hidden="@(review != null)" class="vm-create" tabindex="-1" @ref="wizardElement">
+                <UiPanel>
+                    <VmWizard Host="h" RefreshNetworks="Refresh" Images="images" InitialImage="@initialImage" SearchSize="searchSize" ContinueDownload="continueDownload" Requested="@(r => Review(r))" Cancelled="Close" />
+                </UiPanel>
+            </div>
+        }
+        @if (selected == null && review is { } globalPlan)
+        {
+            <UiPanel>@ReviewPanel(globalPlan)</UiPanel>
+        }
+        @if (!canChange)
+        {
+            <p class="meta-text">This connection allows viewing only. Changes and guest consoles are unavailable.</p>
+        }
+        @if (setupCheck == null && jobs.FirstOrDefault() is { Status: not "Running" } latest && (latest.Status is not ("Completed" or "Sent") || (latest.Finished ?? latest.Started) > DateTimeOffset.UtcNow.AddMinutes(-5)))
+        {
+            <div class="callout" role="status"><strong>@latest.Action · @latest.Status</strong> @(latest.Status == "Completed" ? "" : latest.Message)</div>
+        }
+        @if (Tab == "settings")
+        {
+            <UiPanel>
+                <h2>Host checks</h2>
+                <dl>
+                    <dt>System</dt><dd>@h.Os · @h.Architecture</dd>
+                    <dt>KVM device</dt><dd>@(h.Kvm ? "Available" : "Unavailable")</dd>
+                    <dt>Nested virtualisation</dt><dd>@h.Nested</dd>
+                    <dt>Firewall</dt><dd>@h.Firewall</dd>
+                    <dt>Packages</dt><dd>@Describe(h.Packages)</dd>
+                    <dt>Services</dt><dd>@Describe(h.Services)</dd>
+                    <dt>Bridges</dt><dd>@Describe(h.Bridges)</dd>
+                    <dt>Host routes</dt><dd>@Describe(h.Routes)</dd>
+                    <dt>Docker networks</dt><dd>@Describe(h.DockerNetworks)</dd>
+                </dl>
+                @foreach (var warning in h.Warnings) { <p class="meta-text">@warning</p> }
+            </UiPanel>
+            <UiPanel>
+                <h2>Recent changes</h2>
+                @foreach (var job in jobs)
+                {
+                    <details>
+                        <summary>@job.Started.ToString("dd MMM yyyy HH:mm 'UTC'") · @job.Action · @job.Status</summary>
+                        <p>@job.Message</p>
+                        <p class="meta-text">Operation @job.Id · @(job.Administrator == Guid.Empty ? "Local administrator" : job.Administrator.ToString())</p>
+                        <p class="vm-review">@job.Review</p>
+                    </details>
+                }
+                @if (jobs.Length == 0) { <p>No changes recorded.</p> }
+            </UiPanel>
+        }
+        else if (Tab == "networks")
+        {
+            <VmNetworks @key="Machine" Machine="@Machine" Host="h" Disabled="@Locked" Requested="Review" />
+        }
+        else if (Tab == "disks")
+        {
+            <UiPanel>
+                @if (!h.Libvirt) { <p>Set up virtualisation to manage VM disks.</p> }
+                else if (canChange)
+                {
+                    <VmDisks @key="h" Host="h" Disabled="Locked" Requested="Review" />
+                }
+                else { <p>Disk management requires host administrator access.</p> }
+            </UiPanel>
+        }
+        else if (Tab == "images")
+        {
+            <VmLibrary Images="images" Host="h" Disabled="@Locked" Create="OpenWizard" Remove="@(file => Review(file))" />
+            <UiPanel>
+                @if (h.Libvirt) { <VmBackup Disabled="@Locked" Requested="@(r => Review(r))" /> }
+                <h2>Storage pools</h2>
+                @foreach (var pool in h.Pools)
+                {
+                    <p><strong>@pool.Name</strong> · @pool.Path · @(pool.Active ? $"{pool.FreeGiB} GiB free of {pool.CapacityGiB} GiB" : "Stopped")</p>
+                }
+                @if (h.Pools.Length == 0) { <p>No storage pools detected.</p> }
+            </UiPanel>
+            @if (h.Libvirt && h.Kvm) { @Catalogue(h) }
+        }
+        else
+        {
+            <UiPanel Compact="true">
+                <div class="capacity">
+                    <span><strong>@h.CpuCount logical CPUs</strong> · @VmSizing.Cpu(h.Guests.Sum(g => g.Vcpus)) assigned</span>
+                    <span><strong>@Size(h.AvailableMiB) RAM available</strong> · @Size(h.Guests.Sum(g => g.MemoryMiB)) assigned</span>
+                    <span><strong>@h.FreeGiB GiB disk free</strong> · @h.StorageGiB GiB total</span>
+                    <span><strong>VMs · @h.Guests.Count(g => g.State == "running") running</strong> · @h.Guests.Count(g => g.State == "shut off") stopped</span>
+                </div>
+            </UiPanel>
+            @if (setupCheck == null && jobs.FirstOrDefault() is not { Status: "Running", Action: VirtualSetup.Title } &&
+                (!h.Kvm || !h.Libvirt || !h.Packages.Contains("cloud-image-utils") && h.Distribution is ("ubuntu" or "debian")))
+            {
+                <UiPanel>
+                    <h2>@(!h.Kvm ? "Hardware acceleration is unavailable" : h.Libvirt ? "Finish setting up cloud images" : "Set up this host")</h2>
+                    <p>@(!h.Kvm ? "Enable virtualisation in the firmware or allow nested virtualisation on the parent host. LMS requires KVM." :
+                        h.Libvirt ? "Install the tools that prepare accounts and SSH keys for cloud images." : h.VirshInstalled ? "Check the libvirt socket and administrator permissions in Settings." : "Set up this host to run virtual machines.")</p>
+                    @if (h.Kvm)
+                    {
+                        <UiCommandButton Label="Set up virtualisation" Glyph="UiIconGlyph.Plus" Disabled="@Locked" OnClick="() => Review(new SetupRequest())" />
+                    }
+                </UiPanel>
+            }
+            @if (h.Libvirt && h.Kvm && h.Guests.Length == 0 && h.GuestInventoryComplete)
+            {
+                @if (images.Count > 0)
+                {
+                    <VmLibrary Images="images" Host="h" Disabled="@Locked" Create="OpenWizard" Remove="@(file => Review(file))" />
+                }
+                @Catalogue(h)
+            }
+            else if (h.Libvirt)
+            {
+                <UiPanel>
+                    @if (!h.GuestInventoryComplete) { <p class="callout">Some machine details are missing. Totals may be incomplete.</p> }
+                    <div class="vm-list">
+                        <table class="data-table vm-table" aria-label="Virtual machines">
+                            <thead><tr>
+                                @Header(VmOrder.Column.Name, "Name")
+                                @Header(VmOrder.Column.State, "State")
+                                @Header(VmOrder.Column.System, "System")
+                                @Header(VmOrder.Column.Cpu, "CPU")
+                                @Header(VmOrder.Column.Memory, "Memory")
+                                @Header(VmOrder.Column.Disk, "Disk")
+                                @Header(VmOrder.Column.Address, "IP address")
+                                @Header(VmOrder.Column.Network, "Network")
+                                <th scope="col">Actions</th>
+                            </tr></thead>
+                            @foreach (var g in order.Rows(h))
+                            {
+                                var expanded = selected == g.Id;
+                                var panelId = $"vm-panel-{g.Id:N}";
+                                <tbody @key="g.Id" class="@(expanded ? "is-open" : null)">
+                                    <tr class="vm-summary" @onclick="() => Toggle(g.Id)">
+                                        <td class="vm-name">
+                                            <UiButton Class="vm-toggle" Variant="UiButtonVariant.Ghost" aria-expanded="@(expanded ? "true" : "false")"
+                                                      aria-controls="@(expanded ? panelId : null)">@g.Name</UiButton>
+                                        </td>
+                                        <td class="vm-state" data-label="State">@g.State</td>
+                                        <td data-label="System"><span class="vm-cut" title="@g.Os">@g.Os</span></td>
+                                        <td class="vm-cpu">@VmSizing.Cpu(g.Vcpus)</td>
+                                        <td data-label="Memory">@Size(g.MemoryMiB)</td>
+                                        <td data-label="Disk">@g.DiskGiB GiB</td>
+                                        <td data-label="IP address">
+                                            <span class="vm-cut" title="@Describe(g.Addresses)">@(VmOrder.Address(g) ?? "—")</span>
+                                        </td>
+                                        <td class="vm-network" data-label="Network" @onclick:stopPropagation="true">
+                                            @{ var networkLabel = VmAdapterPicker.Summary(h, g); }
+                                            @if (g.Managed && canChange)
+                                            {
+                                                <UiCommandButton Label="@(g.Adapters.Length == 0 ? "Add adapter" : networkLabel)"
+                                                    Title="Network adapters" Glyph="UiIconGlyph.Connection" Disabled="@Locked" OnClick="() => OpenAdapter(g.Id)" />
+                                            }
+                                            else { <span>@networkLabel</span> }
+                                        </td>
+                                        <td class="vm-controls" @onclick:stopPropagation="true">
+                                            <div class="vm-row">
+                                                @if (g.Managed && canChange && g.State == "running")
+                                                {
+                                                    <VmConsoleLink Id="g.Id" />
+                                                }
+                                                @if (g.Managed && g.State is "running" or "shut off")
+                                                {
+                                                    var action = g.State == "running" ? GuestAction.Shutdown : GuestAction.Start;
+                                                    <UiCommandButton Label="@(action == GuestAction.Start ? "Start" : "Shut down")" Disabled="@Locked"
+                                                        Glyph="@(action == GuestAction.Start ? UiIconGlyph.Run : UiIconGlyph.Stop)" OnClick="() => ReviewFor(g.Id, new GuestRequest(g.Id, action))" />
+                                                }
+                                                @if (g.Managed && canChange && g.State == "running" && g.FirmwareStart)
+                                                {
+                                                    <UiCommandButton Label="Force stop" Title="Cut power immediately. Unsaved work will be lost."
+                                                        Glyph="UiIconGlyph.Interrupt" Disabled="@Locked"
+                                                        OnClick="() => ReviewFor(g.Id, new GuestRequest(g.Id, GuestAction.ForceStop) { Instance = g.Instance })" />
+                                                }
+                                                @if (g.Managed && canChange && g.State == "shut off")
+                                                {
+                                                    <UiCommandButton Label="Delete VM" Title="Choose what to do with the disks" Glyph="UiIconGlyph.Delete" Disabled="@Locked" OnClick="() => OpenDeletion(g.Id)" />
+                                                }
+                                            </div>
+                                        </td>
+                                    </tr>
+                                    @if (expanded)
+                                    {
+                                        <tr class="vm-expanded">
+                                            <td colspan="9">
+                                                <section class="vm-settings" id="@panelId" aria-label="@($"Settings for {g.Name}")">
+                                                    @if (error != null) { <p class="callout error" role="alert">@error</p> }
+                                                    @if (review is { } plan) { @ReviewPanel(plan) }
+                                                    <fieldset hidden="@(review != null)" disabled="@Locked">
+                                                        @if (deleting && canChange && g.Managed && g.State == "shut off")
+                                                        {
+                                                            <VmDisks @key="h" Host="h" Guest="g" Deleting="true" Disabled="Locked"
+                                                                     Requested="@(r => ReviewFor(g.Id, r))" Cancelled="Close" />
+                                                        }
+                                                        else
+                                                        {
+                                                            <VmMachinePanel @key="g" Host="h" Images="images" Guest="g" CanChange="canChange" Disabled="Locked"
+                                                                            @bind-Section="pane" @bind-Section:after="ClearError"
+                                                                            Requested="@(r => ReviewFor(g.Id, r))" Refresh="Refresh" />
+                                                        }
+                                                    </fieldset>
+                                                </section>
+                                            </td>
+                                        </tr>
+                                    }
+                                </tbody>
+                            }
+                        </table>
+                    </div>
+                    @if (h.Guests.Length == 0) { <p class="meta-text">No virtual machines found on this host.</p> }
+                </UiPanel>
+            }
+        }
+    }
+</div>
+@code {
+    [SupplyParameterFromQuery(Name = "machine")] private string? Machine { get; set; }
+    [Parameter] public string? Section { get; set; }
+    private string Tab => Section?.ToLowerInvariant() ?? "machines";
+    private HostInventory? host;
+    private string? setupCheck;
+    private string? initialImage;
+    private ProvisionSize? searchSize;
+    private void OpenWizard(string? id) => OpenWizard(id, null);
+    private void OpenWizard(string? id, ProvisionSize? suggested)
+    {
+        if (Locked) return;
+        Close();
+        focusWizard = true;
+        continueDownload = null;
+        initialImage = id;
+        searchSize = suggested;
+        wizard = true;
+    }
+    private bool canChange;
+    private bool busy, wizard, confirmed, watching;
+    private bool Locked => review != null || !canChange || busy || jobs.Any(j => j.Status == "Running");
+    private ElementReference reviewElement, wizardElement;
+    private bool focusReview, focusWizard;
+    private int contextVersion;
+    private RenderFragment ReviewPanel(VirtualReview plan) => @<section class="vm-confirm" tabindex="-1" @ref="reviewElement" aria-label="Review changes">
+        <h2>@(plan.Sizing?.Image is { } media ? $"Install {media.Name}" : plan.Action)</h2>
+        @if (sizing != null && allocation != null)
+        {
+            <VmResourcePicker Sizing="sizing" @bind-Value="allocation" @bind-Value:after="ResetConfirmation" Disabled="@(busy || !canChange)" />
+            <p class="meta-text">@(sizing.CanFit
+                ? "LMS saves these settings with the image. Next, choose a machine name and network. No resources are reserved yet."
+                : "You can download the image now and create the VM when there’s room.")</p>
+        }
+        <div class="vm-review">@plan.Summary</div>
+        @if (!plan.SimpleReview)
+        {
+            <UiCheckboxField Label="@(plan.DeletesStorage ? "I understand that the listed disks and their data will be permanently deleted" : "I have reviewed these changes and want to proceed")" @bind-Value="confirmed" />
+        }
+        <div class="tools">
+            <UiCommandButton Label="@(sizing == null ? plan.Action : sizing.CanFit ? "Download and continue" : "Download only")"
+                             Glyph="@(plan.Eject ? UiIconGlyph.Eject : plan.DeletesStorage ? UiIconGlyph.Delete : sizing == null ? UiIconGlyph.Save : UiIconGlyph.Download)" Disabled="@(!plan.SimpleReview && !confirmed || busy || !canChange || InvalidSize)" OnClick="Confirm" />
+            <UiCommandButton Label="Cancel" HideIcon="true" OnClick="ReturnToSettings" />
+        </div>
+    </section>;
+    private VirtualReview? review;
+    private VmSizing? sizing;
+    private ProvisionSize? allocation;
+    private Guid? installing, continueDownload;
+    private bool InvalidSize => sizing is { CanFit: true } && (allocation == null || !sizing.Fits(allocation));
+    private void ResetConfirmation() => confirmed = false;
+    private VirtualJob[] jobs = [];
+    private IReadOnlyList<ProvisionImage> images = [];
+    private void ReturnToSettings()
+    {
+        CancelReview();
+        focusWizard = wizard;
+    }
+    private void CancelReview()
+    {
+        focusReview = false;
+        if (review != null) Operations.DiscardReview(review.Id);
+        review = null;
+        sizing = null;
+        allocation = null;
+        confirmed = false;
+    }
+    private async Task SelectImage(VmInstallChoice choice)
+    {
+        switch (choice)
+        {
+            case VmInstallChoice.Existing cached: OpenWizard(cached.Id, cached.Suggested); break;
+            case VmInstallChoice.Download download: await Review(download.Image, download.Suggested); break;
+            case VmInstallChoice.Import import: await Review(import.Link, import.Suggested); break;
+        }
+    }
+
+    private Task Review(object request) => Review(request, null);
+    private async Task Review(object request, ProvisionSize? suggested, Guid? owner = null)
+    {
+        if (Locked || request is ProvisionRequest && !wizard) return;
+        if (owner != null)
+        {
+            if (selected != owner) { Close(); selected = owner; }
+        }
+        else if (request is not ProvisionRequest) Close();
+        var version = contextVersion;
+        if (request is SetupRequest) setupCheck = "Checking the host and preparing your review…";
+        try
+        {
+            await Attempt(async token =>
+            {
+                var plan = await Operations.ReviewAsync(request, token, suggested);
+                if (version != contextVersion || lifetime.IsCancellationRequested)
+                {
+                    Operations.DiscardReview(plan.Id);
+                    return;
+                }
+                // These explicit actions still use the same authorisation, revalidation and job journal.
+                if (request is GuestRequest guest && owner == guest.Id && RunsImmediately(guest.Action) ||
+                    request is AdapterRequest { QuickConnect: true, Add: true } adapter && owner == adapter.Guest)
+                {
+                    await Operations.ConfirmAsync(plan.Id, token);
+                    await Load(token);
+                    return;
+                }
+                focusReview = true;
+                sizing = plan.Sizing;
+                allocation = sizing?.Initial;
+                review = plan;
+            });
+        }
+        finally { setupCheck = null; }
+    }
+    internal static bool RunsImmediately(GuestAction action) =>
+        action is GuestAction.Start or GuestAction.Firmware or GuestAction.ForceStop or GuestAction.Shutdown or GuestAction.Restart or GuestAction.Enable or GuestAction.Disable;
+
+    private async Task Confirm()
+    {
+        if (busy || !canChange || review == null || !review.SimpleReview && !confirmed || InvalidSize) return;
+        var id = review.Id;
+        wizard = false;
+        if (review.Action == VirtualSetup.Title) setupCheck = "Checking the approved changes before installation…";
+        var selectedSize = sizing is { CanFit: true } ? allocation : null;
+        review = null;
+        confirmed = false;
+        try
+        {
+            await Attempt(async token =>
+            {
+                await Operations.ConfirmAsync(id, token, selectedSize);
+                if (selectedSize != null) installing = id;
+                await Load(token);
+            });
+        }
+        finally { setupCheck = null; }
+    }
+    private OsProvider? provider;
+    private async Task Load(CancellationToken token)
+    {
+        canChange = await Operations.CanChangeAsync(token);
+        jobs = canChange ? await Operations.HistoryAsync(token) : [];
+        if (host == null || jobs.All(j => j.Status != "Running")) host = await Inventory.ReadAsync(token);
+        if (!watching && jobs.Any(j => j.Status == "Running")) _ = Watch(token);
+
+        if (host != null && jobs.All(j => j.Status != "Running"))
+        {
+            if (selected != null && !host.Guests.Any(g => g.Id == selected)) Close();
+            images = await Provisioning.ImagesAsync(token);
+            if (installing is Guid download)
+            {
+                installing = null;
+                if (canChange && jobs.Any(j => j.Id == download && j.Status == "Completed") &&
+                    images.FirstOrDefault(i => i.Download?.DownloadId == download) is { } ready)
+                {
+                    Close();
+                    focusWizard = true;
+                    initialImage = ready.Id;
+                    searchSize = null;
+                    continueDownload = download;
+                    wizard = true;
+                }
+            }
+            provider = null;
+            if (canChange && host.Libvirt && host.Kvm)
+            {
+                try { provider = await Discovery.AvailableAsync(token); }
+                catch (Exception) when (!token.IsCancellationRequested) { /* Direct imports still work without AI. */ }
+            }
+        }
+    }
+    private async Task Watch(CancellationToken token)
+    {
+        watching = true;
+        try
+        {
+            while (jobs.Any(j => j.Status == "Running"))
+            {
+                await Task.Delay(2000, token);
+                if (busy) continue;
+                await Attempt(Load, background: true);
+                StateHasChanged();
+                if (error != null) break;
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        finally { watching = false; }
+    }
+    private Guid? selected;
+    private VmMachinePanel.Pane pane;
+    private Task ReviewFor(Guid id, object request) => Review(request, null, id);
+    private void ClearError() => error = null;
+    private void Toggle(Guid id)
+    {
+        var collapse = selected == id;
+        Close();
+        if (!collapse) selected = id;
+    }
+    private bool deleting;
+    private void OpenDeletion(Guid id)
+    {
+        if (Locked) return;
+        Close();
+        selected = id;
+        deleting = true;
+    }
+    private async Task OpenAdapter(Guid id)
+    {
+        if (Locked) return;
+        Close();
+        selected = id;
+        pane = VmMachinePanel.Pane.Network;
+        await Refresh();
+    }
+    private readonly VmOrder order = new();
+    private RenderFragment Header(VmOrder.Column column, string label) =>
+        @<th scope="col" aria-sort="@(order.Active == column ? order.Descending ? "descending" : "ascending" : null)">
+            <button type="button" class="vm-sort" title="@($"Sort by {label}")" @onclick="() => order.Select(column)">
+                @label<span aria-hidden="true">@(order.Active == column ? order.Descending ? "▼" : "▲" : "")</span>
+            </button>
+        </th>;
+    private string? error;
+    private RenderFragment Catalogue(HostInventory h) => @<VmCatalogue Host="h" Images="images" Disabled="@Locked"
+        Provider="@(canChange ? provider : null)" Import="@(link => Review(link))" Selected="SelectImage" />;
+    private readonly CancellationTokenSource lifetime = new();
+    private void Close()
+    {
+        contextVersion++;
+        CancelReview();
+        selected = null;
+        deleting = false;
+        pane = VmMachinePanel.Pane.Overview;
+        focusWizard = wizard = false;
+        error = null;
+    }
+    private static string Describe(string[] values) => values.Length == 0 ? "None reported" : string.Join(", ", values);
+    private static string Size(long mib) => mib >= 1024 ? $"{mib / 1024d:0.#} GiB" : $"{mib} MiB";
+    protected override void OnParametersSet() { installing = null; Close(); }
+    protected override async Task OnAfterRenderAsync(bool first)
+    {
+        if (first) { await Refresh(); StateHasChanged(); return; }
+        if (focusReview && review != null)
+        {
+            focusReview = false;
+            await reviewElement.FocusAsync();
+        }
+        else if (focusWizard && wizard)
+        {
+            focusWizard = false;
+            await wizardElement.FocusAsync();
+        }
+    }
+    private Task Refresh() => Attempt(Load);
+    private async Task Attempt(Func<CancellationToken, Task> operation, bool background = false)
+    {
+        if (busy) return;
+        busy = true;
+        error = null;
+        if (!background) StateHasChanged();
+        try { await operation(lifetime.Token); }
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+        catch (UnauthorizedAccessException) { host = null; error = "This connection needs host administrator access."; }
+        catch (InvalidOperationException e) { error = e.Message; }
+        catch (Exception) { host = null; error = "Unable to check virtualisation. Check the host connection and retry."; }
+        finally { busy = false; }
+    }
+    public void Dispose() { Close(); lifetime.Cancel(); lifetime.Dispose(); }
+}

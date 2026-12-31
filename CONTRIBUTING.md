@@ -1,9 +1,9 @@
-# Contributions — licensing transition under review
+# Contributing to LMS CE
 
-Do not submit secrets, customer data, private source or material you lack permission to provide. Contributions do not automatically transfer copyright to LMS Developer or to anyone else.
+[Open an issue](https://github.com/lmsowner/linuxmadesanerelease/issues/new/choose) for bugs, installation problems, Preview feedback or feature ideas. Describe what you tried, what happened and what you expected. [Report security concerns privately](SECURITY.md).
 
-No new CLA, copyright assignment or retroactive grant is enacted in this PR. The [pre-cutover policy](docs/licenses/CONTRIBUTING-pre-cutover.md) is preserved verbatim for evidence of grants previously made; this proposal does not rescind them or establish that every contributor accepted them. New contribution permission under LMS-CSL is **awaiting owner and legal approval**. Do not accept code requiring unresolved relicensing permissions as cleared for the cutover.
+Start proposed changes from a published Stable tag. Discuss the scope first, then submit a focused patch or pull request with a test, reproduction steps, relevant licence information and the origin of imported work. Do not submit credentials, customer information, private source or anything you lack permission to provide.
 
-Record author identities, origin, employment/commissioned-work rights and upstream notices. Obtain required permissions or replace code before relicensing. Keep THIRD-PARTY-NOTICES.md and actual upstream notices accurate. Preserve the original attribution for imported work.
+Maintainers review the change, its provenance, permissions, compatibility and tests before incorporating approved work into private development. Public submissions never run automatically on private build servers. Active branches stay private so unfinished work can be reviewed and tested before release. Accepted changes appear in the matching public CE source when they ship in Stable.
 
-[Ownership assessment and policy recommendation](docs/licensing-ownership.md) explains the existing contributor grant, consent gaps, DCO/CLA options and legal questions. Official DCO 1.1 is not a copyright assignment and uses open-source wording; its suitability must be examined before adopting it for LMS-CSL. A counsel-reviewed, narrowly scoped CLA may be appropriate for dual licensing, but is not silently introduced here.
+You retain your copyright. Submission alone does not assign it or establish new licensing permissions. Existing grants remain in force. Maintainers must confirm any permissions needed for the intended use with rights holders before accepting or redistributing code. This policy creates no new contributor agreement. See the [CE licence](LICENSE.md) and [third-party notices](THIRD-PARTY-NOTICES.md).

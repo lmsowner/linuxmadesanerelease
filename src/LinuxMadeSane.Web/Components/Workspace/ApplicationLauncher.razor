@@ -41,6 +41,7 @@
                     <UiButton Type="submit" name="op" value="resume">Resume apps</UiButton>
                 </form>
                 <UiButton hidden="@resume" Href="@($"/remote-desktop/launch/{desktop.Id}")" Target="_blank" Rel="noopener" data-reconnect="true"
+                          OnClientClick="if(window.lmsTerminalWindow?.openPopup(this.href,'_blank'))return false;"
                           Title="@($"Open the linked Remote Desktop for {host.Machine}")">Reconnect desktop</UiButton>
             }
             else if (!host.Shared)

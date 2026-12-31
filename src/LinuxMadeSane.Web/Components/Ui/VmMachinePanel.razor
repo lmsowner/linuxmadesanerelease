@@ -1,0 +1,202 @@
+@* Copyright (c) 2026 LMS Developer. See LICENSE.md. *@
+@using LinuxMadeSane.Web.Services.Virtualisation
+
+<div class="machine-content">
+    @if (!Editable)
+    {
+        @Specs
+        <p class="meta-text">@(Guest.Managed ? "View only" : "Discovered machine · managed outside LMS")</p>
+    }
+    else
+    {
+        <TabControl ActiveValue="@Section.ToString()" ActiveValueChanged="SelectPane">
+            <TabPage Value="@nameof(Pane.Overview)" Title="Overview">
+                @Specs
+                @Media
+                <div class="power-tools">
+                    @if (Guest.State == "running")
+                    {
+                        <VmConsoleLink Id="Guest.Id" />
+                        <UiCommandButton Label="Restart" Glyph="UiIconGlyph.Restart" OnClick="() => Send(GuestAction.Restart)" />
+                        <UiCommandButton Label="Pause" HideIcon="true" OnClick="() => Send(GuestAction.Pause)" />
+                        @if (!serial)
+                        {
+                            <UiCommandButton Label="Serial console" Glyph="UiIconGlyph.Terminal" OnClick="() => serial = true" />
+                        }
+                    }
+                    else if (Guest.State == "shut off" && Host.Architecture == "x86_64")
+                    {
+                        <UiCommandButton Label="@(Guest.Uefi ? "Boot to UEFI setup" : "Boot to BIOS menu")"
+                                         Glyph="UiIconGlyph.Run" Disabled="Disabled" OnClick="() => Send(GuestAction.Firmware)" />
+                        <span class="meta-text">Once started, choose View console.</span>
+                    }
+                    else
+                    {
+                        <UiCommandButton Label="View console" Glyph="UiIconGlyph.PopOut" Disabled="true"
+                                         Title="Start or resume this machine to view its display" />
+                    }
+                    @if (Guest.State == "paused")
+                    {
+                        <UiCommandButton Label="Resume" Glyph="UiIconGlyph.Run" OnClick="() => Send(GuestAction.Resume)" />
+                    }
+                    @if (Guest.State is "running" or "paused" or "shutting down")
+                    {
+                        <UiCommandButton Label="Force stop" Title="Cut power immediately. Unsaved work will be lost." Glyph="UiIconGlyph.Interrupt" OnClick="() => Send(GuestAction.ForceStop)" />
+                    }
+                </div>
+                @if (serial && Guest.State == "running")
+                {
+                    <VmConsole Id="Guest.Id" Closed="() => serial = false" />
+                }
+            </TabPage>
+            <TabPage Value="@nameof(Pane.Resources)" Title="CPU & memory">
+                <VmActions Guest="Guest" Requested="Requested" />
+            </TabPage>
+            <TabPage Value="@nameof(Pane.Disks)" Title="Disks">
+                <VmDisks Host="Host" Guest="Guest" Disabled="Disabled" Requested="Requested" />
+                @Media
+            </TabPage>
+            <TabPage Value="@nameof(Pane.Network)" Title="Network adapters">
+                <VmAdapterPicker Host="Host" Guest="Guest" Disabled="Disabled" Requested="Requested" Refresh="Refresh" />
+            </TabPage>
+            <TabPage Value="@nameof(Pane.Hardware)" Title="Hardware">
+                <VmPci Guest="Guest" Host="Host" Disabled="Disabled" Requested="Requested" />
+            </TabPage>
+            <TabPage Value="@nameof(Pane.Connections)" Title="Connections">
+                @if (Host.Networks.Any(n => PrivateSwitch.Reserved(n) && Guest.Networks.Contains(n.Name)))
+                {
+                    <p class="meta-text">Use the console on a private LAN. Host SSH, file browsing and Edge Gateway access are unavailable.</p>
+                }
+                else
+                {
+                    <VmConnections Guest="Guest" />
+                }
+            </TabPage>
+            <TabPage Value="@nameof(Pane.Recovery)" Title="Snapshots & backups">
+                @if (Guest.State == "shut off")
+                {
+                    <VmDiskPoints Id="Guest.Id" Requested="@(r => Requested.InvokeAsync(r))" />
+                    <VmBackup Guest="Guest" Requested="@(r => Requested.InvokeAsync(r))" Disabled="Disabled" />
+                }
+                else { <p class="meta-text">Shut down this VM to manage snapshots and backups.</p> }
+            </TabPage>
+        </TabControl>
+    }
+</div>
+
+@code {
+    public enum Pane { Overview, Resources, Disks, Network, Hardware, Connections, Recovery }
+    private Task SelectPane(string? value) => SectionChanged.InvokeAsync(Enum.Parse<Pane>(value!));
+
+    private RenderFragment Media => @<text>
+        @if (Guest.Media is { File: not null } disc && Guest.State is "running" or "shut off")
+        {
+            <div class="mounted-media">
+                <strong>CD/DVD</strong>
+                <span>@disc.Name</span>
+                <UiCommandButton Label="Eject media" Glyph="UiIconGlyph.Eject" Disabled="@Disabled"
+                    OnClick="() => Requested.InvokeAsync(new GuestRequest(Guest.Id, GuestAction.Eject) { Media = disc })" />
+            </div>
+        }
+        else if (Guest.State is "running" or "shut off")
+        {
+            <div class="mounted-media">
+                @if (Guest.State == "running" && Guest.Media == null)
+                {
+                    <span class="meta-text">Shut down to add a CD/DVD drive.</span>
+                }
+                else if (isos.Length == 0)
+                {
+                    <span class="meta-text">No compatible ISO on this host. <a href="/virtualisation/images">Images &amp; ISOs</a></span>
+                }
+                else
+                {
+                    <UiSelectField TValue="string" Label="Installer ISO" aria-label="Installer ISO" Compact="true" Disabled="Disabled" @bind-Value="isoId">
+                        <option value="">Choose an ISO</option>
+                        @foreach (var image in isos)
+                        {
+                            <option value="@image.Id">@image.Name · @image.FileName</option>
+                        }
+                    </UiSelectField>
+                    <UiCommandButton Label="Insert media" Glyph="UiIconGlyph.Plus" Disabled="@(Disabled || SelectedIso == null)" OnClick="Insert" />
+                }
+            </div>
+        }
+    </text>;
+
+    private RenderFragment Specs => @<dl class="specs">
+        @if (Editable)
+        {
+            <div>
+                <dt>Automatic start</dt>
+                <dd>
+                    <UiCheckboxField @key="Disabled" Label="Start with host" Compact="true" Disabled="Disabled"
+                                     Value="Guest.Autostart" ValueChanged="SetAutostart" />
+                </dd>
+            </div>
+        }
+        else
+        {
+            <div><dt>Start with host</dt><dd>@(Guest.Autostart ? "Yes" : "No")</dd></div>
+        }
+        <div><dt>Firmware</dt>
+            @if (Editable && Host.Architecture == "x86_64" && Guest.State == "shut off")
+            {
+                <dd>
+                    <UiSelectField @key="(Guest.Id, Guest.Uefi, Disabled)" TValue="string" aria-label="Firmware"
+                                   Compact="true" Disabled="Disabled" Value="@(Guest.Uefi ? "efi" : "bios")" ValueChanged="SelectFirmware">
+                        <option value="bios">Legacy BIOS</option>
+                        <option value="efi">UEFI</option>
+                    </UiSelectField>
+                </dd>
+            }
+            else
+            {
+                <dd>@(Guest.Uefi ? "UEFI" : "Legacy BIOS")</dd>
+                @if (Editable && Host.Architecture == "x86_64")
+                {
+                    <dd class="meta-text">Shut down to change firmware. At a boot menu, use Force stop.</dd>
+                }
+            }
+        </div>
+        <div><dt>Disk usage</dt><dd>@Guest.UsedGiB GiB of @Guest.DiskGiB GiB</dd></div>
+        <div><dt>Network adapters</dt><dd>@(Guest.Adapters.Length == 0 ? "None" : string.Join(", ", Guest.Adapters.Select(a => a.Network)))</dd></div>
+        <div>
+            <dt>Guest addresses</dt>
+            <dd>@(Guest.Addresses.Length == 0 ? "None reported" : string.Join(", ", Guest.Addresses))</dd>
+            @if (Guest.State == "running" && Guest.Addresses.Length == 0 &&
+                Host.Networks.Any(n => n.Mode == "bridge" && Guest.Networks.Contains(n.Name)))
+            {
+                <dd class="meta-text">Check your router’s DHCP leases or run <code>ip -br address</code> in the VM console.</dd>
+            }
+        </div>
+    </dl>;
+
+    [Parameter, EditorRequired] public HostInventory Host { get; set; } = default!;
+    [Parameter, EditorRequired] public GuestInfo Guest { get; set; } = default!;
+    [Parameter] public bool CanChange { get; set; }
+    [Parameter] public bool Disabled { get; set; }
+    [Parameter] public Pane Section { get; set; }
+    [Parameter] public EventCallback<Pane> SectionChanged { get; set; }
+    [Parameter] public EventCallback<object> Requested { get; set; }
+    [Parameter] public EventCallback Refresh { get; set; }
+    private bool Editable => CanChange && Guest.Managed;
+    [Parameter] public IReadOnlyList<ProvisionImage> Images { get; set; } = [];
+    private ProvisionImage[] isos = [];
+    private string isoId = "";
+    private ProvisionImage? SelectedIso => isos.FirstOrDefault(i => i.Id == isoId);
+    private Task Insert() => !Disabled && SelectedIso is { } iso
+        ? Requested.InvokeAsync(new InsertIso(Guest.Id, iso, Guest.Media)) : Task.CompletedTask;
+    private bool serial;
+    protected override void OnParametersSet()
+    {
+        isos = Images.Where(i => InsertIso.Eligible(i, Host.Architecture)).OrderBy(i => i.Name).ToArray();
+        if (SelectedIso == null || Guest.Media?.File != null) isoId = "";
+        if (!Editable || Section != Pane.Overview || Guest.State != "running") serial = false;
+    }
+    private Task SelectFirmware(string value) => Disabled || (value == "efi") == Guest.Uefi
+        ? Task.CompletedTask : Send(value == "efi" ? GuestAction.ToUefi : GuestAction.ToBios);
+    private Task SetAutostart(bool enabled) => Disabled || enabled == Guest.Autostart
+        ? Task.CompletedTask : Send(enabled ? GuestAction.Enable : GuestAction.Disable);
+    private Task Send(GuestAction action) => Requested.InvokeAsync(new GuestRequest(Guest.Id, action) { Instance = Guest.Instance });
+}

@@ -1,14 +1,49 @@
 # Linux Made Sane release notes
 
-## v2026.12.28.23.38
+## Upcoming Preview · Virtualisation
 
-- Network mounts, SSH mounts, SFTP users and Edge Gateway diagnostics now fit smaller panels. Local AI model cards stay side by side at laptop widths.
-- Long Active Defence switch labels wrap on phones. Wide code examples in About scroll within the document.
+- Manage local KVM machines, install Ubuntu Server from signed media and use private graphical or serial consoles. Review changes and check recent operations in Settings.
+- Setup checks KVM and storage before keeping the services enabled. Direct LAN administration follows the existing LMS network rules, including for guest consoles.
+- Follow setup progress and any rollback. Paste a direct image URL or enable AI to research operating systems beyond the catalogue, with live sources and hardware requirements.
+- Choose CPU, RAM and disk space when selecting an installation. Reuse the saved size from the local image library.
+- Remove unused VM downloads immediately or let LMS clean them up after 30 days. Attached media stays in place.
+- Test SSH before saving a guest, browse files and prepare an Edge Gateway route linked to the machine.
+- Docker and Home Lab are now under Virtualisation. Existing links still work.
+- Create stopped-disk snapshots and separate recovery copies. Read the [setup, network and recovery guide](docs/VIRTUALISATION.md) before testing. A private switch now lets guests communicate with each other while blocking access to the host and other networks.
 
-## v2026.12.28.23.25
+## Unreleased · signed Community Edition updates
 
-- The file browser keeps the directory tree to the left of the files when you resize the window or use split view. Hiding the tree gives the listing the full pane.
-- Package Updates, Vulnerabilities, Schedule and email notifications keep related panels side by side when space allows. Narrow package cards label the installed and available versions.
+### New features
+
+- Choose Stable or opt into Preview in Updates. Preview builds include a feedback link.
+
+### Improvements
+
+- Review the offered version, release details and package size before installing.
+
+### Performance
+
+- Downloads stream to disk. Update checks do not require a new always-running service.
+
+### Security
+
+- Signed updates require a trusted key for the selected channel. The administrator must provision these keys before updating.
+
+### Bug fixes
+
+- Returning to Stable while running a newer Preview no longer offers an older install.
+
+### Breaking changes
+
+- Development is private. A previous Development selection does not opt you into Preview.
+
+### Migration requirements
+
+- Read the [migration steps](docs/INSTALL.md) before moving from a date-based build. Keep an independent backup of your data, keys and settings.
+
+### Known issues
+
+- Cross-schema rollback needs separate compatibility review. Stay on your current version if there is no verified recovery path.
 
 ## v2026.12.28.17.33
 

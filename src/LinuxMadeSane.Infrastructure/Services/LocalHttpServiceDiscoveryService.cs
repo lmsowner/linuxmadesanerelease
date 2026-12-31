@@ -46,9 +46,11 @@ public sealed class LocalHttpServiceDiscoveryService : ILocalHttpServiceDiscover
         443, 5001, 7443, 8043, 8443, 8920, 9443, 10443
     ];
     private static readonly int[] HttpsConventionPorts = BuildHttpsConventionPorts();
-    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
+    // Private on-disk JSON only. Escaping '+' in large base64 icons rents multi-MiB
+    // character arrays on every writer thread. Never use this encoder for HTML.
+    internal static readonly JsonSerializerOptions CacheJson = new(JsonSerializerDefaults.Web)
     {
-        WriteIndented = true
+        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
     };
     private static readonly Regex TitleRegex = new(
         "<title[^>]*>\\s*(?<title>.*?)\\s*</title>",
@@ -309,9 +311,14 @@ public sealed class LocalHttpServiceDiscoveryService : ILocalHttpServiceDiscover
             {
                 // Persist endpoint evidence first. If LMS stops between these writes the host is
                 // safely scanned again; it is never marked complete before its results are durable.
-                await WriteCacheAsync(
-                    MergeDiscoveryResults(existing, checkpointedResults.Values),
-                    completionToken);
+                // Validation already persisted the initial cache. An empty host adds
+                // no evidence and must not rewrite every cached icon.
+                if (hostEndpoints.Count != 0)
+                {
+                    await WriteCacheAsync(
+                        MergeDiscoveryResults(existing, checkpointedResults.Values),
+                        completionToken);
+                }
                 await checkpointStore.RecordAsync(
                     BuildScanTargetKey(host),
                     BuildPortInventoryFingerprint(host.Ports),
@@ -1752,7 +1759,7 @@ public sealed class LocalHttpServiceDiscoveryService : ILocalHttpServiceDiscover
             }
 
             await using var stream = File.OpenRead(storageSettings.CachePath);
-            var cache = await JsonSerializer.DeserializeAsync<HttpServiceDiscoveryCache>(stream, JsonOptions, cancellationToken);
+            var cache = await JsonSerializer.DeserializeAsync<HttpServiceDiscoveryCache>(stream, CacheJson, cancellationToken);
             return cache?.Endpoints ?? [];
         }
         catch
@@ -1770,7 +1777,7 @@ public sealed class LocalHttpServiceDiscoveryService : ILocalHttpServiceDiscover
         var temporaryPath = $"{storageSettings.CachePath}.{Guid.NewGuid():N}.tmp";
         await using (var stream = File.Create(temporaryPath))
         {
-            await JsonSerializer.SerializeAsync(stream, cache, JsonOptions, cancellationToken);
+            await JsonSerializer.SerializeAsync(stream, cache, CacheJson, cancellationToken);
         }
 
         File.Move(temporaryPath, storageSettings.CachePath, overwrite: true);

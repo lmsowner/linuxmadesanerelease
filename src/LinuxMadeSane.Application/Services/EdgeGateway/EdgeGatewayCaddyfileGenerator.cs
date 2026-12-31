@@ -22,6 +22,11 @@ public sealed class EdgeGatewayCaddyfileGenerator(EdgeGatewayOptions options)
         System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(
             $"{route.Id:N}|{route.Hostname}|{route.TargetScheme}|{route.TargetHost}|{route.TargetPort}|{route.UsePublicHostHeader}")));
 
+    public static string? GuestRouteKey(EdgeGatewayRoute route) => route.VirtualMachineId is Guid guest
+        ? Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            Encoding.UTF8.GetBytes($"{BrowserRouteKey(route)}|{guest:N}|{route.TargetPathPrefix}|{route.StripPathPrefix}")))
+        : null;
+
     private static void AppendBrowserHeaders(StringBuilder builder, EdgeGatewayRoute route)
     {
         builder.AppendLine($"            header_up X-LMS-Browser-Route {BrowserRouteKey(route)}");
@@ -193,6 +198,8 @@ public sealed class EdgeGatewayCaddyfileGenerator(EdgeGatewayOptions options)
             {
                 builder.AppendLine($"        forward_auth 127.0.0.1:{Math.Clamp(options.LmsForwardAuthPort, 1, 65535)} {{");
                 builder.AppendLine("            uri /edge-auth/check");
+                if (GuestRouteKey(route) is { } key)
+                    builder.AppendLine($"            header_up X-LMS-Guest-Route {key}");
                 builder.AppendLine("            header_up Cookie {http.request.header.Cookie}");
                 // ForwardedHeaders consumes the final local hop. The client address remains
                 // available to the route allow-list while the auth caller remains loopback.
@@ -298,7 +305,7 @@ public sealed class EdgeGatewayCaddyfileGenerator(EdgeGatewayOptions options)
             : "            header_up Host {upstream_hostport}");
         if (route.AuthMode == EdgeGatewayAuthMode.Workspace)
             builder.AppendLine("""            header_up Cookie "(^|;[ ]*)__Host-lms-publication=[^;]*" "" """.TrimEnd());
-        if (route.AuthMode == EdgeGatewayAuthMode.ApplicationWorkspace)
+        if (route.VirtualMachineId.HasValue || route.AuthMode == EdgeGatewayAuthMode.ApplicationWorkspace)
         {
             // Preserve the site's own cookies. Never forward the launch cookie, LMS
             // credentials or routing hints. Keep app cookies on the dedicated host.
@@ -307,7 +314,7 @@ public sealed class EdgeGatewayCaddyfileGenerator(EdgeGatewayOptions options)
             builder.AppendLine("""            header_down Set-Cookie "(?i);[ ]*domain[ ]*=[^;]*" "" """.TrimEnd());
             builder.AppendLine("            header_down -Clear-Site-Data");
             builder.AppendLine("            header_down Cross-Origin-Opener-Policy same-origin");
-            builder.AppendLine("            stream_timeout 15m");
+            if (!route.VirtualMachineId.HasValue) builder.AppendLine("            stream_timeout 15m");
         }
         // Do not pass a visitor-supplied reporting header to any backend.
         var connectAsLms = !string.IsNullOrEmpty(route.UpstreamSourceAddress);

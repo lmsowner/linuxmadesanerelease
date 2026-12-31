@@ -1,0 +1,9 @@
+@* Copyright (c) 2026 LMS Developer. See LICENSE.md. *@
+<UiCommandButton Label="View console" Title="Open the guest display in a separate window"
+                 Glyph="UiIconGlyph.PopOut" Variant="UiButtonVariant.Primary"
+                 Href="@($"/virtualisation/{Id:D}/console")" Target="@($"lms-vm-{Id:N}")" Rel="noopener noreferrer"
+                 OnClientClick="if(window.lmsTerminalWindow?.openPopup(this.href,this.target,1180,860))return false;" />
+
+@code {
+    [Parameter, EditorRequired] public Guid Id { get; set; }
+}

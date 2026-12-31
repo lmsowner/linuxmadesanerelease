@@ -4,7 +4,7 @@
 using System.Collections.Concurrent;
 using System.Threading.Channels;
 using LinuxMadeSane.Application.Interfaces;
-using LinuxMadeSane.Core.Abstractions;
+using LinuxMadeSane.Infrastructure.Persistence;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 
@@ -59,12 +59,10 @@ public sealed class AiChatRunQueue(IServiceScopeFactory serviceScopeFactory) : B
     private async Task RequeueIncompleteRunsAsync(CancellationToken cancellationToken)
     {
         using var scope = serviceScopeFactory.CreateScope();
-        var conversationStore = scope.ServiceProvider.GetRequiredService<IAiConversationStore>();
-        var runs = await conversationStore.ListChatRunsAsync(cancellationToken: cancellationToken);
-
-        foreach (var run in runs.Where(run => !run.IsTerminal).OrderBy(run => run.CreatedAtUtc))
+        var recovery = scope.ServiceProvider.GetRequiredService<SqliteAiChatRunRecovery>();
+        await foreach (var runId in recovery.ReadIdsAsync(cancellationToken))
         {
-            await runQueue.Writer.WriteAsync(run.Id, cancellationToken);
+            await runQueue.Writer.WriteAsync(runId, cancellationToken);
         }
     }
 }

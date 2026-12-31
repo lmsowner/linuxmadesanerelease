@@ -2,6 +2,7 @@
    Applicable licence and release scope: see LICENSE.md for details. *@
 
 @page "/ai/providers/new"
+@page "/ai/providers/new/{NewProviderType}"
 @page "/ai/providers/{ProviderKey}"
 @rendermode InteractiveServer
 @attribute [StreamRendering]
@@ -59,34 +60,32 @@
                     </div>
                 }
 
-                <EditForm Model="@providerContext.Editor" OnValidSubmit="SaveAsync" class="stack-form">
+                <EditForm @key="providerContext.Editor" Model="@providerContext.Editor" OnValidSubmit="SaveAsync" class="stack-form">
                     <DataAnnotationsValidator />
                     <ValidationSummary />
 
-                    <div class="field-row">
-                        @if (IsEditMode)
-                        {
-                            <div class="provider-type-label">
-                                <div class="ui-field-copy">
-                                    <span class="ui-field-label">Provider</span>
-                                </div>
-                                <div class="ui-field-input-region">
-                                    <div class="provider-type-value">@SelectedProviderTypeDefinition.DisplayName</div>
-                                </div>
-                            </div>
-                        }
-                        else
-                        {
-                            <UiComboboxField TValue="AiProviderType"
-                                           @bind-Value="providerContext.Editor.ProviderType"
-                                           @bind-Value:after="OnProviderTypeChanged"
-                                           Label="Provider">
+                    <div class="field-row ai-provider-identity">
+                        <UiComboboxField TValue="string" Label="Provider" aria-label="Provider"
+                                         Value="@ProviderSelection" ValueChanged="SelectProvider"
+                                         Disabled="@(!RendererInfo.IsInteractive || isSaving || isTestingProvider)">
+                            @if (providerContext.ExistingProviders.Count > 0)
+                            {
+                                <optgroup label="Saved providers">
+                                    @foreach (var saved in providerContext.ExistingProviders)
+                                    {
+                                        var typeName = providerContext.SupportedProviders.FirstOrDefault(p => p.ProviderType == saved.ProviderType)?.DisplayName;
+                                        var label = typeName == null || typeName == saved.DisplayName ? saved.DisplayName : $"{typeName} · {saved.DisplayName}";
+                                        <option value="@($"saved:{saved.ProviderKey}")">@label</option>
+                                    }
+                                </optgroup>
+                            }
+                            <optgroup label="Add a provider">
                                 @foreach (var provider in providerContext.SupportedProviders.OrderBy(provider => provider.DisplayName, StringComparer.OrdinalIgnoreCase))
                                 {
-                                    <option value="@provider.ProviderType">@provider.DisplayName</option>
+                                    <option value="@($"new:{provider.ProviderType}")">@provider.DisplayName</option>
                                 }
-                            </UiComboboxField>
-                        }
+                            </optgroup>
+                        </UiComboboxField>
 
                         @if (!IsLinuxMadeSaneAiService)
                         {
@@ -104,7 +103,7 @@
                                          Helper="The URL supplied with your Linux Made Sane AI Service." />
 
                             <UiTextField @bind-Value="providerContext.Editor.ApiKeyInput"
-                                                 @bind-Value:after="RefreshCurrentProviderModelsAsync"
+                                         @bind-Value:after="RefreshCurrentProviderModelsAsync"
                                          Label="@(providerContext.Editor.HasApiKeyConfigured ? "Replacement token" : "Token")"
                                          Type="password"
                                          Autocomplete="new-password"
@@ -145,15 +144,24 @@
                             </section>
                         }
 
+                        @if (!IsEditMode && providerContext.Editor.RequiresApiKey)
+                        {
+                            <UiTextField @bind-Value="providerContext.Editor.ApiKeyInput"
+                                         @oninput="OnNewKeyInputAsync"
+                                         Label="API key" Type="password" Autocomplete="new-password"
+                                         Disabled="@(isSaving || isTestingProvider)"
+                                         Helper="Enter an API key to load the models available to you." />
+                        }
+
                         <div class="field-row ai-provider-model-row">
                             <UiComboboxField TValue="string"
                                            @key="(providerContext.Editor.ProviderType, modelRefreshRequest, isRefreshingModels)"
                                            @bind-Value="providerContext.Editor.DefaultModelId"
                                            Label="Default model"
-                                           Disabled="@isRefreshingModels"
+                                           Disabled="@(isRefreshingModels || CurrentModelOptions.Count == 0)"
                                            Helper="@DefaultModelFieldHelper">
-                                <option value="" selected="@(string.IsNullOrWhiteSpace(providerContext.Editor.DefaultModelId))">Select a model from the live provider list</option>
-                                @if (!string.IsNullOrWhiteSpace(providerContext.Editor.DefaultModelId) &&
+                                <option value="" selected="@(string.IsNullOrWhiteSpace(providerContext.Editor.DefaultModelId))">Choose a model</option>
+                                @if (IsEditMode && !string.IsNullOrWhiteSpace(providerContext.Editor.DefaultModelId) &&
                                      !CurrentModelOptions.Any(model => model.ModelId.Equals(providerContext.Editor.DefaultModelId, StringComparison.OrdinalIgnoreCase)))
                                 {
                                     <option value="@providerContext.Editor.DefaultModelId" selected>@providerContext.Editor.DefaultModelId (not in current list)</option>
@@ -167,7 +175,7 @@
                                              Glyph="UiIconGlyph.Refresh"
                                              Variant="UiButtonVariant.Toolbar"
                                              Class="ai-provider-refresh-models-button"
-                                             Disabled="@(isSaving || isTestingProvider || isRefreshingModels)"
+                                             Disabled="@(Busy || !CanRefreshModels)"
                                              OnClick="HandleRefreshModelsAsync" />
                         </div>
 
@@ -197,7 +205,7 @@
                             </div>
                         </details>
 
-                        @if (providerContext.Editor.RequiresApiKey)
+                        @if (IsEditMode && providerContext.Editor.RequiresApiKey)
                         {
                             <details class="identity-advanced" open>
                                 <summary>Protected API key</summary>
@@ -223,7 +231,7 @@
                                 </div>
                             </details>
                         }
-                        else
+                        else if (!providerContext.Editor.RequiresApiKey)
                         {
                             <details class="identity-advanced" open>
                                 <summary>Provider runtime</summary>
@@ -238,12 +246,12 @@
                         <UiCommandButton Label="@(isTestingProvider ? "Testing..." : "Test provider")"
                                          Glyph="UiIconGlyph.Search"
                                          Variant="UiButtonVariant.ActionSubtle"
-                                         Disabled="@(isSaving || isTestingProvider || isRefreshingModels)"
+                                         Disabled="@(!CanSubmitProvider)"
                                          OnClick="HandleTestProviderAsync" />
                         <UiCommandButton Label="@(isSaving ? "Saving..." : IsEditMode ? "Save provider" : "Create provider")"
                                          Glyph="UiIconGlyph.Connect"
                                          Type="submit"
-                                         Disabled="@(isSaving || isTestingProvider || isRefreshingModels)" />
+                                         Disabled="@(!CanSubmitProvider)" />
                         <UiCommandButton Label="Cancel" Glyph="UiIconGlyph.Clear" Href="/ai/providers" Variant="UiButtonVariant.Secondary" />
                     </div>
                 </EditForm>
@@ -266,13 +274,21 @@
                     <div class="stack-list">
                         @foreach (var provider in providerContext.ExistingProviders)
                         {
-                            <a class="list-row" data-ai-provider-link href="@($"/ai/providers/{provider.ProviderKey}")">
+                            <a class="list-row" data-ai-provider-link aria-current="@(provider.ProviderKey == ProviderKey ? "page" : null)"
+                               href="@($"/ai/providers/{provider.ProviderKey}")">
                                 <div class="stack-tight">
                                     <strong>@provider.DisplayName</strong>
                                     <span class="meta-text">@provider.ProviderType | @provider.DefaultModelId</span>
                                 </div>
                                 <div class="row-action-cluster">
-                                    <span class="meta-text" data-provider-navigation-status>Open provider</span>
+                                    @if (provider.ProviderKey == ProviderKey)
+                                    {
+                                        <strong class="meta-text">Editing</strong>
+                                    }
+                                    else
+                                    {
+                                        <span class="meta-text" data-provider-navigation-status>Open provider</span>
+                                    }
                                     @if (provider.IsDefault)
                                     {
                                         <span class="status-pill neutral">Default</span>
@@ -299,6 +315,9 @@
     [Parameter]
     public string? ProviderKey { get; set; }
 
+    [Parameter]
+    public string? NewProviderType { get; set; }
+
     private AiProviderSettingsEditorContextViewModel? providerContext;
     private DockerAiEngineWorkspace? localAiWorkspace;
     private CancellationTokenSource loadCancellation = new();
@@ -318,7 +337,9 @@
     private string? modelRefreshMessage;
     private string modelRefreshTone = "success";
     private string dockerDiscoveryMessage = string.Empty;
-    private AiProviderType? lastProviderType;
+    private string ProviderSelection => IsEditMode
+        ? $"saved:{providerContext!.Editor.ProviderKey}"
+        : $"new:{providerContext!.Editor.ProviderType}";
     private bool IsEditMode => !string.IsNullOrWhiteSpace(ProviderKey);
     private bool IsLinuxMadeSaneAiService =>
         providerContext?.Editor.ProviderType == AiProviderType.LinuxMadeSaneAiService;
@@ -355,12 +376,24 @@
             ? "No running Docker model endpoint was found. Use a manual endpoint below, or start one in Local AI."
             : "Choose a Docker engine LMS has already found, then pick the model below.";
 
+    private bool Busy => isSaving || isTestingProvider || isRefreshingModels;
+
+    private bool CanRefreshModels => providerContext?.Editor is { } editor &&
+        editor.ProviderType != AiProviderType.RemoteLmsAiEngine &&
+        (editor.ProviderType != AiProviderType.Custom || !string.IsNullOrWhiteSpace(editor.BaseUrl)) &&
+        (!editor.RequiresApiKey || !string.IsNullOrWhiteSpace(editor.ApiKeyInput) ||
+         (editor.HasApiKeyConfigured && !editor.ClearStoredApiKey));
+
+    private bool CanSubmitProvider => !Busy && providerContext?.Editor is { } editor &&
+        (IsLinuxMadeSaneAiService
+            ? !string.IsNullOrWhiteSpace(editor.BaseUrl) && CanRefreshModels
+            : !string.IsNullOrWhiteSpace(editor.DefaultModelId) &&
+              (IsEditMode || CurrentModelOptions.Any(m => m.ModelId == editor.DefaultModelId)));
+
     private string? DefaultModelFieldHelper =>
-        CurrentModelOptions.Count > 0
-            ? "Used for new chats that pick this provider."
-            : providerContext?.Editor.ProviderType == AiProviderType.Custom
-                ? "Select a Docker-hosted AI endpoint, or enter a Base URL and refresh models."
-                : "Enter an API key to load the current models, or refresh the provider list.";
+        providerContext?.Editor.ProviderType == AiProviderType.Custom && !CanRefreshModels
+            ? "Choose a Docker engine or enter its API address."
+            : "Used for new chats with this provider.";
 
     private IReadOnlyList<AiProviderModelOption> CurrentModelOptions
     {
@@ -403,6 +436,7 @@
         supplementalLoadPending = false;
         localAiWorkspace = null;
         dockerDiscoveryMessage = string.Empty;
+        providerContext = null;
         isLoaded = false;
         loadError = string.Empty;
         saveError = string.Empty;
@@ -411,10 +445,9 @@
 
         try
         {
-            var context = await ProviderSettingsService.GetEditorAsync(ProviderKey, cancellationToken);
+            var context = await ProviderSettingsService.GetEditorAsync(ProviderKey, cancellationToken, NewProviderType);
             cancellationToken.ThrowIfCancellationRequested();
             providerContext = context;
-            lastProviderType = providerContext.Editor.ProviderType;
             providerContext.Editor.RequiresApiKey = SelectedProviderTypeDefinition.RequiresApiKey;
             supplementalLoadPending = !IsEditMode || providerContext.ProviderExists;
         }
@@ -448,7 +481,8 @@
         // External checks start only after the saved settings are visible, never during prerender.
         supplementalLoadPending = false;
         var cancellationToken = loadCancellation.Token;
-        await RefreshCurrentProviderModelsAsync();
+        if (CanRefreshModels && !IsLinuxMadeSaneAiService)
+            await HandleRefreshModelsAsync();
         if (!cancellationToken.IsCancellationRequested && providerContext?.Editor.ProviderType == AiProviderType.Custom)
         {
             await LoadDockerEnginesAsync();
@@ -501,86 +535,48 @@
         modelRefreshCancellation?.Dispose();
     }
 
-    private Task OnProviderTypeChanged()
+    private void SelectProvider(string choice)
     {
-        if (providerContext is null)
+        if (providerContext is null || isSaving || isTestingProvider || choice == ProviderSelection) return;
+
+        // Navigate to a fresh editor. Never reassign an existing credential or chat history to another API.
+        var saved = providerContext.ExistingProviders.FirstOrDefault(p => choice == $"saved:{p.ProviderKey}");
+        if (saved is not null)
         {
-            return Task.CompletedTask;
+            NavigationManager.NavigateTo($"/ai/providers/{Uri.EscapeDataString(saved.ProviderKey)}");
+            return;
         }
 
-        ClearProviderTestMessage();
-        ClearModelRefreshMessage();
-        modelRefreshCancellation?.Cancel();
-        modelRefreshRequest++;
-        isRefreshingModels = false;
-
-        var previousDefinition = lastProviderType.HasValue
-            ? providerContext.SupportedProviders.FirstOrDefault(provider => provider.ProviderType == lastProviderType.Value)
-            : null;
-        var selectedDefinition = SelectedProviderTypeDefinition;
-
-        if (string.IsNullOrWhiteSpace(providerContext.Editor.DisplayName) ||
-            (!string.IsNullOrWhiteSpace(previousDefinition?.DisplayName) &&
-             providerContext.Editor.DisplayName.Equals(previousDefinition.DisplayName, StringComparison.OrdinalIgnoreCase)))
+        var definition = providerContext.SupportedProviders.FirstOrDefault(p => choice == $"new:{p.ProviderType}");
+        if (definition is not null)
         {
-            providerContext.Editor.DisplayName = selectedDefinition.DisplayName;
+            NavigationManager.NavigateTo($"/ai/providers/new/{definition.ProviderType}");
         }
-
-        if (providerContext.Editor.ProviderType == AiProviderType.LinuxMadeSaneAiService)
-        {
-            providerContext.Editor.DisplayName = selectedDefinition.DisplayName;
-            if (lastProviderType != AiProviderType.LinuxMadeSaneAiService)
-            {
-                providerContext.Editor.BaseUrl = string.Empty;
-            }
-            providerContext.Editor.DefaultModelId = string.Empty;
-            providerContext.Editor.IsEnabled = true;
-            providerContext.Editor.StreamingEnabled = false;
-            providerContext.Editor.ToolUseEnabled = true;
-        }
-        else if (lastProviderType == AiProviderType.LinuxMadeSaneAiService)
-        {
-            providerContext.Editor.BaseUrl = string.Empty;
-            EnsureSelectedDefaultModelIsSelectable();
-        }
-        else if (providerContext.Editor.ProviderType == AiProviderType.Custom &&
-            string.IsNullOrWhiteSpace(providerContext.Editor.BaseUrl) &&
-            ReadyDockerCompatibleEngines.Count == 1)
-        {
-            ApplyDockerCompatibleEngine(ReadyDockerCompatibleEngines[0], updateDisplayName: true);
-        }
-        else
-        {
-            EnsureSelectedDefaultModelIsSelectable();
-        }
-
-        lastProviderType = providerContext.Editor.ProviderType;
-        providerContext.Editor.RequiresApiKey = selectedDefinition.RequiresApiKey;
-        supplementalLoadPending = true;
-        return Task.CompletedTask;
     }
 
     private async Task SaveAsync()
     {
-        if (providerContext is null)
+        if (providerContext is null || !CanSubmitProvider)
         {
             return;
         }
 
+        var token = loadCancellation.Token;
         isSaving = true;
         saveError = string.Empty;
         ClearProviderTestMessage();
 
         try
         {
-            var providerKey = await ProviderSettingsService.SaveAsync(providerContext.Editor);
+            var editor = providerContext.Editor;
+            var providerKey = await ProviderSettingsService.SaveAsync(editor);
+            if (providerContext?.Editor != editor || isDisposed) return;
             var targetPath = $"/ai/providers/{providerKey}";
-            var currentPath = "/" + NavigationManager.ToBaseRelativePath(NavigationManager.Uri).Trim('/');
+            var currentPath = new Uri(NavigationManager.Uri).AbsolutePath.TrimEnd('/');
 
             if (string.Equals(currentPath, targetPath, StringComparison.OrdinalIgnoreCase))
             {
-                providerContext = await ProviderSettingsService.GetEditorAsync(providerKey);
-                await RefreshCurrentProviderModelsAsync();
+                await LoadAsync();
             }
             else
             {
@@ -589,7 +585,7 @@
         }
         catch (Exception exception)
         {
-            saveError = exception.Message;
+            if (!token.IsCancellationRequested) saveError = exception.Message;
         }
         finally
         {
@@ -599,11 +595,12 @@
 
     private async Task HandleTestProviderAsync()
     {
-        if (providerContext is null)
+        if (providerContext is null || !CanSubmitProvider)
         {
             return;
         }
 
+        var token = loadCancellation.Token;
         isTestingProvider = true;
         saveError = string.Empty;
         providerTestTone = "warning";
@@ -611,7 +608,8 @@
 
         try
         {
-            var result = await ProviderSettingsService.TestAsync(providerContext.Editor);
+            var result = await ProviderSettingsService.TestAsync(providerContext.Editor, token);
+            if (token.IsCancellationRequested) return;
             providerTestTone = result.Succeeded ? "success" : "warning";
             providerTestMessage = string.IsNullOrWhiteSpace(result.Detail)
                 ? result.Summary
@@ -619,6 +617,7 @@
         }
         catch (Exception exception)
         {
+            if (token.IsCancellationRequested) return;
             providerTestTone = "error";
             providerTestMessage = exception.Message;
         }
@@ -628,38 +627,34 @@
         }
     }
 
-    private async Task RefreshCurrentProviderModelsAsync()
+    private Task OnNewKeyInputAsync(ChangeEventArgs args)
     {
-        if (providerContext is null || providerContext.Editor.ProviderType is
-            AiProviderType.LinuxMadeSaneAiService or AiProviderType.RemoteLmsAiEngine)
-        {
-            return;
-        }
-
-        // Hide bundled choices until this endpoint/key supplies its current catalog.
-        providerContext = providerContext with
-        {
-            AvailableModelOptions = providerContext.AvailableModelOptions
-                .Where(model => model.ProviderType != providerContext.Editor.ProviderType ||
-                                model.ModelId.Equals(providerContext.Editor.DefaultModelId, StringComparison.OrdinalIgnoreCase)).ToArray()
-        };
-        if (providerContext.Editor.RequiresApiKey &&
-            string.IsNullOrWhiteSpace(providerContext.Editor.ApiKeyInput) &&
-            (!providerContext.Editor.HasApiKeyConfigured || providerContext.Editor.ClearStoredApiKey))
-        {
-            modelRefreshTone = "warning";
-            modelRefreshMessage = "Enter an API key to load the provider's current models.";
-            return;
-        }
-        await HandleRefreshModelsAsync();
+        if (providerContext is null || IsEditMode) return Task.CompletedTask;
+        providerContext.Editor.ApiKeyInput = args.Value?.ToString() ?? string.Empty;
+        return RefreshCurrentProviderModelsAsync(debounce: true);
     }
 
-    private async Task HandleRefreshModelsAsync()
+    private Task RefreshCurrentProviderModelsAsync() => RefreshCurrentProviderModelsAsync(debounce: false);
+
+    private Task RefreshCurrentProviderModelsAsync(bool debounce)
     {
-        if (providerContext is null)
-        {
-            return;
-        }
+        if (providerContext is null || IsLinuxMadeSaneAiService) return Task.CompletedTask;
+        modelRefreshCancellation?.Cancel();
+        modelRefreshRequest++;
+        isRefreshingModels = false;
+        ClearProviderTestMessage();
+        ClearModelRefreshMessage();
+        saveError = string.Empty;
+        providerContext = providerContext with { AvailableModelOptions = [] };
+        if (!IsEditMode) providerContext.Editor.DefaultModelId = string.Empty;
+        return CanRefreshModels ? LoadModelsAsync(debounce) : Task.CompletedTask;
+    }
+
+    private Task HandleRefreshModelsAsync() => LoadModelsAsync(debounce: false);
+
+    private async Task LoadModelsAsync(bool debounce)
+    {
+        if (providerContext is null || !CanRefreshModels || IsLinuxMadeSaneAiService) return;
 
         modelRefreshCancellation?.Cancel();
         modelRefreshCancellation?.Dispose();
@@ -678,12 +673,10 @@
         };
         isRefreshingModels = true;
         saveError = string.Empty;
-        modelRefreshTone = "warning";
-        modelRefreshMessage = "Loading available models... You can edit the provider while this finishes.";
-        StateHasChanged();
-
+        ClearModelRefreshMessage();
         try
         {
+            if (debounce) await Task.Delay(600, cancellationToken);
             var refreshedCatalog = await ProviderSettingsService.RefreshModelCatalogAsync(snapshot, cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
             if (request != modelRefreshRequest || providerContext?.Editor != editor ||
@@ -694,12 +687,24 @@
             }
             providerContext = providerContext with { AvailableModelOptions = refreshedCatalog };
 
-            var previousModel = providerContext.Editor.DefaultModelId;
-            var modelUnavailable = !string.IsNullOrWhiteSpace(previousModel) &&
-                !CurrentModelOptions.Any(model => model.ModelId.Equals(previousModel, StringComparison.OrdinalIgnoreCase));
-            modelRefreshTone = modelUnavailable ? "warning" : "success";
-            modelRefreshMessage = $"Model list refreshed. {CurrentModelOptions.Count} option(s) available for {SelectedProviderTypeDefinition.DisplayName}." +
-                (modelUnavailable ? $" {previousModel} was not returned by the provider. Your selection has been kept; check availability or choose another model." : string.Empty);
+            var options = CurrentModelOptions;
+            var modelUnavailable = !string.IsNullOrWhiteSpace(editor.DefaultModelId) &&
+                !options.Any(model => model.ModelId.Equals(editor.DefaultModelId, StringComparison.OrdinalIgnoreCase));
+            if (modelUnavailable && !IsEditMode) editor.DefaultModelId = string.Empty;
+            if (options.Count == 0 || modelUnavailable)
+            {
+                modelRefreshTone = "warning";
+                modelRefreshMessage = options.Count == 0
+                    ? "No chat models were returned. Check your access with the provider."
+                    : IsEditMode
+                        ? "Your saved model is missing from the latest list. Check its availability or choose another model."
+                        : "Your previous choice is no longer available. Choose another model.";
+            }
+            else if (IsEditMode)
+            {
+                modelRefreshTone = "success";
+                modelRefreshMessage = $"Model list refreshed. {options.Count} available for {SelectedProviderTypeDefinition.DisplayName}.";
+            }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -708,6 +713,11 @@
         {
             if (!cancellationToken.IsCancellationRequested && request == modelRefreshRequest)
             {
+                if (!IsEditMode)
+                {
+                    editor.DefaultModelId = string.Empty;
+                    providerContext = providerContext! with { AvailableModelOptions = [] };
+                }
                 modelRefreshTone = "error";
                 modelRefreshMessage = exception.Message;
             }
@@ -772,7 +782,7 @@
         }
 
         providerContext.Editor.BaseUrl = NormalizeBaseUrl(engine.BaseUrl);
-        providerContext.Editor.DefaultModelId = SelectDefaultDockerModelId(engine);
+        providerContext.Editor.DefaultModelId = string.Empty;
         providerContext.Editor.StreamingEnabled = true;
         providerContext.Editor.ToolUseEnabled = false;
         providerContext.Editor.RequiresApiKey = false;
@@ -822,32 +832,6 @@
 
     private static bool SameBaseUrl(string? left, string? right) =>
         NormalizeBaseUrl(left).Equals(NormalizeBaseUrl(right), StringComparison.OrdinalIgnoreCase);
-
-    private void EnsureSelectedDefaultModelIsSelectable()
-    {
-        if (providerContext is null)
-        {
-            return;
-        }
-
-        var selectedModel = CurrentModelOptions.FirstOrDefault(model =>
-            model.ModelId.Equals(providerContext.Editor.DefaultModelId, StringComparison.OrdinalIgnoreCase));
-
-        if (selectedModel is null || !IsSelectableChatModelId(selectedModel.ModelId))
-        {
-            providerContext.Editor.DefaultModelId = string.Empty;
-        }
-    }
-
-    private static string SelectDefaultDockerModelId(DockerAiDiscoveredEngine engine)
-    {
-        if (IsSelectableChatModelId(engine.DefaultModelId))
-        {
-            return engine.DefaultModelId;
-        }
-
-        return engine.ModelIds.FirstOrDefault(IsSelectableChatModelId) ?? string.Empty;
-    }
 
     private static bool IsSelectableModelOption(AiProviderModelOption model) =>
         IsSelectableChatModelId(model.ModelId);

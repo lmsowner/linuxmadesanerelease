@@ -85,6 +85,41 @@ public sealed class FileBrowserWorkspaceState
     private readonly Dictionary<Guid, long> folderSizeCacheVersions = [];
     private readonly object syncRoot = new();
 
+    // One snapshot per mounted pane. Successful writes (including eviction)
+    // must refresh readers without invalidating in-flight calculations.
+    private long sizeRevision;
+    internal sealed record PaneSizes(FileBrowserWorkspaceState Owner, Guid Host, string User, bool Ssh,
+        bool Sudo, IReadOnlyList<SftpItem> Listing, long Revision, DateTimeOffset Expires,
+        IReadOnlyDictionary<string, FolderSizeResult> Results);
+
+    internal PaneSizes GetPaneSizes(Guid hostId, string username, bool useSshTransport, bool useSudo,
+        IReadOnlyList<SftpItem> listing, PaneSizes? previous = null)
+    {
+        lock (syncRoot)
+        {
+            var now = clock.GetUtcNow();
+            if (previous is not null && previous.Owner == this && previous.Revision == sizeRevision &&
+                previous.Host == hostId && previous.User == username && previous.Ssh == useSshTransport &&
+                previous.Sudo == useSudo && ReferenceEquals(previous.Listing, listing) && previous.Expires > now)
+                return previous;
+
+            var sizes = new Dictionary<string, FolderSizeResult>(StringComparer.Ordinal);
+            var expires = DateTimeOffset.MaxValue;
+            if (folderSizes.Count != 0)
+            {
+                foreach (var item in listing)
+                {
+                    if (item.ItemType != Core.Enums.SftpItemType.Folder) continue;
+                    var key = BuildFolderSizeCacheKey(hostId, item.FullPath, username, useSshTransport, useSudo);
+                    if (!folderSizes.TryGetValue(key, out var size) || !size.Matches(now, item.LastModifiedUtc)) continue;
+                    sizes[key.Path] = size.Result;
+                    if (size.Expires < expires) expires = size.Expires;
+                }
+            }
+            return new(this, hostId, username, useSshTransport, useSudo, listing, sizeRevision, expires, sizes);
+        }
+    }
+
     public IReadOnlyDictionary<string, FolderSizeResult> GetFolderSizeResults(
         Guid hostId,
         string username,
@@ -92,23 +127,11 @@ public sealed class FileBrowserWorkspaceState
         bool useSudo,
         IReadOnlyList<SftpItem>? listing = null)
     {
+        if (listing is not null)
+            return GetPaneSizes(hostId, username, useSshTransport, useSudo, listing).Results;
         lock (syncRoot)
         {
             var now = clock.GetUtcNow();
-            if (listing is not null)
-            {
-                // Progress renders need only this pane's rows, even for a deep tree.
-                var sizes = new Dictionary<string, FolderSizeResult>(StringComparer.Ordinal);
-                if (folderSizes.Count == 0) return sizes;
-                foreach (var item in listing)
-                {
-                    if (item.ItemType != Core.Enums.SftpItemType.Folder) continue;
-                    var key = BuildFolderSizeCacheKey(hostId, item.FullPath, username, useSshTransport, useSudo);
-                    if (folderSizes.TryGetValue(key, out var size) && size.Matches(now, item.LastModifiedUtc))
-                        sizes[key.Path] = size.Result;
-                }
-                return sizes;
-            }
             return folderSizes
                 .Where(entry =>
                     entry.Value.Expires > now && entry.Key.HostId == hostId &&
@@ -208,6 +231,7 @@ public sealed class FileBrowserWorkspaceState
             }
             folderSizes[BuildFolderSizeCacheKey(hostId, path, username, useSshTransport, useSudo)] =
                 new(new(Math.Max(0, sizeBytes), problem), now + FolderSizeLifetime, modified, listingStamp);
+            sizeRevision++;
             return true;
         }
     }
@@ -227,6 +251,7 @@ public sealed class FileBrowserWorkspaceState
             }
 
             folderSizeCacheVersions[hostId] = folderSizeCacheVersions.GetValueOrDefault(hostId) + 1;
+            if (keys.Length != 0) sizeRevision++;
             return keys.Length;
         }
     }
@@ -400,7 +425,7 @@ public sealed class FileBrowserWorkspaceState
         lock (syncRoot)
         {
             var items = snapshot.Items
-                .Select(item => new FileBrowserClipboardItemState(item.SourcePath, item.DisplayName, item.IsDirectory, item.SizeBytes))
+                .Select(item => new FileBrowserClipboardItemState(item.SourcePath, item.DisplayName, item.IsDirectory, item.SizeBytes) { ListedItem = item.ListedItem })
                 .ToArray();
 
             Clipboard = new FileBrowserClipboardState(
@@ -512,7 +537,10 @@ public sealed record FileBrowserClipboardItemSnapshot(
     string SourcePath,
     string DisplayName,
     bool IsDirectory,
-    long? SizeBytes = null);
+    long? SizeBytes = null)
+{
+    public SftpItem? ListedItem { get; init; }
+}
 
 public sealed record FileBrowserClipboardSnapshot(
     FileBrowserClipboardOperation Operation,
@@ -528,7 +556,10 @@ public sealed record FileBrowserClipboardItemState(
     string SourcePath,
     string DisplayName,
     bool IsDirectory,
-    long? SizeBytes = null);
+    long? SizeBytes = null)
+{
+    public SftpItem? ListedItem { get; init; }
+}
 
 public sealed record FileBrowserClipboardState(
     FileBrowserClipboardOperation Operation,

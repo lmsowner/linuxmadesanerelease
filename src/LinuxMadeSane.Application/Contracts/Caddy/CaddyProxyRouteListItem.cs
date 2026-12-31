@@ -18,4 +18,8 @@ public sealed record CaddyProxyRouteListItem(
     string TargetLabel,
     string GeneratedSnippet,
     IReadOnlyList<string> Warnings,
-    DateTimeOffset UpdatedAtUtc);
+    DateTimeOffset UpdatedAtUtc)
+{
+    public string SourceIp { get; init; } = "";
+    public int SourcePort { get; init; }
+}

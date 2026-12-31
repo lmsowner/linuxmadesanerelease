@@ -10,6 +10,8 @@ public sealed record HomeLabStorageRole(
     string HostPath,
     DateTimeOffset UpdatedAtUtc);
 
+public sealed record HomeLabWebListener(string Address, int Port, bool ViaCaddy, DateTimeOffset? Revision = null);
+
 public sealed record HomeLabAppInstallation(
     Guid Id,
     Guid DeploymentId,
@@ -33,6 +35,7 @@ public sealed record HomeLabAppInstallation(
     bool IsExternallyManaged = false,
     string? BrowserEntry = null)
 {
+    public HomeLabWebListener? WebListener { get; init; }
     public bool StartOnBoot { get; init; } = true;
     public string RestartPolicy { get; init; } = "unless-stopped";
 }

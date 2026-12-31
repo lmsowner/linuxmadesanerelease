@@ -34,5 +34,13 @@ public sealed record ApplicationUpdateStatus(
     DateTimeOffset? LastInstallCompletedAtUtc,
     IReadOnlyList<string> LogLines)
 {
+    public string BuildType => ApplicationUpdateVersionComparer.IsDateVersion(CurrentVersion)
+        ? (Channel == "preview" ? "Preview" : "Stable")
+        : ApplicationUpdateVersionComparer.BuildType(CurrentVersion);
+    public string? AvailableChannel { get; init; }
+    public string? DownloadSize { get; init; }
+    public string? ReleaseNotes { get; init; }
+    public string? SourceUrl { get; init; }
+    public DateTimeOffset? PublishedUtc { get; init; }
     public string Channel { get; init; } = "stable";
 }

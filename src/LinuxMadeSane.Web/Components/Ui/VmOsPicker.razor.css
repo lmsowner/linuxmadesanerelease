@@ -1,0 +1,40 @@
+.picker { container-type:inline-size; display:grid; grid-template-columns:minmax(0,1fr); gap:.45rem; font-size:var(--lms-body-size); }
+ol, p { margin:0; }
+.ask { display:grid; grid-template-columns:minmax(10rem,14rem) minmax(0,1fr) auto; gap:.65rem; align-items:center; }
+.ask ::deep .ui-field-validation:empty { display:none; }
+.ask ::deep textarea.ui-control-textarea {
+    min-height:3.8em; height:auto; max-height:12em; field-sizing:content;
+    line-height:1.4; font-size:var(--lms-body-size); font-weight:400; resize:vertical;
+}
+ol { padding-left:1.65rem; }
+li { border-top:1px solid var(--color-line); padding:.65rem 0 .65rem .35rem; }
+li::marker { font-weight:650; font-variant-numeric:tabular-nums; }
+.result { display:grid; grid-template-columns:1fr 1.8fr minmax(14rem,1.35fr) auto; gap:1rem; align-items:center; overflow-wrap:anywhere; }
+.actions { display:flex; gap:.35rem; flex-wrap:wrap; justify-content:flex-end; }
+.result .meta-text { display:block; margin-top:.15rem; }
+.result a.meta-text { display:flex; align-items:center; gap:.25rem; width:fit-content; text-underline-offset:.16em; }
+.short { font-size:var(--lms-detail-size); color:var(--color-danger-text); }
+@container (max-width:66rem) {
+    .result { grid-template-columns:minmax(0,1fr) auto; gap:.45rem; }
+    .result > :nth-child(-n+2) { grid-column:1 / -1; }
+}
+@container (max-width:42rem) {
+    .ask { grid-template-columns:minmax(0,1fr) auto; }
+    .ask ::deep .ui-field-shell { grid-column:1 / -1; grid-row:1; }
+    .actions { justify-content:flex-start; }
+    .ask ::deep textarea.ui-control-textarea { min-height:5.5em; }
+}
+.preview li { padding-block:.4rem; overflow-wrap:anywhere; }
+.preview .meta-text { margin-inline-start:.4rem; }
+@media (prefers-reduced-motion:no-preference) {
+    .preview li { animation:appear .18s ease-out; }
+    @keyframes appear { from { opacity:0; transform:translateY(.2rem); } }
+}
+.figures { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:.35rem; margin:.15rem 0; font-variant-numeric:tabular-nums; }
+.figures > span { display:grid; gap:.08rem; font-weight:600; }
+.figures .meta-text { margin:0; font-weight:400; }
+.resources { min-width:0; }
+@container (max-width:44rem) {
+    .result { grid-template-columns:minmax(0,1fr); }
+    .actions { justify-content:flex-start; }
+}

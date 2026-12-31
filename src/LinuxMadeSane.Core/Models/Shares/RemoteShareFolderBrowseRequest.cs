@@ -9,4 +9,7 @@ public sealed record RemoteShareFolderBrowseRequest(
     string RemotePath,
     string? UserName,
     string? Password,
-    string? Domain);
+    string? Domain)
+{
+    public Guid? SmbCredentialId { get; init; }
+}

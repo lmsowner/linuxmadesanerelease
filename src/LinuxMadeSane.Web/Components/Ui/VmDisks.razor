@@ -1,0 +1,222 @@
+@* Copyright (c) 2026 LMS Developer. See LICENSE.md. *@
+@using LinuxMadeSane.Web.Services.Virtualisation
+@inject VirtualOperations Operations
+@implements IDisposable
+
+<div class="vm-disks">
+    @if (Deleting)
+    {
+        <h2>Delete @(Guest!.Name)?</h2>
+    }
+    else if (Guest == null)
+    {
+        <h2>VM disks</h2>
+        <p class="meta-text">Disks you keep or detach stay here until you attach them to another VM or delete them.</p>
+    }
+    @if (failure != null)
+    {
+        <p class="callout error" role="alert">@failure</p>
+    }
+    else if (loading)
+    {
+        <p class="meta-text" role="status">Checking disk attachments…</p>
+    }
+    else
+    {
+        @if (rows.Length == 0)
+        {
+            <p>@(Guest == null ? "No LMS disks on this host." : "No LMS disks attached.")</p>
+        }
+        else
+        {
+            <table class="data-table" aria-label="@(Guest == null ? "VM disks" : $"Disks on {Guest.Name}")">
+                <thead>
+                    <tr>
+                        <th scope="col">Disk</th>
+                        <th scope="col">@(Guest == null ? "Attached to" : "Device")</th>
+                        <th scope="col">Capacity</th>
+                        <th scope="col">Space used</th>
+                        @if (!Deleting) { <th scope="col" class="right">Actions</th> }
+                    </tr>
+                </thead>
+                <tbody>
+                    @foreach (var disk in rows)
+                    {
+                        var owner = Host.Guests.FirstOrDefault(g => g.Id == disk.Guest);
+                        <tr @key="disk.Key">
+                            <td>
+                                <strong>@disk.Name</strong>
+                                @if (disk.Blocked != null) { <div class="meta-text">@disk.Blocked</div> }
+                            </td>
+                            <td>@(disk.Guest == null ? "Detached" : Guest != null ? disk.Target : $"{owner?.Name ?? "Unknown VM"} · {disk.Target}")</td>
+                            <td data-label="Capacity">@(disk.SizeGiB > 0 ? $"{disk.SizeGiB} GiB" : "—")</td>
+                            <td data-label="Space used">@Used(disk.UsedMiB)</td>
+                            @if (!Deleting)
+                            {
+                                <td>
+                                    <div class="actions">
+                                        @if (disk.Blocked != null)
+                                        {
+                                            <span class="meta-text">Protected</span>
+                                        }
+                                        else if (disk.Guest == null)
+                                        {
+                                            <UiCommandButton Label="Attach" Glyph="UiIconGlyph.Connection" Disabled="@(Disabled || stopped.Length == 0)" OnClick="() => Edit(disk)" />
+                                            <UiCommandButton Label="Delete disk" Glyph="UiIconGlyph.Delete" Disabled="Disabled"
+                                                             OnClick="() => Send(new(DiskAction.Delete, Guid.Empty, disk))" />
+                                        }
+                                        else if (owner is { Managed: true, State: "shut off" })
+                                        {
+                                            <UiCommandButton Label="Expand" Glyph="UiIconGlyph.Plus" Disabled="Disabled" OnClick="() => Edit(disk)" />
+                                            <UiCommandButton Label="Detach" HideIcon="true" Disabled="Disabled"
+                                                             OnClick="() => Send(new(DiskAction.Detach, owner.Id, disk))" />
+                                        }
+                                        else
+                                        {
+                                            <span class="meta-text">@(owner?.Managed == true ? "Shut down to edit" : "View only")</span>
+                                        }
+                                    </div>
+                                </td>
+                            }
+                        </tr>
+                        @if (!Deleting && editing == disk)
+                        {
+                            <tr>
+                                <td colspan="5">
+                                    <div class="controls">
+                                        @if (disk.Guest is Guid id)
+                                        {
+                                            <UiNumberField TValue="int" Label="New capacity (GiB)" aria-label="New capacity (GiB)" Compact="true" @bind-Value="capacity" min="@(disk.SizeGiB + 1)" />
+                                            <UiCommandButton Label="Review expansion" Glyph="UiIconGlyph.Plus" Disabled="@(Disabled || capacity <= disk.SizeGiB)"
+                                                             OnClick="() => Send(new(DiskAction.Grow, id, disk, capacity))" />
+                                        }
+                                        else
+                                        {
+                                            <UiSelectField TValue="Guid" Label="Stopped VM" aria-label="Stopped VM" Compact="true" @bind-Value="destination">
+                                                <option value="@Guid.Empty">Choose a VM</option>
+                                                @foreach (var choice in stopped)
+                                                {
+                                                    <option value="@choice.Id">@choice.Name</option>
+                                                }
+                                            </UiSelectField>
+                                            <UiCommandButton Label="Attach disk" Glyph="UiIconGlyph.Connection" Disabled="@(Disabled || destination == Guid.Empty)"
+                                                             OnClick="() => Send(new(DiskAction.Attach, destination, disk))" />
+                                        }
+                                        <UiCommandButton Label="Cancel" HideIcon="true" OnClick="() => editing = null" />
+                                    </div>
+                                </td>
+                            </tr>
+                        }
+                    }
+                </tbody>
+            </table>
+        }
+        @if (Deleting)
+        {
+            <div class="controls">
+                @if (rows.Length > 0)
+                {
+                    <UiSelectField TValue="DiskAction" Label="Attached disks" aria-label="Attached disks" Compact="true" @bind-Value="deletion">
+                        <option value="@DiskAction.DeleteVm" disabled="@protectedDisk">Delete attached disks</option>
+                        <option value="@DiskAction.KeepVmDisks">Keep disks for another VM</option>
+                    </UiSelectField>
+                }
+                <UiCommandButton Label="Review deletion" Glyph="UiIconGlyph.Delete" Disabled="Disabled"
+                                 OnClick="() => Send(new(deletion, Guest!.Id) { Attached = rows })" />
+                <UiCommandButton Label="Cancel" HideIcon="true" OnClick="Cancelled" />
+            </div>
+            @if (rows.Length > 0)
+            {
+                <p class="meta-text">
+                    @if (protectedDisk) { <span>At least one disk is protected. </span> }
+                    @(deletion == DiskAction.KeepVmDisks
+                        ? "You can attach the retained disks to a stopped VM in Virtualisation → Disks."
+                        : "The VM and all files on the listed disks will be permanently deleted.")
+                </p>
+            }
+        }
+        else if (Guest is { State: "shut off" } vm)
+        {
+            <div class="add">
+                <div class="controls">
+                    <UiNumberField TValue="int" Label="New disk (GiB)" aria-label="New disk (GiB)" Compact="true" min="1" @bind-Value="size" />
+                    <UiCommandButton Label="Create and attach" Glyph="UiIconGlyph.Plus" Disabled="@(Disabled || size < 1)"
+                                     OnClick="() => Send(new(DiskAction.Create, vm.Id, SizeGiB: size))" />
+                </div>
+                @if (available.Length > 0)
+                {
+                    <div class="controls">
+                        <UiSelectField TValue="string" Label="Detached disk" aria-label="Detached disk" Compact="true" @bind-Value="diskKey">
+                            <option value="">Choose a disk</option>
+                            @foreach (var disk in available)
+                            {
+                                <option value="@disk.Key">@disk.Name · @disk.SizeGiB GiB</option>
+                            }
+                        </UiSelectField>
+                        <UiCommandButton Label="Attach disk" Glyph="UiIconGlyph.Connection" Disabled="@(Disabled || Selected == null)"
+                                         OnClick="() => Send(new(DiskAction.Attach, vm.Id, Selected))" />
+                    </div>
+                }
+            </div>
+            <p class="meta-text">Detaching keeps the files. Find the disk under Virtualisation → Disks.</p>
+        }
+        else if (Guest != null || stopped.Length == 0 && available.Length > 0)
+        {
+            <p class="meta-text">@(Guest == null ? "Shut down an LMS VM to attach a disk." : "Shut down this VM to change disks.")</p>
+        }
+    }
+    @if (Deleting && (loading || failure != null))
+    {
+        <UiCommandButton Label="Cancel" HideIcon="true" OnClick="Cancelled" />
+    }
+</div>
+
+@code {
+    [Parameter, EditorRequired] public HostInventory Host { get; set; } = default!;
+    [Parameter] public GuestInfo? Guest { get; set; }
+    [Parameter] public bool Disabled { get; set; }
+    [Parameter] public bool Deleting { get; set; }
+    [Parameter] public EventCallback<object> Requested { get; set; }
+    [Parameter] public EventCallback Cancelled { get; set; }
+
+    private readonly CancellationTokenSource lifetime = new();
+    private bool loading = true, protectedDisk;
+    private string? failure;
+    private VmDisk[] rows = [], available = [];
+    private GuestInfo[] stopped = [];
+    private DiskAction deletion = DiskAction.DeleteVm;
+    private VmDisk? editing;
+    private Guid destination;
+    private int size, capacity;
+    private string diskKey = "";
+    private VmDisk? Selected => available.FirstOrDefault(d => d.Key == diskKey);
+    private static string Used(long mib) => mib < 0 ? "—" : mib < 1024 ? $"{mib} MiB" : $"{mib / 1024d:0.##} GiB";
+
+    protected override async Task OnInitializedAsync()
+    {
+        try
+        {
+            size = (int)Math.Clamp(Host.FreeGiB - 4, 1, 16);
+            var disks = await Operations.DisksAsync(lifetime.Token);
+            rows = Guest == null ? disks : disks.Where(d => d.Guest == Guest.Id).OrderBy(d => d.Target).ToArray();
+            available = disks.Where(d => d.Guest == null && d.Blocked == null).ToArray();
+            stopped = Host.Guests.Where(g => g.Managed && g.State == "shut off").OrderBy(g => g.Name).ToArray();
+            protectedDisk = rows.Any(d => d.Blocked != null);
+            if (protectedDisk) deletion = DiskAction.KeepVmDisks;
+        }
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+        catch (InvalidOperationException e) { failure = e.Message; }
+        catch (Exception) { failure = "Could not check the disks. Refresh the host and try again."; }
+        finally { loading = false; }
+    }
+
+    private void Edit(VmDisk disk)
+    {
+        editing = disk;
+        destination = Guid.Empty;
+        capacity = (int)Math.Clamp(disk.SizeGiB, 0, int.MaxValue);
+    }
+
+    private Task Send(DiskRequest request) => Disabled ? Task.CompletedTask : Requested.InvokeAsync(request);
+    public void Dispose() { lifetime.Cancel(); lifetime.Dispose(); }
+}

@@ -79,6 +79,13 @@ public static partial class Endpoints
             route.AuthMode == EdgeGatewayAuthMode.RequireMfa && route.Hostname.Equals(name, StringComparison.OrdinalIgnoreCase));
     }
 
+    // A direct LAN admission may use the host workspace. Keep it scoped here:
+    // it is neither a desktop grant nor permission to publish web applications.
+    internal static Guid WorkspaceOwner(HttpContext context) =>
+        context.User.Identity?.IsAuthenticated != true && ManagementAccess.TrustedLan(context)
+            ? Guid.Empty
+            : RemoteDesktopEndpointExtensions.RequestUserId(context);
+
     static async Task<IResult?> AuthorizeAsync(HttpContext c){
         var r=c.Request;
         var config=c.RequestServices.GetRequiredService<IConfiguration>();
@@ -88,10 +95,8 @@ public static partial class Endpoints
         c.Response.Headers.XContentTypeOptions="nosniff";
         c.Response.Headers.ContentSecurityPolicy="frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'";
         if (!await AllowsBrowserAsync(c, origin)) return Results.StatusCode(403);
-        // Use the CE remote desktop identity, including its trusted-network
-        // owner. Never infer trust from a hostname, an address range or a cookie.
         Guid id;
-        try { id = RemoteDesktopEndpointExtensions.RequestUserId(c); }
+        try { id = WorkspaceOwner(c); }
         catch (UnauthorizedAccessException) { return Results.Unauthorized(); }
 
         DateTimeOffset revision = default;
@@ -153,6 +158,10 @@ public static partial class Endpoints
                 await LauncherError((failure as IStatusCodeHttpResult)?.StatusCode ?? 403).ExecuteAsync(c);
                 return;
             }
+            // The routed Blazor document uses <base href="/">, including during
+            // enhanced navigation away from Workspace. Keep proxy documents isolated.
+            c.Response.Headers.ContentSecurityPolicy =
+                "frame-ancestors 'none'; base-uri 'self'; object-src 'none'; form-action 'self'";
             var access = Session(c);
             var registry = c.RequestServices.GetRequiredService<ApplicationDirectory>();
             var store = c.RequestServices.GetRequiredService<IRemoteDesktopConnectionStore>();

@@ -37,36 +37,21 @@ public sealed class SqliteEdgeGatewaySettingsStore(
     public Task SaveOriginPolicyAsync(EdgeGatewaySettings settings, CancellationToken cancellationToken = default)
         => SaveCoreAsync(settings, true, cancellationToken);
 
-    private async Task SaveCoreAsync(EdgeGatewaySettings settings, bool updateOriginPolicy, CancellationToken cancellationToken)
-    {
-        var entity = await dbContext.EdgeGatewaySettings
-            .SingleOrDefaultAsync(item => item.Id == SettingsRowId, cancellationToken);
-        if (entity is null)
-        {
-            dbContext.EdgeGatewaySettings.Add(new EdgeGatewaySettingsEntity
-            {
-                Id = SettingsRowId,
-                OriginKeyExchangePolicy = (int)settings.OriginKeyExchangePolicy,
-                GatewaySubdomain = settings.GatewaySubdomain,
-                TunnelInstanceId = settings.TunnelInstanceId,
-                CreatedAtUtc = settings.CreatedAtUtc,
-                UpdatedAtUtc = settings.UpdatedAtUtc
-            });
-        }
-        else
-        {
-            if (updateOriginPolicy)
-                entity.OriginKeyExchangePolicy = (int)settings.OriginKeyExchangePolicy;
-            else
-            {
-                entity.GatewaySubdomain = settings.GatewaySubdomain;
-                entity.TunnelInstanceId = settings.TunnelInstanceId;
-            }
-            entity.UpdatedAtUtc = settings.UpdatedAtUtc;
-        }
-
-        await dbContext.SaveChangesAsync(cancellationToken);
-    }
+    // Both writers may initialize the singleton. On conflict each owns only its part of the row.
+    private Task SaveCoreAsync(EdgeGatewaySettings settings, bool updateOriginPolicy, CancellationToken cancellationToken)
+        => dbContext.Database.ExecuteSqlInterpolatedAsync(
+            $"""
+            INSERT INTO edge_gateway_settings
+                (Id, GatewaySubdomain, TunnelInstanceId, OriginKeyExchangePolicy, CreatedAtUtc, UpdatedAtUtc)
+            VALUES
+                ({SettingsRowId}, {settings.GatewaySubdomain}, {settings.TunnelInstanceId},
+                 {(int)settings.OriginKeyExchangePolicy}, {settings.CreatedAtUtc}, {settings.UpdatedAtUtc})
+            ON CONFLICT (Id) DO UPDATE SET
+                GatewaySubdomain = CASE WHEN {updateOriginPolicy} THEN GatewaySubdomain ELSE excluded.GatewaySubdomain END,
+                TunnelInstanceId = CASE WHEN {updateOriginPolicy} THEN TunnelInstanceId ELSE excluded.TunnelInstanceId END,
+                OriginKeyExchangePolicy = CASE WHEN {updateOriginPolicy} THEN excluded.OriginKeyExchangePolicy ELSE OriginKeyExchangePolicy END,
+                UpdatedAtUtc = excluded.UpdatedAtUtc;
+            """, cancellationToken);
 
     private static EdgeGatewaySettings Map(EdgeGatewaySettingsEntity entity) =>
         new(entity.Id, entity.GatewaySubdomain, entity.TunnelInstanceId, entity.CreatedAtUtc, entity.UpdatedAtUtc,

@@ -59,5 +59,6 @@ public enum UiIconGlyph
     Uninstall = 51,
     Calculator = 52,
     ArrowLeft = 53,
-    ArrowRight = 54
+    ArrowRight = 54,
+    Eject = 55
 }

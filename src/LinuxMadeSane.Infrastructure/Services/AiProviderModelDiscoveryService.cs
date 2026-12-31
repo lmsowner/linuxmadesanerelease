@@ -2,7 +2,6 @@
 // Applicable licence and release scope: see LICENSE.md for details.
 
 using System.Net.Http.Headers;
-using System.Text.Json;
 using System.Text.Json.Nodes;
 using LinuxMadeSane.Application.Interfaces;
 using LinuxMadeSane.Core.Abstractions;
@@ -16,8 +15,6 @@ public sealed class AiProviderModelDiscoveryService(
     IHttpClientFactory httpClientFactory,
     IOllamaRuntimeService ollamaRuntimeService) : IAiProviderModelDiscoveryService
 {
-    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
-
     public Task<IReadOnlyList<AiProviderModelOption>> DiscoverAsync(
         AiProviderSettings settings,
         string? apiKeyOverride = null,
@@ -50,7 +47,7 @@ public sealed class AiProviderModelDiscoveryService(
 
         using var response = await httpClient.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         var body = await response.Content.ReadAsStringAsync(cancellationToken);
-        EnsureResponseSucceeded(response, body, "OpenAI");
+        EnsureResponseSucceeded(response, "OpenAI");
 
         var data = JsonNode.Parse(body)?["data"] as JsonArray ?? [];
         return data
@@ -83,7 +80,7 @@ public sealed class AiProviderModelDiscoveryService(
 
         using var response = await httpClient.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         var body = await response.Content.ReadAsStringAsync(cancellationToken);
-        EnsureResponseSucceeded(response, body, "Anthropic");
+        EnsureResponseSucceeded(response, "Anthropic");
 
         var data = JsonNode.Parse(body)?["data"] as JsonArray ?? [];
         return data
@@ -112,10 +109,12 @@ public sealed class AiProviderModelDiscoveryService(
         CancellationToken cancellationToken)
     {
         var apiKey = await ResolveApiKeyAsync(settings, apiKeyOverride, "Gemini", cancellationToken);
-        using var httpClient = httpClientFactory.CreateClient();
-        using var response = await httpClient.GetAsync(ResolveGeminiModelsEndpoint(settings, apiKey), cancellationToken);
+        using var httpClient = httpClientFactory.CreateClient(nameof(AiProviderModelDiscoveryService));
+        using var message = new HttpRequestMessage(HttpMethod.Get, ResolveGeminiModelsEndpoint(settings));
+        message.Headers.Add("x-goog-api-key", apiKey.Trim());
+        using var response = await httpClient.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+        EnsureResponseSucceeded(response, "Gemini");
         var body = await response.Content.ReadAsStringAsync(cancellationToken);
-        EnsureResponseSucceeded(response, body, "Gemini");
 
         var models = JsonNode.Parse(body)?["models"] as JsonArray ?? [];
         return models
@@ -160,7 +159,7 @@ public sealed class AiProviderModelDiscoveryService(
 
         using var response = await httpClient.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         var body = await response.Content.ReadAsStringAsync(cancellationToken);
-        EnsureResponseSucceeded(response, body, "Groq");
+        EnsureResponseSucceeded(response, "Groq");
 
         var data = JsonNode.Parse(body)?["data"] as JsonArray ?? [];
         return data
@@ -193,7 +192,7 @@ public sealed class AiProviderModelDiscoveryService(
 
         using var response = await httpClient.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         var body = await response.Content.ReadAsStringAsync(cancellationToken);
-        EnsureResponseSucceeded(response, body, "xAI Grok");
+        EnsureResponseSucceeded(response, "xAI Grok");
 
         var data = JsonNode.Parse(body)?["data"] as JsonArray ?? [];
         return data
@@ -226,7 +225,7 @@ public sealed class AiProviderModelDiscoveryService(
 
         using var response = await httpClient.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         var body = await response.Content.ReadAsStringAsync(cancellationToken);
-        EnsureResponseSucceeded(response, body, "DeepSeek");
+        EnsureResponseSucceeded(response, "DeepSeek");
 
         var data = JsonNode.Parse(body)?["data"] as JsonArray ?? [];
         return data
@@ -257,7 +256,7 @@ public sealed class AiProviderModelDiscoveryService(
         message.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         using var response = await client.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         var body = await response.Content.ReadAsStringAsync(cancellationToken);
-        EnsureResponseSucceeded(response, body, "OpenRouter");
+        EnsureResponseSucceeded(response, "OpenRouter");
         var data = JsonNode.Parse(body)?["data"] as JsonArray ?? [];
         return data.OfType<JsonObject>()
             .Where(item => item["architecture"]?["output_modalities"] is JsonArray outputs && outputs.Any(value => value?.GetValue<string>() == "text"))
@@ -299,7 +298,7 @@ public sealed class AiProviderModelDiscoveryService(
         var providerName = settings.ProviderType == AiProviderType.LinuxMadeSaneAiService
             ? "Linux Made Sane AI Service"
             : "OpenAI-compatible provider";
-        EnsureResponseSucceeded(response, body, providerName);
+        EnsureResponseSucceeded(response, providerName);
 
         var data = JsonNode.Parse(body)?["data"] as JsonArray ?? [];
         return data
@@ -365,14 +364,10 @@ public sealed class AiProviderModelDiscoveryService(
             ? new Uri("https://api.anthropic.com/v1/models", UriKind.Absolute)
             : new Uri(new Uri(settings.BaseUrl.Trim(), UriKind.Absolute), "/v1/models");
 
-    private static Uri ResolveGeminiModelsEndpoint(AiProviderSettings settings, string apiKey)
-    {
-        var endpoint = string.IsNullOrWhiteSpace(settings.BaseUrl)
+    private static Uri ResolveGeminiModelsEndpoint(AiProviderSettings settings) =>
+        string.IsNullOrWhiteSpace(settings.BaseUrl)
             ? new Uri("https://generativelanguage.googleapis.com/v1beta/models", UriKind.Absolute)
             : new Uri(new Uri(settings.BaseUrl.Trim(), UriKind.Absolute), "/v1beta/models");
-        var separator = string.IsNullOrEmpty(endpoint.Query) ? "?" : "&";
-        return new Uri($"{endpoint}{separator}key={Uri.EscapeDataString(apiKey.Trim())}", UriKind.Absolute);
-    }
 
     private static Uri ResolveGroqModelsEndpoint(AiProviderSettings settings) =>
         string.IsNullOrWhiteSpace(settings.BaseUrl)
@@ -392,36 +387,18 @@ public sealed class AiProviderModelDiscoveryService(
     private static Uri ResolveCustomOpenAiCompatibleModelsEndpoint(AiProviderSettings settings) =>
         DeepSeekAiProvider.ResolveOpenAiCompatibleEndpoint(settings.BaseUrl, "models");
 
-    private static void EnsureResponseSucceeded(HttpResponseMessage response, string responseBody, string providerName)
+    private static void EnsureResponseSucceeded(HttpResponseMessage response, string providerName)
     {
-        if (response.IsSuccessStatusCode)
-        {
-            return;
-        }
+        if (response.IsSuccessStatusCode) return;
 
-        var errorMessage = TryExtractErrorMessage(responseBody);
-        throw new InvalidOperationException(
-            string.IsNullOrWhiteSpace(errorMessage)
-                ? $"{providerName} returned {(int)response.StatusCode} {response.ReasonPhrase} while refreshing models."
-                : errorMessage);
-    }
-
-    private static string? TryExtractErrorMessage(string responseBody)
-    {
-        try
+        // Providers can echo the submitted key in their error message.
+        var status = (int)response.StatusCode;
+        throw new InvalidOperationException(status switch
         {
-            var root = JsonSerializer.Deserialize<JsonObject>(responseBody, JsonOptions);
-            return root?["error"] switch
-            {
-                JsonObject errorObject => errorObject["message"]?.GetValue<string>(),
-                JsonValue errorValue => errorValue.GetValue<string>(),
-                _ => null
-            };
-        }
-        catch (JsonException)
-        {
-            return null;
-        }
+            401 or 403 => $"{providerName} denied access to its model list (HTTP {status}). Check your API key and its permissions.",
+            429 => $"{providerName} is limiting requests (HTTP 429). Wait a moment, then refresh models.",
+            _ => $"Could not load models from {providerName} (HTTP {status}). Try refreshing the list."
+        });
     }
 
     private static bool IsOpenAiTextModel(string modelId)

@@ -8,6 +8,7 @@ using System.Text;
 using LinuxMadeSane.Core.Abstractions;
 using LinuxMadeSane.Core.Enums;
 using LinuxMadeSane.Core.Models;
+using LinuxMadeSane.Core.Security;
 using LinuxMadeSane.Core.Models.Ai;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -21,19 +22,57 @@ public sealed class FileActionQueueService(
     FileBrowserWorkspaceRegistry workspaceRegistry,
     BrowserFileTransferService browserFileTransferService,
     ITransientConnectionSecretStore transientConnectionSecretStore,
-    NotificationEvents? notices = null)
+    NotificationEvents? notices = null,
+    ILogger<FileActionQueueService>? logger = null)
 {
     private readonly ConcurrentDictionary<string, FileActionSessionState> sessions = new(StringComparer.Ordinal);
 
     public event Action<FileActionQueueChangedEvent>? Changed;
 
-    public IReadOnlyList<FileActionJobSnapshot> GetJobs(string workspaceId)
+    // Keep the original full-snapshot contract for callers explicitly requesting all details.
+    public IReadOnlyList<FileActionJobSnapshot> GetJobs(string workspaceId) =>
+        ReadJobs(workspaceId, null, int.MaxValue);
+
+    public const int ItemPageSize = 50;
+
+    public IReadOnlyList<FileActionJobSnapshot> GetJobPages(
+        string workspaceId, IReadOnlyDictionary<Guid, int>? pages = null) =>
+        ReadJobs(workspaceId, pages, ItemPageSize);
+
+    public FileActionJobSnapshot? GetJobSummary(string workspaceId, Guid? jobId)
+    {
+        if (jobId is null || !sessions.TryGetValue(workspaceId, out var session)) return null;
+        lock (session.SyncRoot)
+        {
+            return session.Jobs.TryGetValue(jobId.Value, out var job) ? CreateSnapshot(job, 0, 0) : null;
+        }
+    }
+
+    public HashSet<string> GetRemovedSourcePaths(string workspaceId, Guid jobId)
+    {
+        var paths = new HashSet<string>(StringComparer.Ordinal);
+        if (!sessions.TryGetValue(workspaceId, out var session)) return paths;
+        lock (session.SyncRoot)
+        {
+            if (!session.Jobs.TryGetValue(jobId, out var job) ||
+                job.Status is not (FileActionJobStatus.Succeeded or FileActionJobStatus.CompletedWithIssues) ||
+                job.Kind is not (FileActionKind.Move or FileActionKind.Delete)) return paths;
+
+            foreach (var item in job.Items)
+                if (item.Status == FileActionItemStatus.Succeeded) paths.Add(item.SourcePath);
+        }
+
+        return paths;
+    }
+
+    private IReadOnlyList<FileActionJobSnapshot> ReadJobs(
+        string workspaceId, IReadOnlyDictionary<Guid, int>? pages, int pageSize)
     {
         var session = GetSession(workspaceId);
         lock (session.SyncRoot)
         {
             return session.Jobs.Values
-                .Select(CreateSnapshot)
+                .Select(job => CreateSnapshot(job, pages?.GetValueOrDefault(job.Id) ?? 0, pageSize))
                 .OrderByDescending(GetPriorityRank)
                 .ThenByDescending(job => job.CreatedAtUtc)
                 .ToArray();
@@ -42,6 +81,7 @@ public sealed class FileActionQueueService(
 
     public Guid QueuePaste(string workspaceId, FileActionPasteRequest request)
     {
+        PortalOperationGuard.Demand(PortalOperation.FileTransfer);
         var session = GetSession(workspaceId);
         FileActionJob job;
 
@@ -61,12 +101,11 @@ public sealed class FileActionQueueService(
                     sourceItem.DisplayName,
                     NormalizeBrowserPath(sourceItem.SourcePath),
                     CombineBrowserPath(request.DestinationDirectoryPath, sourceItem.DisplayName),
-                    sourceItem.IsDirectory);
+                    sourceItem.IsDirectory) { ListedItem = sourceItem.ListedItem };
 
                 if (TryResolvePasteTransferTotalBytes(request.Kind, sameHost, sourceItem, out var transferTotalBytes))
                 {
                     item.ExpectedBytes = sourceItem.EstimatedSizeBytes;
-                    item.TransferOffsetBytes = offsetBytes;
                     item.TransferTotalBytes = transferTotalBytes;
                     item.TransferPhase = BuildInitialTransferPhase(request.Kind, sameHost);
                     offsetBytes += transferTotalBytes;
@@ -99,6 +138,7 @@ public sealed class FileActionQueueService(
 
     public Guid QueueDelete(string workspaceId, FileActionDeleteRequest request)
     {
+        PortalOperationGuard.Demand(PortalOperation.FileTransfer);
         var session = GetSession(workspaceId);
         FileActionJob job;
 
@@ -118,7 +158,7 @@ public sealed class FileActionQueueService(
                         item.DisplayName,
                         NormalizeBrowserPath(item.SourcePath),
                         null,
-                        item.IsDirectory))
+                        item.IsDirectory) { ListedItem = item.ListedItem })
                     .ToList(),
                 DateTimeOffset.UtcNow);
 
@@ -132,6 +172,7 @@ public sealed class FileActionQueueService(
 
     public Guid QueueCreateFolder(string workspaceId, FileActionCreateFolderRequest request)
     {
+        PortalOperationGuard.Demand(PortalOperation.FileTransfer);
         var session = GetSession(workspaceId);
         FileActionJob job;
 
@@ -165,6 +206,7 @@ public sealed class FileActionQueueService(
 
     public Guid QueueZip(string workspaceId, FileActionZipRequest request)
     {
+        PortalOperationGuard.Demand(PortalOperation.FileTransfer);
         var session = GetSession(workspaceId);
         FileActionJob job;
 
@@ -200,6 +242,7 @@ public sealed class FileActionQueueService(
 
     public Guid QueueExtract(string workspaceId, FileActionExtractRequest request)
     {
+        PortalOperationGuard.Demand(PortalOperation.FileTransfer);
         var session = GetSession(workspaceId);
         FileActionJob job;
 
@@ -234,6 +277,7 @@ public sealed class FileActionQueueService(
 
     public FileActionUploadLaunchPlan QueueUpload(string workspaceId, FileActionUploadRequest request)
     {
+        PortalOperationGuard.Demand(PortalOperation.FileTransfer);
         var session = GetSession(workspaceId);
         FileActionJob job;
         FileActionUploadItemLaunchPlan[] launchItems;
@@ -266,7 +310,6 @@ public sealed class FileActionQueueService(
                 {
                     BrowserTransferToken = uploadRegistration.Token,
                     ExpectedBytes = sourceItem.SizeBytes,
-                    TransferOffsetBytes = offsetBytes,
                     TransferTotalBytes = CalculateItemTransferTotalBytes(FileActionKind.Upload, sourceItem.SizeBytes),
                     TransferPhase = $"Uploading to {request.Host.Name}"
                 };
@@ -301,6 +344,7 @@ public sealed class FileActionQueueService(
 
     public Guid QueueDownload(string workspaceId, FileActionDownloadRequest request)
     {
+        PortalOperationGuard.Demand(PortalOperation.FileTransfer);
         var session = GetSession(workspaceId);
         FileActionJob job;
 
@@ -314,7 +358,6 @@ public sealed class FileActionQueueService(
                 request.IsDirectory)
             {
                 ExpectedBytes = request.EstimatedSizeBytes,
-                TransferOffsetBytes = 0,
                 TransferTotalBytes = request.EstimatedSizeBytes.HasValue
                     ? CalculateItemTransferTotalBytes(FileActionKind.Download, request.EstimatedSizeBytes.Value)
                     : null,
@@ -345,6 +388,7 @@ public sealed class FileActionQueueService(
 
     public void ReportBrowserUploadProgress(string workspaceId, Guid jobId, Guid itemId, long bytesTransferred, long totalBytes)
     {
+        PortalOperationGuard.Demand(PortalOperation.FileTransfer);
         if (!TryUpdateTransferProgress(
                 workspaceId,
                 jobId,
@@ -359,6 +403,7 @@ public sealed class FileActionQueueService(
 
     public void ReportBrowserDownloadProgress(string workspaceId, Guid jobId, Guid itemId, long bytesTransferred, long totalBytes)
     {
+        PortalOperationGuard.Demand(PortalOperation.FileTransfer);
         if (!TryUpdateTransferProgress(
                 workspaceId,
                 jobId,
@@ -373,6 +418,7 @@ public sealed class FileActionQueueService(
 
     public FileActionBrowserDownloadLaunchRequest? TryBeginBrowserDownload(string workspaceId, Guid jobId)
     {
+        PortalOperationGuard.Demand(PortalOperation.FileTransfer);
         var session = GetSession(workspaceId);
         FileActionJob? job;
         FileActionBrowserDownloadLaunchRequest? launchRequest;
@@ -401,8 +447,9 @@ public sealed class FileActionQueueService(
         return launchRequest;
     }
 
-    public Task RetryAsync(string workspaceId, Guid jobId)
+    public Task RetryAsync(string workspaceId, Guid jobId, long? decisionVersion = null)
     {
+        PortalOperationGuard.Demand(PortalOperation.FileTransfer);
         var session = GetSession(workspaceId);
         FileActionJob? job;
 
@@ -410,22 +457,22 @@ public sealed class FileActionQueueService(
         {
             if (!session.Jobs.TryGetValue(jobId, out job) ||
                 job.Status != FileActionJobStatus.NeedsAttention ||
+                (decisionVersion.HasValue && decisionVersion != job.DecisionVersion) ||
+                job.Cancellation.IsCancellationRequested ||
+                job.CursorItem is not { Status: FileActionItemStatus.Failed } failedItem ||
                 job.PendingDecision is null)
             {
                 return Task.CompletedTask;
             }
 
-            var failedItem = job.Items.FirstOrDefault(item => item.Id == job.FailedItemId);
-            if (failedItem is not null)
-            {
-                failedItem.Status = FileActionItemStatus.Pending;
-                failedItem.Message = string.Empty;
-                failedItem.CompletedAtUtc = null;
-            }
+            // Retry pins the cursor. Only successful or explicitly ignored items advance it.
+            failedItem.Status = FileActionItemStatus.Pending;
+            failedItem.Message = string.Empty;
+            failedItem.CompletedAtUtc = null;
+            job.BytesTransferred = job.ProcessedBytes;
 
             job.Status = FileActionJobStatus.Running;
             job.StatusMessage = "Retrying the failed item.";
-            job.FailedItemId = null;
             var decision = job.PendingDecision;
             job.PendingDecision = null;
             decision.TrySetResult(FileActionFailureDecision.Retry);
@@ -435,8 +482,9 @@ public sealed class FileActionQueueService(
         return Task.CompletedTask;
     }
 
-    public Task IgnoreAndContinueAsync(string workspaceId, Guid jobId)
+    public Task IgnoreAndContinueAsync(string workspaceId, Guid jobId, long? decisionVersion = null)
     {
+        PortalOperationGuard.Demand(PortalOperation.FileTransfer);
         var session = GetSession(workspaceId);
         FileActionJob? job;
 
@@ -444,22 +492,18 @@ public sealed class FileActionQueueService(
         {
             if (!session.Jobs.TryGetValue(jobId, out job) ||
                 job.Status != FileActionJobStatus.NeedsAttention ||
+                (decisionVersion.HasValue && decisionVersion != job.DecisionVersion) ||
+                job.Cancellation.IsCancellationRequested ||
+                job.CursorItem is not { Status: FileActionItemStatus.Failed } failedItem ||
                 job.PendingDecision is null)
             {
                 return Task.CompletedTask;
             }
 
-            var failedItem = job.Items.FirstOrDefault(item => item.Id == job.FailedItemId);
-            if (failedItem is not null)
-            {
-                failedItem.Status = FileActionItemStatus.Ignored;
-                failedItem.CompletedAtUtc = DateTimeOffset.UtcNow;
-            }
-
-            job.HasIgnoredItems = true;
+            failedItem.CompletedAtUtc = DateTimeOffset.UtcNow;
+            job.Advance(failedItem, FileActionItemStatus.Ignored);
             job.Status = FileActionJobStatus.Running;
             job.StatusMessage = "Ignoring the failed item and continuing.";
-            job.FailedItemId = null;
             var decision = job.PendingDecision;
             job.PendingDecision = null;
             decision.TrySetResult(FileActionFailureDecision.IgnoreAndContinue);
@@ -471,6 +515,7 @@ public sealed class FileActionQueueService(
 
     public Task CancelAsync(string workspaceId, Guid jobId)
     {
+        PortalOperationGuard.Demand(PortalOperation.FileTransfer);
         var session = GetSession(workspaceId);
         FileActionJob? job;
 
@@ -498,6 +543,7 @@ public sealed class FileActionQueueService(
 
     public Task DismissAsync(string workspaceId, Guid jobId)
     {
+        PortalOperationGuard.Demand(PortalOperation.FileTransfer);
         var session = GetSession(workspaceId);
         var removed = false;
 
@@ -519,6 +565,7 @@ public sealed class FileActionQueueService(
 
     public Task ClearCompletedAsync(string workspaceId)
     {
+        PortalOperationGuard.Demand(PortalOperation.FileTransfer);
         var session = GetSession(workspaceId);
         var removed = false;
 
@@ -564,18 +611,18 @@ public sealed class FileActionQueueService(
         {
             while (true)
             {
-                job.Cancellation.Token.ThrowIfCancellationRequested();
-
                 FileActionJobItem? nextItem;
                 lock (session.SyncRoot)
                 {
-                    nextItem = job.Items.FirstOrDefault(item => item.Status == FileActionItemStatus.Pending);
+                    job.Cancellation.Token.ThrowIfCancellationRequested();
+                    nextItem = job.CursorItem;
                     if (nextItem is not null)
                     {
+                        if (nextItem.Status != FileActionItemStatus.Pending)
+                            throw new InvalidOperationException("The next file action item is not pending.");
                         nextItem.Status = FileActionItemStatus.Running;
                         nextItem.StartedAtUtc = DateTimeOffset.UtcNow;
                         nextItem.Message = string.Empty;
-                        job.ActiveItemId = nextItem.Id;
                         job.Status = FileActionJobStatus.Running;
                         job.StatusMessage = BuildRunningMessage(job.Kind, nextItem.DisplayName);
                     }
@@ -586,13 +633,14 @@ public sealed class FileActionQueueService(
                     break;
                 }
 
-                Notify(workspaceId, job);
+                NotifyProgress(workspaceId, job);
 
                 try
                 {
+                    string? resultPath;
                     try
                     {
-                        nextItem.ResultPath = await ExecuteItemAsync(
+                        resultPath = await ExecuteItemAsync(
                             workspaceId,
                             job,
                             nextItem,
@@ -604,7 +652,7 @@ public sealed class FileActionQueueService(
                                     job.CurrentDetail = detail;
                                 }
 
-                                Notify(workspaceId, job);
+                                NotifyProgress(workspaceId, job);
                             });
                     }
                     finally
@@ -612,44 +660,30 @@ public sealed class FileActionQueueService(
                         // A cancelled move, upload or extraction may already have changed the disk.
                         // Invalidate here even when no browser pane is currently mounted.
                         if (job.Kind is FileActionKind.Move or FileActionKind.Delete)
-                            workspaceRegistry.InvalidateFolderSizes(job.SourceHost.Id, nextItem.SourcePath);
+                            InvalidateFolderSizes(job.SourceHost.Id, nextItem.SourcePath);
                         if (job.Kind is not (FileActionKind.Download or FileActionKind.Delete) &&
                             !string.IsNullOrWhiteSpace(nextItem.DestinationPath))
-                            workspaceRegistry.InvalidateFolderSizes(job.DestinationHost.Id, nextItem.DestinationPath);
+                            InvalidateFolderSizes(job.DestinationHost.Id, nextItem.DestinationPath);
                     }
 
                     lock (session.SyncRoot)
                     {
-                        nextItem.Status = FileActionItemStatus.Succeeded;
+                        nextItem.ResultPath = resultPath;
                         nextItem.CompletedAtUtc = DateTimeOffset.UtcNow;
                         nextItem.Message = BuildSuccessMessage(job.Kind, nextItem);
-                        if (nextItem.TransferTotalBytes.HasValue)
-                        {
-                            job.TotalBytes ??= CalculateTotalTransferBytes(job.Items);
-                            job.BytesTransferred = Math.Max(
-                                job.BytesTransferred,
-                                nextItem.TransferOffsetBytes + nextItem.TransferTotalBytes.Value);
-                        }
-
-                        job.ActiveItemId = null;
+                        job.Advance(nextItem, FileActionItemStatus.Succeeded);
                         job.CurrentDetail = null;
                     }
 
-                    Notify(workspaceId, job);
+                    NotifyProgress(workspaceId, job);
                 }
                 catch (OperationCanceledException) when (job.Cancellation.IsCancellationRequested)
                 {
-                    lock (session.SyncRoot)
-                    {
-                        nextItem.Status = FileActionItemStatus.Cancelled;
-                        nextItem.CompletedAtUtc = DateTimeOffset.UtcNow;
-                        nextItem.Message = "Cancelled.";
-                    }
-
                     throw;
                 }
                 catch (Exception exception)
                 {
+                    job.Cancellation.Token.ThrowIfCancellationRequested();
                     var failureMessage = exception.Message;
 
                     // Browser bodies cannot be replayed by the queue's Retry button.
@@ -660,18 +694,15 @@ public sealed class FileActionQueueService(
                     {
                         lock (session.SyncRoot)
                         {
-                            nextItem.Status = FileActionItemStatus.Ignored;
+                            job.Advance(nextItem, FileActionItemStatus.Ignored);
                             nextItem.CompletedAtUtc = DateTimeOffset.UtcNow;
                             nextItem.Message = $"Skipped: {failureMessage}";
-                            job.HasIgnoredItems = true;
                             job.Status = FileActionJobStatus.Running;
                             job.StatusMessage = "Delete skipped an item and continued.";
-                            job.FailedItemId = null;
-                            job.ActiveItemId = null;
                             job.CurrentDetail = null;
                         }
 
-                        Notify(workspaceId, job);
+                        NotifyProgress(workspaceId, job);
                         continue;
                     }
 
@@ -679,14 +710,15 @@ public sealed class FileActionQueueService(
 
                     lock (session.SyncRoot)
                     {
+                        // Cancel may have raced an I/O failure before a decision existed.
+                        job.Cancellation.Token.ThrowIfCancellationRequested();
                         nextItem.Status = FileActionItemStatus.Failed;
                         nextItem.CompletedAtUtc = DateTimeOffset.UtcNow;
                         nextItem.Message = failureMessage;
                         job.Status = FileActionJobStatus.NeedsAttention;
                         job.StatusMessage = "A file action needs your attention.";
-                        job.FailedItemId = nextItem.Id;
-                        job.ActiveItemId = null;
                         job.CurrentDetail = null;
+                        job.DecisionVersion++;
                         job.PendingDecision = new TaskCompletionSource<FileActionFailureDecision>(TaskCreationOptions.RunContinuationsAsynchronously);
                         decisionTask = job.PendingDecision.Task;
                     }
@@ -698,6 +730,7 @@ public sealed class FileActionQueueService(
 
             lock (session.SyncRoot)
             {
+                job.Cancellation.Token.ThrowIfCancellationRequested();
                 job.Status = job.HasIgnoredItems
                     ? FileActionJobStatus.CompletedWithIssues
                     : FileActionJobStatus.Succeeded;
@@ -705,8 +738,6 @@ public sealed class FileActionQueueService(
                     ? "Completed with ignored items."
                     : "Completed successfully.";
                 job.CompletedAtUtc = DateTimeOffset.UtcNow;
-                job.ActiveItemId = null;
-                job.FailedItemId = null;
                 job.CurrentDetail = null;
             }
 
@@ -724,11 +755,12 @@ public sealed class FileActionQueueService(
                 job.Status = FileActionJobStatus.Cancelled;
                 job.StatusMessage = "Cancelled.";
                 job.CompletedAtUtc = DateTimeOffset.UtcNow;
-                job.ActiveItemId = null;
-                job.FailedItemId = null;
 
-                foreach (var item in job.Items.Where(item => item.Status == FileActionItemStatus.Pending || item.Status == FileActionItemStatus.Running))
+                for (var index = job.CompletedItemCount; index < job.Items.Count; index++)
                 {
+                    var item = job.Items[index];
+                    if (item.Status == FileActionItemStatus.Failed) continue;
+                    job.CancelledItemCount++;
                     item.Status = FileActionItemStatus.Cancelled;
                     item.CompletedAtUtc = DateTimeOffset.UtcNow;
                     item.Message = "Cancelled.";
@@ -743,10 +775,15 @@ public sealed class FileActionQueueService(
         {
             lock (session.SyncRoot)
             {
+                if (job.CursorItem is { Status: FileActionItemStatus.Running } active)
+                {
+                    active.Status = FileActionItemStatus.Failed;
+                    active.CompletedAtUtc = DateTimeOffset.UtcNow;
+                    active.Message = exception.Message;
+                }
                 job.Status = FileActionJobStatus.Failed;
                 job.StatusMessage = exception.Message;
                 job.CompletedAtUtc = DateTimeOffset.UtcNow;
-                job.ActiveItemId = null;
                 job.CurrentDetail = null;
             }
 
@@ -754,6 +791,9 @@ public sealed class FileActionQueueService(
         }
         finally
         {
+            // The history needs paths and outcomes, not the listing metadata used for verification.
+            if (job.Kind is FileActionKind.Delete or FileActionKind.Copy or FileActionKind.Move)
+                foreach (var item in job.Items) item.ListedItem = null;
             if (job.Kind == FileActionKind.Upload)
                 foreach (var item in job.Items.Where(item => item.BrowserTransferToken is not null))
                 {
@@ -779,6 +819,30 @@ public sealed class FileActionQueueService(
             job.DestinationExecution);
         var sourceProfile = BuildConnectionProfile(job.SourceExecution);
         var destinationProfile = BuildConnectionProfile(job.DestinationExecution);
+
+        if (item.ListedItem is { } expected)
+        {
+            if (expected.FullPath != item.SourcePath || expected.Name != item.DisplayName ||
+                (expected.ItemType == SftpItemType.Folder) != item.IsDirectory)
+                throw new InvalidOperationException("The selected file no longer matches the queued operation.");
+
+            if (job.Kind is FileActionKind.Copy or FileActionKind.Move)
+            {
+                if (sameHost && (job.SourceHost.Hostname != job.DestinationHost.Hostname ||
+                    job.SourceHost.Port != job.DestinationHost.Port || job.SourceHost.Kind != job.DestinationHost.Kind ||
+                    job.SourceHost.DefaultWorkingDirectory != job.DestinationHost.DefaultWorkingDirectory ||
+                    job.SourceExecution.UseSshTransport != job.DestinationExecution.UseSshTransport))
+                    throw new InvalidOperationException("The connection changed. Reopen both panes before transferring.");
+
+                if (sameHost)
+                    return await fileAccessService.TransferListedItemAsync(job.SourceHost, expected, item.DestinationPath!,
+                        job.Kind == FileActionKind.Move, destinationProfile, cancellationToken,
+                        job.Kind == FileActionKind.Copy ? CreateSameHostCopyProgress(workspaceId, job, item) : null);
+
+                await fileAccessService.ValidateTransferAsync(job.SourceHost, sourceProfile, expected, cancellationToken);
+                await fileAccessService.ValidateTransferAsync(job.DestinationHost, destinationProfile, null, cancellationToken);
+            }
+        }
 
         return job.Kind switch
         {
@@ -920,6 +984,12 @@ public sealed class FileActionQueueService(
         ManagedHostConnectionProfile destinationProfile,
         CancellationToken cancellationToken)
     {
+        if (item.ListedItem is { } expected)
+        {
+            await fileAccessService.DeleteListedItemAsync(job.DestinationHost, expected, destinationProfile, cancellationToken);
+            return null;
+        }
+
         await fileAccessService.DeleteAsync(
             job.DestinationHost,
             item.SourcePath,
@@ -999,6 +1069,8 @@ public sealed class FileActionQueueService(
                     job,
                     item,
                     () => transferSize);
+                if (item.ListedItem is not null)
+                    await fileAccessService.ValidateTransferAsync(job.DestinationHost, destinationProfile, null, cancellationToken);
                 await UploadDestinationFileAsync(
                     job,
                     localFilePath,
@@ -1011,13 +1083,11 @@ public sealed class FileActionQueueService(
 
             if (job.Kind == FileActionKind.Move)
             {
-                await DeleteSourcePathAsync(
-                    job,
-                    item.SourcePath,
-                    item.IsDirectory,
-                    fileAccessService,
-                    sourceProfile,
-                    cancellationToken);
+                // A cross-host move must never delete a replacement that appeared during upload.
+                if (item.ListedItem is { } expected)
+                    await fileAccessService.DeleteListedItemAsync(job.SourceHost, expected, sourceProfile, cancellationToken);
+                else
+                    await fileAccessService.DeleteAsync(job.SourceHost, item.SourcePath, sourceProfile, item.IsDirectory, cancellationToken);
             }
 
             return item.DestinationPath;
@@ -1211,20 +1281,6 @@ public sealed class FileActionQueueService(
             progress,
             cancellationToken);
 
-    private static async Task DeleteSourcePathAsync(
-        FileActionJob job,
-        string sourcePath,
-        bool recursive,
-        IManagedHostFileAccessService fileAccessService,
-        ManagedHostConnectionProfile sourceProfile,
-        CancellationToken cancellationToken)
-        => await fileAccessService.DeleteAsync(
-            job.SourceHost,
-            sourcePath,
-            sourceProfile,
-            recursive,
-            cancellationToken);
-
     private static void TryDeleteLocalTempFile(string localFilePath)
     {
         try
@@ -1318,14 +1374,14 @@ public sealed class FileActionQueueService(
             {
                 remoteArchivePath = BuildTemporaryArchivePath(item.DisplayName);
                 downloadFileName = EnsureZipFileName(item.DisplayName);
-                item.DestinationPath = downloadFileName;
+                lock (GetSession(workspaceId).SyncRoot) item.DestinationPath = downloadFileName;
                 TryUpdateTransferProgress(workspaceId, job.Id, item.Id, 0, item.ExpectedBytes ?? 0, "Preparing archive");
                 await CreateArchiveOnSourceAsync(job, sourcePath, remoteArchivePath, fileAccessService, sourceProfile, cancellationToken);
                 sourcePath = remoteArchivePath;
                 stagedFilePath = Path.Combine(stagedRoot, SanitizeFileName(downloadFileName));
             }
 
-            var downloadProgress = new Progress<FileTransferProgress>(progress =>
+            var downloadProgress = new DelegatingProgress<FileTransferProgress>(progress =>
             {
                 TryUpdateTransferProgress(
                     workspaceId,
@@ -1346,9 +1402,6 @@ public sealed class FileActionQueueService(
                 downloadProgress);
 
             var stagedInfo = new FileInfo(stagedFilePath);
-            item.ExpectedBytes = stagedInfo.Length;
-            item.TransferTotalBytes = CalculateItemTransferTotalBytes(job.Kind, stagedInfo.Length);
-            RecalculateJobTransferBudget(job);
             TryUpdateTransferProgress(workspaceId, job.Id, item.Id, stagedInfo.Length, stagedInfo.Length, "Waiting for browser download");
 
             var contentType = downloadFileName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
@@ -1363,11 +1416,14 @@ public sealed class FileActionQueueService(
                 contentType,
                 stagedInfo.Length);
 
-            job.BrowserDownloadToken = registration.Token;
-            job.BrowserDownloadFileName = registration.DownloadFileName;
-            job.BrowserDownloadContentType = registration.ContentType;
-            job.BrowserDownloadTotalBytes = registration.TotalBytes;
-            job.BrowserDownloadStarted = false;
+            lock (GetSession(workspaceId).SyncRoot)
+            {
+                job.BrowserDownloadToken = registration.Token;
+                job.BrowserDownloadFileName = registration.DownloadFileName;
+                job.BrowserDownloadContentType = registration.ContentType;
+                job.BrowserDownloadTotalBytes = registration.TotalBytes;
+                job.BrowserDownloadStarted = false;
+            }
             Notify(workspaceId, job);
 
             await browserFileTransferService.WaitForDownloadCompletionAsync(registration.Token, cancellationToken);
@@ -1430,48 +1486,28 @@ public sealed class FileActionQueueService(
                 return false;
             }
 
-            var item = job.Items.FirstOrDefault(candidate => candidate.Id == itemId);
-            if (item is null)
+            if (job.CursorItem is not { Status: FileActionItemStatus.Running } item ||
+                item.Id != itemId || job.Cancellation.IsCancellationRequested)
             {
                 return false;
             }
 
-            if (totalBytes > 0)
+            if (totalBytes > 0 && totalBytes != item.TransferTotalBytes)
             {
+                var revised = CalculateItemTransferTotalBytes(job.Kind, totalBytes);
+                job.TotalBytes = (job.TotalBytes ?? 0) - (item.TransferTotalBytes ?? 0) + revised;
                 item.ExpectedBytes = totalBytes;
-                item.TransferTotalBytes = CalculateItemTransferTotalBytes(job.Kind, totalBytes);
-                RecalculateJobTransferBudget(job);
+                item.TransferTotalBytes = revised;
             }
 
-            UpdateTransferProgress(job, item, absoluteBytesTransferred, totalBytes, phase);
+            item.TransferPhase = phase;
+            job.BytesTransferred = job.ProcessedBytes + Math.Clamp(absoluteBytesTransferred, 0, item.TransferTotalBytes ?? long.MaxValue);
+            job.CurrentDetail = null;
+            job.TransferPhase = phase;
         }
 
-        Notify(workspaceId, job!);
+        NotifyProgress(workspaceId, job);
         return true;
-    }
-
-    private static void UpdateTransferProgress(
-        FileActionJob job,
-        FileActionJobItem item,
-        long absoluteBytesTransferred,
-        long? totalBytes,
-        string phase,
-        string? detail = null)
-    {
-        var normalizedTotalBytes = totalBytes.HasValue && totalBytes.Value > 0
-            ? totalBytes
-            : item.ExpectedBytes;
-        if (normalizedTotalBytes.HasValue && normalizedTotalBytes.Value > 0)
-        {
-            item.ExpectedBytes = normalizedTotalBytes;
-            item.TransferTotalBytes = CalculateItemTransferTotalBytes(job.Kind, normalizedTotalBytes.Value);
-        }
-
-        item.TransferPhase = phase;
-        job.TotalBytes ??= CalculateTotalTransferBytes(job.Items);
-        job.BytesTransferred = item.TransferOffsetBytes + Math.Clamp(absoluteBytesTransferred, 0, item.TransferTotalBytes ?? absoluteBytesTransferred);
-        job.CurrentDetail = detail;
-        job.TransferPhase = phase;
     }
 
     private static bool TryResolvePasteTransferTotalBytes(
@@ -1521,24 +1557,6 @@ public sealed class FileActionQueueService(
     private static long CalculateItemTransferTotalBytes(FileActionKind kind, long fileBytes) =>
         fileBytes;
 
-    private static void RecalculateJobTransferBudget(FileActionJob job)
-    {
-        var totalBytes = 0L;
-        foreach (var item in job.Items)
-        {
-            item.TransferOffsetBytes = totalBytes;
-            totalBytes += item.TransferTotalBytes ?? 0;
-        }
-
-        if (totalBytes > 0)
-        {
-            job.TotalBytes = totalBytes;
-        }
-    }
-
-    private static long CalculateTotalTransferBytes(IEnumerable<FileActionJobItem> items) =>
-        items.Sum(item => item.TransferTotalBytes ?? 0);
-
     private static string EnsureZipFileName(string value) =>
         value.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
             ? value
@@ -1558,33 +1576,73 @@ public sealed class FileActionQueueService(
     private FileActionSessionState GetSession(string workspaceId) =>
         sessions.GetOrAdd(workspaceId, _ => new FileActionSessionState());
 
-    private void Notify(string workspaceId, FileActionJob job) =>
-        Changed?.Invoke(new FileActionQueueChangedEvent(
-            workspaceId,
-            job.Id,
-            job.Status,
-            BuildAffectedLocations(job)));
-
-    private static FileActionJobSnapshot CreateSnapshot(FileActionJob job)
+    private void InvalidateFolderSizes(Guid hostId, string path)
     {
-        var items = job.Items
-            .Select(item => new FileActionJobItemSnapshot(
-                item.Id,
-                item.DisplayName,
-                item.SourcePath,
-                item.DestinationPath,
-                item.IsDirectory,
-                item.Status,
-                item.Message,
-                item.ResultPath))
-            .ToArray();
+        try { workspaceRegistry.InvalidateFolderSizes(hostId, path); }
+        catch (Exception error)
+        {
+            // A view failing to refresh must never cause a completed operation to be retried.
+            logger?.LogWarning("File action invalidation failed ({Type})", error.GetType().Name);
+        }
+    }
 
-        var completedCount = items.Count(item => item.Status is FileActionItemStatus.Succeeded or FileActionItemStatus.Ignored);
-        var failedCount = items.Count(item => item.Status == FileActionItemStatus.Failed);
-        var cancelledCount = items.Count(item => item.Status == FileActionItemStatus.Cancelled);
-        var currentItem = items.FirstOrDefault(item => item.Id == job.ActiveItemId);
-        var failedItem = items.FirstOrDefault(item => item.Id == job.FailedItemId);
+    // Only progress is coalesced. A decision, cancellation, download handoff or
+    // final result always publishes immediately, even when the worker is idle.
+    private void NotifyProgress(string workspaceId, FileActionJob job)
+    {
+        if (Changed is not null && Interlocked.Exchange(ref job.RefreshScheduled, 1) == 0)
+            _ = PublishProgressAsync(workspaceId, job);
+    }
 
+    private async Task PublishProgressAsync(string workspaceId, FileActionJob job)
+    {
+        await Task.Delay(TimeSpan.FromMilliseconds(100)).ConfigureAwait(false);
+        Interlocked.Exchange(ref job.RefreshScheduled, 0);
+        Notify(workspaceId, job, progressOnly: true);
+    }
+
+    private void Notify(string workspaceId, FileActionJob job, bool progressOnly = false)
+    {
+        if (Changed is null) return;
+        var session = GetSession(workspaceId);
+        lock (job.NotificationGate)
+        {
+            FileActionQueueChangedEvent update;
+            lock (session.SyncRoot)
+            {
+                if (!session.Jobs.ContainsKey(job.Id) ||
+                    (progressOnly && job.Status != FileActionJobStatus.Running)) return;
+                job.AffectedLocations ??= BuildAffectedLocations(job);
+                update = new(workspaceId, job.Id, job.Status, job.AffectedLocations);
+            }
+
+            // Never hold the workspace lock across a viewer callback.
+            foreach (var handler in Delegate.EnumerateInvocationList(Changed))
+            {
+                try { handler(update); }
+                catch (Exception error)
+                {
+                    logger?.LogWarning("File action viewer failed ({Type})", error.GetType().Name);
+                }
+            }
+        }
+    }
+
+    private static FileActionJobSnapshot CreateSnapshot(FileActionJob job, int requestedPage, int pageSize)
+    {
+        var count = job.Items.Count;
+        int page = pageSize == 0 ? 0 : Math.Clamp(requestedPage, 0, Math.Max(0, count - 1) / pageSize);
+        int offset = page * pageSize;
+        var items = new FileActionJobItemSnapshot[Math.Min(pageSize, count - offset)];
+        for (var index = 0; index < items.Length; index++)
+        {
+            var item = job.Items[offset + index];
+            items[index] = new(item.Id, item.DisplayName, item.SourcePath, item.DestinationPath,
+                item.IsDirectory, item.Status, item.Message, item.ResultPath);
+        }
+
+        var currentItem = job.CursorItem is { Status: FileActionItemStatus.Running } active ? active : null;
+        var failedItem = job.CursorItem is { Status: FileActionItemStatus.Failed } failed ? failed : null;
         return new FileActionJobSnapshot(
             job.Id,
             job.Kind,
@@ -1597,9 +1655,9 @@ public sealed class FileActionQueueService(
             job.CompletedAtUtc,
             job.StatusMessage,
             items,
-            completedCount,
-            failedCount,
-            cancelledCount,
+            job.CompletedItemCount,
+            failedItem is null ? 0 : 1,
+            job.CancelledItemCount,
             currentItem?.DisplayName,
             failedItem?.DisplayName,
             job.CurrentDetail,
@@ -1614,7 +1672,12 @@ public sealed class FileActionQueueService(
             job.BrowserDownloadTotalBytes,
             job.Kind == FileActionKind.Download &&
             !string.IsNullOrWhiteSpace(job.BrowserDownloadToken) &&
-            !job.BrowserDownloadStarted);
+            !job.BrowserDownloadStarted)
+        {
+            TotalItemCount = count,
+            DecisionVersion = job.DecisionVersion,
+            PageIndex = page
+        };
     }
 
     private static int GetPriorityRank(FileActionJobSnapshot snapshot) => snapshot.Status switch
@@ -1813,8 +1876,28 @@ public sealed class FileActionQueueService(
         public string StatusMessage { get; set; } = "Queued.";
         public DateTimeOffset? StartedAtUtc { get; set; }
         public DateTimeOffset? CompletedAtUtc { get; set; }
-        public Guid? ActiveItemId { get; set; }
-        public Guid? FailedItemId { get; set; }
+        public object NotificationGate { get; } = new();
+        public int RefreshScheduled;
+        public IReadOnlyList<FileActionAffectedLocation>? AffectedLocations { get; set; }
+
+        // One ordered worker per job. Completed and ignored entries form an immutable prefix.
+        public int CompletedItemCount { get; private set; }
+        public int CancelledItemCount { get; set; }
+        public long ProcessedBytes { get; private set; }
+        public FileActionJobItem? CursorItem => CompletedItemCount < Items.Count ? Items[CompletedItemCount] : null;
+
+        public void Advance(FileActionJobItem item, FileActionItemStatus status)
+        {
+            if (item != CursorItem || status is not (FileActionItemStatus.Succeeded or FileActionItemStatus.Ignored))
+                throw new InvalidOperationException("Invalid file action completion.");
+            item.Status = status;
+            HasIgnoredItems |= status == FileActionItemStatus.Ignored;
+            CompletedItemCount++;
+            ProcessedBytes += item.TransferTotalBytes ?? 0;
+            if (status == FileActionItemStatus.Succeeded && item.TransferTotalBytes.HasValue)
+                BytesTransferred = ProcessedBytes;
+        }
+
         public string? CurrentDetail { get; set; }
         public string? TransferPhase { get; set; }
         public long BytesTransferred { get; set; }
@@ -1824,8 +1907,9 @@ public sealed class FileActionQueueService(
         public string? BrowserDownloadContentType { get; set; }
         public long? BrowserDownloadTotalBytes { get; set; }
         public bool BrowserDownloadStarted { get; set; }
+        public long DecisionVersion { get; set; }
         public TaskCompletionSource<FileActionFailureDecision>? PendingDecision { get; set; }
-        public bool HasIgnoredItems { get; set; }
+        public bool HasIgnoredItems { get; private set; }
     }
 
     private sealed class FileActionJobItem(
@@ -1840,6 +1924,7 @@ public sealed class FileActionQueueService(
         public string SourcePath { get; } = sourcePath;
         public string? DestinationPath { get; set; } = destinationPath;
         public bool IsDirectory { get; } = isDirectory;
+        public SftpItem? ListedItem { get; set; }
         public FileActionItemStatus Status { get; set; } = FileActionItemStatus.Pending;
         public string Message { get; set; } = string.Empty;
         public string? ResultPath { get; set; }
@@ -1847,7 +1932,6 @@ public sealed class FileActionQueueService(
         public DateTimeOffset? CompletedAtUtc { get; set; }
         public string? BrowserTransferToken { get; set; }
         public long? ExpectedBytes { get; set; }
-        public long TransferOffsetBytes { get; set; }
         public long? TransferTotalBytes { get; set; }
         public string? TransferPhase { get; set; }
     }
@@ -1869,7 +1953,10 @@ public sealed record FileActionSourceItem(
     string SourcePath,
     string DisplayName,
     bool IsDirectory,
-    long? EstimatedSizeBytes = null);
+    long? EstimatedSizeBytes = null)
+{
+    public SftpItem? ListedItem { get; init; }
+}
 
 public sealed record FileActionPasteRequest(
     FileActionKind Kind,
@@ -1995,11 +2082,10 @@ public sealed record FileActionJobSnapshot(
     long? BrowserDownloadTotalBytes,
     bool CanStartBrowserDownload)
 {
-    public int TotalItemCount => Items.Count;
-    public int ProcessedItemCount => Items.Count(item => item.Status is
-        FileActionItemStatus.Succeeded or
-        FileActionItemStatus.Ignored or
-        FileActionItemStatus.Cancelled);
+    public long DecisionVersion { get; init; }
+    public int PageIndex { get; init; }
+    public int TotalItemCount { get; init; } = Items.Count;
+    public int ProcessedItemCount => CompletedItemCount + CancelledItemCount;
     public double ProgressPercent => TotalItemCount == 0
         ? 0
         : TotalBytes.HasValue && TotalBytes.Value > 0

@@ -1,6 +1,7 @@
 // Copyright (c) 2026 LMS Developer. All rights reserved.
 // Applicable licence and release scope: see LICENSE.md for details.
 using LinuxMadeSane.Core.Abstractions;
+using LinuxMadeSane.Core.Security;
 using LinuxMadeSane.Core.Enums;
 using LinuxMadeSane.Core.Models;
 
@@ -23,6 +24,7 @@ public sealed class FleetPackageUpdateService(IServiceScopeFactory scopes)
 
     public bool Start(IEnumerable<ManagedHost> hosts, bool ai = false)
     {
+        PortalOperationGuard.Demand(PortalOperation.TerminalCommand);
         lock(sync)
         {
             if(running) return false;

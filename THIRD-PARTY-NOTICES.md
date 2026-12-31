@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-Linux Made Sane includes third-party components that are not owned by LMS Developer and are not relicensed under the proposed LMS-CSL 1.0. Those components remain under their own upstream licenses.
+Third-party components retain their own upstream licences and copyright notices. The LMS licence applies to LMS material.
 
 This notice is intended to preserve attribution and make redistribution review practical. It does not change the license terms of any third-party component.
 
@@ -10,6 +10,7 @@ The following browser assets are vendored under `src/LinuxMadeSane.Web/wwwroot/l
 
 | Component | Local path | Upstream | License / notice |
 | --- | --- | --- | --- |
+| noVNC 1.7.0 | `wwwroot/lib/novnc` | [Unmodified upstream source](https://registry.npmjs.org/@novnc/novnc/-/novnc-1.7.0.tgz) | MPL-2.0. Pako MIT. Authors and licence texts in `NOTICES.txt`. The directory frontend lockfile pins the source for the optional graphical console. |
 | xterm.js | `wwwroot/lib/xterm` | `https://github.com/xtermjs/xterm.js` | MIT. Copyright notices are preserved in `xterm.css`; bundled JavaScript should be treated as xterm.js MIT assets. |
 | xterm-addon-fit | `wwwroot/lib/xterm-addon-fit` | `https://github.com/xtermjs/xterm.js` | MIT. Distributed as part of the xterm.js project. |
 | @xterm/addon-web-links 0.11.0 | `wwwroot/lib/xterm-addon-web-links` | `https://github.com/xtermjs/xterm.js` | MIT. License included alongside the bundle. |
@@ -26,7 +27,8 @@ After restoring the Web and DesktopHelper projects, run `python3 scripts/generat
 Top-level and runtime package dependencies are resolved by NuGet. The package license metadata should be checked during release preparation with:
 
 ```bash
-dotnet list LinuxMadeSane.sln package --include-transitive
+dotnet list src/LinuxMadeSane.Web package --include-transitive
+dotnet list src/LinuxMadeSane.DesktopHelper package --include-transitive
 ```
 
 Known package license metadata at the time of this review:
@@ -75,14 +77,11 @@ Apache Guacamole web client, guacd and protocol support are installed from the o
 
 The packaged `Resources/RemoteDesktop/tomcat-server.xml` is derived from the Apache Tomcat configuration in the official web image, with access logging disabled. Its Apache header is retained; `Tomcat.NOTICE.txt` and `Resources/ThirdParty/Apache-2.0.txt` preserve its notice and license. Upstreams: https://guacamole.apache.org/ and https://tomcat.apache.org/.
 
-## Draft hosted-site billing dependency
+## Bundled interface and Workspace
 
-Stripe.net 48.3.0 (official Stripe .NET SDK), Apache License 2.0, is used only by the private hosted-site sandbox adapter, not the CE export. Its upstream licence is preserved in `docs/licenses/upstream-stripe-net-48.3.0.txt`.
+The directory selector uses Vue 3.5.48, © 2018–present Yuxi (Evan) You, under the MIT licence in `wwwroot/scripts/directory/vue-license.txt`. Upstream: https://github.com/vuejs/core.
 
-
-## Private Portal direct access
-
-The private Portal add-on uses Mono.Nat 3.0.4 (MIT) for UPnP and NAT-PMP; its upstream licence is preserved in `src/LinuxMadeSane.Connect.Client/Resources/Mono.Nat.LICENSE.txt` and included in the private add-on archive. Upstream: https://github.com/mono/Mono.Nat. The private Portal uses Certes 3.0.4 (MIT) for ACME certificate issuance, with its upstream licence in `src/LinuxMadeSane.Portal.Web/Resources/Certes.LICENSE.txt` and the Portal package. Upstream: https://github.com/fszlin/certes. Direct forwarding reuses YARP 2.3.0 (MIT), already used by the Portal; https://github.com/microsoft/reverse-proxy. PCP MAP handling follows https://www.rfc-editor.org/rfc/rfc6887 (no RFC source code is copied). These components retain their own licences.
+The application includes Apache Guacamole JavaScript (Apache-2.0), a modified Voxl browser worker (MIT) and an adapted Playwright profile (Apache-2.0). See `Resources/ApplicationWorkspace/notices/Origins.txt` for exact origins and changes and the accompanying copyright and licence texts. The bundled PDF.js worker has local modifications described in `wwwroot/lib/pdfjs/LMS-PATCHES.md`.
 
 ## Trivy (optional vulnerability scanner)
 

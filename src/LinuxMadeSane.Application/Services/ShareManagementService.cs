@@ -16,7 +16,8 @@ public sealed class ShareManagementService(
     IPackageManagementService packageManagementService,
     IServiceManagementService serviceManagementService,
     IManagedHostStore managedHostStore,
-    ISshfsMountService? sshfsMountService = null) : IShareManagementService
+    ISshfsMountService? sshfsMountService = null,
+    ISavedConnectionCredentialService? savedCredentials = null) : IShareManagementService
 {
     private static readonly string[] SambaServerPackageNames = ["samba"];
     private const string AuthenticatedCreateMask = "0664";
@@ -438,6 +439,10 @@ public sealed class ShareManagementService(
             Notes: ["Package checks run when you create or refresh SSHFS mounts."],
             Packages: []);
 
+    private Task<string> SmbPassword(Guid id, string server, string? user, string? domain, CancellationToken token) =>
+        (savedCredentials ?? throw new InvalidOperationException("Saved SMB credentials unavailable."))
+            .ResolveSmbPasswordAsync(id, server, user ?? "", domain ?? "", token);
+
     public async Task<RemoteShareBrowseResult> BrowseRemoteSharesAsync(
         RemoteShareConnectionEditor editor,
         CancellationToken cancellationToken = default)
@@ -462,7 +467,7 @@ public sealed class ShareManagementService(
         return await shareDataService.BrowseRemoteSharesAsync(
             editor.Target.Trim(),
             NullIfWhiteSpace(editor.UserName),
-            NullIfWhiteSpace(editor.Password),
+            editor.SmbCredentialId is Guid saved ? await SmbPassword(saved, editor.Target, editor.UserName, editor.Domain, cancellationToken) : NullIfWhiteSpace(editor.Password),
             NullIfWhiteSpace(editor.Domain),
             cancellationToken);
     }
@@ -484,6 +489,8 @@ public sealed class ShareManagementService(
                 [tooling.InstallCommand]);
         }
 
+        if (request.SmbCredentialId is Guid saved)
+            request = request with { Password = await SmbPassword(saved, request.Target, request.UserName, request.Domain, cancellationToken) };
         return await shareDataService.BrowseRemoteShareFoldersAsync(request, cancellationToken);
     }
 
@@ -501,11 +508,11 @@ public sealed class ShareManagementService(
         return await shareDataService.CreateRemoteShareMountAsync(
             new RemoteShareMountRequest(
                 editor.Target.Trim(),
-                NullIfWhiteSpace(editor.RemoteAddress),
+                editor.SmbCredentialId.HasValue ? null : NullIfWhiteSpace(editor.RemoteAddress),
                 editor.ShareName.Trim(),
                 editor.LocalMountPath.Trim(),
                 NullIfWhiteSpace(editor.UserName),
-                NullIfWhiteSpace(editor.Password),
+                editor.SmbCredentialId is Guid saved ? await SmbPassword(saved, editor.Target, editor.UserName, editor.Domain, cancellationToken) : NullIfWhiteSpace(editor.Password),
                 NullIfWhiteSpace(editor.Domain),
                 editor.PersistOnServer,
                 NullIfWhiteSpace(editor.LocalOwner),
@@ -531,11 +538,11 @@ public sealed class ShareManagementService(
             id,
             new RemoteShareMountRequest(
                 editor.Target.Trim(),
-                NullIfWhiteSpace(editor.RemoteAddress),
+                editor.SmbCredentialId.HasValue ? null : NullIfWhiteSpace(editor.RemoteAddress),
                 editor.ShareName.Trim(),
                 editor.LocalMountPath.Trim(),
                 NullIfWhiteSpace(editor.UserName),
-                NullIfWhiteSpace(editor.Password),
+                editor.SmbCredentialId is Guid saved ? await SmbPassword(saved, editor.Target, editor.UserName, editor.Domain, cancellationToken) : NullIfWhiteSpace(editor.Password),
                 NullIfWhiteSpace(editor.Domain),
                 PersistOnServer: true,
                 NullIfWhiteSpace(editor.LocalOwner),
@@ -608,9 +615,9 @@ public sealed class ShareManagementService(
         var networkExplorer = await GetNetworkShareMountExplorerAsync(runDiscovery: false, cancellationToken: cancellationToken);
         var sshfsExplorer = await GetSshfsMountExplorerAsync(inspectTooling: false, cancellationToken);
         var reconnectedNetworkMounts = 0;
-        var failedNetworkMounts = 0;
+        var failedNetworkMounts = new List<MountReconnectFailure>();
         var reconnectedSshfsMounts = 0;
-        var failedSshfsMounts = 0;
+        var failedSshfsMounts = new List<MountReconnectFailure>();
 
         foreach (var mount in networkExplorer.ManagedMounts.Where(mount => !mount.IsMounted))
         {
@@ -621,9 +628,9 @@ public sealed class ShareManagementService(
                     reconnectedNetworkMounts++;
                 }
             }
-            catch
+            catch (Exception error) when (!cancellationToken.IsCancellationRequested)
             {
-                failedNetworkMounts++;
+                failedNetworkMounts.Add(MountReconnectFailure.From(mount.RemoteUncPath, mount.LocalMountPath, error));
             }
         }
 
@@ -636,9 +643,9 @@ public sealed class ShareManagementService(
                     reconnectedSshfsMounts++;
                 }
             }
-            catch
+            catch (Exception error) when (!cancellationToken.IsCancellationRequested)
             {
-                failedSshfsMounts++;
+                failedSshfsMounts.Add(MountReconnectFailure.From($"{mount.Hostname}:{mount.RemotePath}", mount.LocalMountPath, error));
             }
         }
 

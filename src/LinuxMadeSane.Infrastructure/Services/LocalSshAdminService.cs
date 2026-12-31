@@ -159,7 +159,7 @@ public sealed partial class LocalSshAdminService : ISshAdminService, IHostedServ
         StartTrialAsync(editor, verifiedUserName, null, cancellationToken);
 
     private async Task<SshAdminOperationResult> StartTrialAsync(
-        SshHardeningEditor? editor, string? verifiedUserName, QuickSshChange? quick, CancellationToken cancellationToken)
+        SshHardeningEditor? editor, string? verifiedUserName, ConsoleProof? quick, CancellationToken cancellationToken)
     {
         await operationGate.WaitAsync(cancellationToken);
         var configurationGateHeld = false;
@@ -185,7 +185,7 @@ public sealed partial class LocalSshAdminService : ISshAdminService, IHostedServ
                     throw new InvalidOperationException("Check the active OpenSSH server, its configuration directory and the selected user.");
                 if (quick.RequireKey && !CanRestrictToKeys(overview.EffectiveSettings))
                     throw new InvalidOperationException("This server uses a custom authentication policy. Review the SSH Server settings without replacing existing MFA requirements.");
-                await VerifyClientLoginAsync(quick.User, quick.Address, quick.Since, quick.RequireKey, cancellationToken);
+                await RequireLiveConsoleAsync(quick, cancellationToken);
             }
 
             if (editor?.KeyExchangePolicy == HybridKeyExchangePolicy.RequireHybrid &&

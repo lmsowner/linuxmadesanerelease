@@ -3,6 +3,7 @@
 
 @using LinuxMadeSane.Application.Contracts.Security
 @using LinuxMadeSane.Application.Interfaces
+@inject LinuxMadeSane.Core.Abstractions.IHostAdministrationContext HostAdmin
 @inject IPortForwardingService PortForwardingService
 
 <div class="port-forward-content">
@@ -403,6 +404,11 @@
 
     private async Task RunOperationAsync(Func<Task> operation, string successMessage, bool resetEditor = false)
     {
+        if (await HostAdmin.GetAdministratorIdAsync() is null)
+        {
+            message = "Host administrator access is required. Reload this page to continue.";
+            return;
+        }
         if (!CanAdminister || isBusy)
         {
             return;

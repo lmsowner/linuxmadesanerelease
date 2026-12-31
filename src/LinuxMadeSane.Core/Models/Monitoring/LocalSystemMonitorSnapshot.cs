@@ -9,6 +9,9 @@ public sealed record LocalSystemMonitorCaptureOptions(
     bool IncludeNetworkInterfaces = false,
     bool IncludeSocketSummary = false)
 {
+    // The scheduled summary needs process counts and rate history for all PIDs,
+    // but only displays identity and command lines for the ten busiest.
+    public bool TopCpuOnly { get; init; }
     public static LocalSystemMonitorCaptureOptions Overview { get; } = new();
 
     public static LocalSystemMonitorCaptureOptions Network { get; } = new(
@@ -41,7 +44,27 @@ public sealed record LocalSystemMonitorSnapshot(
     bool ListeningPortOwnershipIsPrivileged,
     IReadOnlyList<LocalProcessMetric> Processes,
     IReadOnlyList<LocalNetworkInterfaceMetric> NetworkInterfaces,
-    IReadOnlyList<LocalDiskMetric> Disks);
+    IReadOnlyList<LocalDiskMetric> Disks)
+{
+    public static IEnumerable<LocalProcessMetric> TopCpu(IEnumerable<LocalProcessMetric> processes) =>
+        TopCpu(processes, row => (row.CpuPercent, row.ResidentMemoryBytes, row.ProcessId));
+
+    // Keep only the ten best rows. PID breaks ties deterministically across samples.
+    public static T[] TopCpu<T>(IEnumerable<T> processes, Func<T, (double? Cpu, long Resident, int Pid)> values)
+    {
+        var best = new PriorityQueue<T, (double Cpu, long Resident, int ReversePid)>(10);
+        foreach (var row in processes)
+        {
+            var (cpu, resident, pid) = values(row);
+            var rank = (cpu ?? -1, resident, -pid);
+            if (best.Count < 10) best.Enqueue(row, rank);
+            else best.EnqueueDequeue(row, rank);
+        }
+        var result = new T[best.Count];
+        for (var i = result.Length - 1; i >= 0; i--) result[i] = best.Dequeue();
+        return result;
+    }
+}
 
 public sealed record LocalCpuMetric(
     double? UsagePercent,

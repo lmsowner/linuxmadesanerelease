@@ -38,10 +38,11 @@ public static class QuickSecurityCheck
     {
         var enabled = entries.Where(e => e.IsEnabled).ToArray();
         var direct = enabled.Where(e => !e.IsAuthenticationEnabled).Select(e => e.AddressOrCidr).ToArray();
-        return new("LMS sign-in", direct.Length > 0 ? CheckResult.Attention :
+        var external = direct.Any(value => !SecurityNetwork.IsInternal(value) && !SecurityNetwork.IsLinkLocalV6(value));
+        return new("LMS sign-in", external ? CheckResult.Attention : direct.Length > 0 ? CheckResult.Review :
             enabled.Length == 0 || trial ? CheckResult.Review : CheckResult.Checked,
             (session.Length > 0 ? $"Current session · {session}. " : "") + (trial ? "Temporary access trial active. " : "") +
-            (direct.Length > 0 ? $"{direct.Length} access rules permit direct access without sign-in. Require authentication on exposed networks." :
+            (direct.Length > 0 ? $"{direct.Length} rules allow trust. Check that only intended LAN clients can manage LMS without signing in." :
             enabled.Length == 0 ? "No enabled access rules found. Check recovery access." :
             $"All {enabled.Length} enabled access rules require sign-in."), Interfaces, direct);
     }

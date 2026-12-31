@@ -8,6 +8,7 @@ namespace LinuxMadeSane.Web.Services;
 
 public sealed record LmsWebUiStatus(Uri? Origin, string Version, string? Channel, bool Available, bool AccessDenied)
 {
+    public bool UsesExistingUpdater { get; init; }
     public Uri? SignInPage { get; init; }
     public static readonly LmsWebUiStatus Unreachable = new(null, "", null, false, false);
 }
@@ -54,7 +55,10 @@ public sealed class LmsWebUiProbe(HttpClient client)
             if (version.Length == 0) return status;
             using var json = JsonDocument.Parse(body);
             var channel = json.RootElement.TryGetProperty("releaseChannel", out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
-            status = new(origin, version, channel, false, false);
+            status = new(origin, version, channel, false, false)
+            {
+                UsesExistingUpdater = RemoteLmsSshTunnelService.IsExistingUpdater(json.RootElement, version, channel)
+            };
 
             var page = origin;
             var checkedLoginDuringSetup = false;

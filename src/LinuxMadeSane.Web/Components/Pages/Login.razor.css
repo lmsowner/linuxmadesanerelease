@@ -6,7 +6,7 @@
     background: var(--color-panel-strong);
     color: var(--color-text);
     display: grid;
-    gap: 1.25rem;
+    gap: 1rem;
     padding: clamp(1.25rem, 3vw, 2rem);
 }
 
@@ -38,13 +38,15 @@
 
 .auth-login-heading p {
     color: var(--color-text-muted);
-    font-size: 0.95rem;
+    font-size: var(--lms-body-size);
     line-height: 1.45;
     margin: 0;
 }
 
 .auth-login-form {
+    container: login-form / inline-size;
     display: grid;
+    min-width: 0;
     gap: 1rem;
 }
 
@@ -129,64 +131,74 @@
 }
 
 .auth-login-methods {
-    border: 1px solid var(--color-line-strong);
-    border-radius: 0.65rem;
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
-    overflow: hidden;
+    gap: .5rem;
 }
 
-.auth-login-method {
-    align-items: center;
+.auth-login-methods .auth-login-method {
     appearance: none;
-    background: transparent;
-    border: 0;
-    color: var(--color-text-muted);
-    display: grid;
-    gap: 0.28rem;
-    justify-items: center;
-    min-height: 4rem;
-    padding: 0.65rem 0.55rem;
-    text-align: center;
-    transition: background 140ms ease, color 140ms ease;
-}
-
-.auth-login-method + .auth-login-method {
-    border-left: 1px solid var(--color-line-strong);
-}
-
-.auth-login-method.active {
-    background: var(--selection-background);
-    border: 1px solid var(--selection-border);
-    border-bottom: 3px solid var(--color-accent);
-    border-radius: 0.6rem;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: .28rem;
+    min-height: 3.35rem;
+    padding: .45rem .25rem;
+    background: var(--field-background);
+    border: 1px solid var(--color-line);
+    border-radius: var(--radius-control);
+    box-shadow: 0 2px 5px rgba(0, 0, 0, .06);
     color: var(--color-text);
-    margin: -1px;
-}
-
-.auth-login-method.active .auth-login-method-icon { color: inherit; }
-
-.auth-login-method-button {
     cursor: pointer;
     font: inherit;
+    font-size: var(--lms-body-size);
+    font-weight: 600;
+    line-height: 1.2;
+    transition: background-color 140ms ease, border-color 140ms ease;
 }
 
-.auth-login-method-button:not(.active):hover {
+.auth-login-method:hover {
+    border-color: var(--color-line-strong);
     background: var(--surface-soft-2);
-    color: var(--color-text);
 }
 
-.auth-login-method-button:focus-visible {
+.auth-login-method[aria-selected="true"] {
+    background: var(--selection-background);
+    border-color: var(--color-accent);
+    box-shadow: inset 0 0 0 1px var(--color-accent);
+}
+
+.auth-login-method:focus-visible {
     outline: 2px solid var(--color-text);
-    outline-offset: -5px;
+    outline-offset: 2px;
 }
 
 .auth-login-method-icon {
+    width: 1.1rem;
+    height: 1.1rem;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.9;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    color: var(--color-text-muted);
+}
+
+.auth-login-method[aria-selected="true"] .auth-login-method-icon {
     color: var(--color-accent);
-    font-size: 0.72rem;
-    font-weight: 800;
-    line-height: 1;
-    text-transform: uppercase;
+}
+
+/* Keep Authenticator readable when the card is narrow or text is enlarged. */
+@container login-form (max-width: 20rem) {
+    .auth-login-methods { grid-template-columns: 1fr; gap: .375rem; }
+    .auth-login-methods .auth-login-method {
+        flex-direction: row;
+        justify-content: flex-start;
+        gap: .6rem;
+        padding-inline: .8rem;
+        min-height: max(44px, 2.5rem);
+    }
 }
 
 .auth-login-primary-action {
@@ -307,11 +319,5 @@
 @media (max-width: 620px) {
     .auth-login-panel {
         padding: 1rem;
-    }
-
-    .auth-login-method {
-        font-size: 0.85rem;
-        min-height: 3.4rem;
-        padding-inline: 0.2rem;
     }
 }

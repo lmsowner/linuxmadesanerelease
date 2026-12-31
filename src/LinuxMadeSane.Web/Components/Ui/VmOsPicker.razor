@@ -1,0 +1,321 @@
+@* Copyright (c) 2026 LMS Developer. See LICENSE.md. *@
+@using LinuxMadeSane.Web.Services.Virtualisation
+@implements IDisposable
+@inject OsDiscovery Discovery
+@using Microsoft.AspNetCore.Components.Server.ProtectedBrowserStorage
+@inject ProtectedLocalStorage Local
+@inject ProtectedSessionStorage Session
+
+<UiPanel Compact="true">
+    <div class="picker">
+        @{ var label = SearchLabel; }
+        <form class="ask" @onsubmit="Ask" @onsubmit:preventDefault>
+            <UiSelect TValue="string" Value="@prompt.Selected" ValueChanged="ChoosePrompt" aria-label="Search prompt" disabled="@Busy">
+                <option value="custom">@(prompt.Custom == null ? "Custom request" : "My last request")</option>
+                @foreach (var preset in OsPrompt.Presets)
+                {
+                    <option value="@preset.Id">@preset.Label</option>
+                }
+            </UiSelect>
+            <UiTextAreaField aria-label="What do you want to run?" Compact="true" Rows="2" maxlength="600"
+                             Placeholder="Find a Linux distro" @bind-Value:get="question" @bind-Value:set="Edited" @oninput="DraftChanged"
+                             Disabled="@Busy" />
+            <UiCommandButton Label="@(working ? "Searching…" : label)" Type="submit" Glyph="UiIconGlyph.Search"
+                             Title="@(label == "Ask AI" ? "Send your full description to the AI provider and web search. Leave out private details." : "Search Linux distributions")"
+                             Variant="UiButtonVariant.Primary" Disabled="@Busy" />
+        </form>
+        @if (working)
+        {
+            <VmSearchStatus Label="@Status" Checks="checks" />
+            <UpdateStatusProgress Active="true" Label="@Status" />
+        }
+        @if (working && picks is not { Length: > 0 } && preview.Length > 0)
+        {
+            <ol class="preview" aria-label="Possible matches awaiting source checks">
+                @foreach (var name in preview)
+                {
+                    <li @key="name"><strong>@name</strong> <span class="meta-text">Checking source…</span></li>
+                }
+            </ol>
+        }
+        @if (!working && unconfirmed.Length > 0)
+        {
+            <details class="meta-text">
+                <summary>@unconfirmed.Length @(unconfirmed.Length == 1 ? "suggestion" : "suggestions") couldn’t be verified</summary>
+                <p>LMS couldn’t confirm the publisher or the installation details for @string.Join(", ", unconfirmed).</p>
+            </details>
+        }
+        @if (message != null) { <p role="status">@message</p> }
+        @if (!working && message == null && picks is { Length: 0 })
+        {
+            <p role="status">No matching Linux distributions found. Try another description.</p>
+        }
+        else if (picks is { Length: > 0 })
+        {
+            @if (picks.Any(c => c.Group == "Gaming"))
+            {
+                <p class="meta-text">Games that need direct access to a graphics card won’t work with the virtual display.</p>
+            }
+            <ol aria-label="Linux distributions ranked by fit">
+                @foreach (var item in picks)
+                {
+                    <li @key="item.Id">
+                        <div class="result">
+                            <div>
+                                <strong>@item.Name</strong>
+                                @if (item.Level != null)
+                                {
+                                    <span class="meta-text" title="@(item.GuideUrl == null ? "Estimated experience level" : "Experience level from Linux Basecamp")">@item.Level@(item.GuideUrl == null ? " (estimate)" : "")</span>
+                                }
+                            </div>
+                            <div>@item.Benefit<div class="meta-text">@item.Tradeoff</div></div>
+                            <div class="resources">
+                                @if (item.Suggested is { } size)
+                                {
+                                    <strong>Suggested VM</strong>
+                                    <div class="figures">
+                                        <span><span class="meta-text">CPU</span>@VmSizing.Cpu(size.Cpu)</span>
+                                        <span><span class="meta-text">RAM</span>@VmSizing.Ram(size.Ram)</span>
+                                        <span><span class="meta-text">Disk</span>@size.Disk GiB</span>
+                                    </div>
+                                }
+                                @if (item.Image is { } image)
+                                {
+                                    <div class="meta-text">Minimum · @VmSizing.Cpu(image.MinimumCpu) · @VmSizing.Ram(image.MinimumMiB) RAM · @image.MinimumGiB GiB disk</div>
+                                }
+                                else if (item.Suggested == null)
+                                {
+                                    <strong>VM size unavailable</strong>
+                                    <div class="meta-text">@item.Requirements</div>
+                                }
+                                @if (VmSizing.Shortfall(Host, item.Suggested, item.Image) is { Length: > 0 } missing)
+                                {
+                                    <div class="short">Short by @missing</div>
+                                }
+                            </div>
+                            <div class="actions">
+                                <UiCommandButton Label="Choose &amp; install" Glyph="UiIconGlyph.ArrowRight" Disabled="@Disabled" OnClick="() => selection = item" />
+                                <UiCommandButton Label="View source" Href="@(item.Source?.AbsoluteUri ?? item.Website)" Target="_blank" Rel="noopener noreferrer" Glyph="UiIconGlyph.PopOut" />
+                            </div>
+                        </div>
+                        @if (selection is { } choice && choice.Id == item.Id)
+                        {
+                            <VmOsInstall @key="choice" Name="@choice.Name" Desktop="@choice.Desktop" Page="@(choice.InstallPage?.AbsoluteUri ?? (choice.Group == "Web result" ? null : choice.Website))" Source="@(choice.Source?.AbsoluteUri ?? choice.Website)" Host="Host" Images="Images" Provider="Provider" Disabled="Disabled"
+                                         Selected="Selected" Suggested="choice.Suggested" Closed="() => selection = null" />
+                        }
+                    </li>
+                }
+            </ol>
+        }
+    </div>
+</UiPanel>
+
+@code {
+    private OsChoice? selection;
+    [Parameter] public EventCallback<VmInstallChoice> Selected { get; set; }
+    [Parameter, EditorRequired] public HostInventory Host { get; set; } = default!;
+    [Parameter, EditorRequired] public IReadOnlyList<ProvisionImage> Images { get; set; } = [];
+    [Parameter, EditorRequired] public OsProvider Provider { get; set; } = default!;
+    [Parameter] public bool Disabled { get; set; }
+
+    private readonly CancellationTokenSource lifetime = new();
+    private string? question = OsDiscovery.DefaultQuestion;
+    private string? message;
+    private bool working;
+    private string? editing;
+    private string SearchLabel => string.IsNullOrWhiteSpace(editing ?? question) || DistroSearch.Match(editing ?? question!) != null
+        ? "Search" : "Ask AI";
+    private string[] preview = [];
+    private string[] unconfirmed = [];
+    private int generation, checks;
+    private string Status => preview.Length == 0 ? "Finding Linux distributions…" : "Checking publisher sources…";
+
+    private OsPrompt prompt = new();
+    private OsPrompt? persisted;
+    private ProtectedBrowserStorage? storage;
+    private string? storageKey;
+    private bool restoring = true;
+    private bool Busy => restoring || working || Disabled;
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender) return;
+        var revision = generation;
+        using var resume = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+        try
+        {
+            var actor = await Discovery.AuthorizeAsync(Provider, resume.Token);
+            // Anonymous LAN administrators have no personal ID. Keep their text in this tab only.
+            storage = actor == Guid.Empty ? Session : Local;
+            storageKey = $"lms.vm.os-prompt.v1.{actor:N}";
+            OsPrompt? saved = null;
+            try
+            {
+                saved = (await storage.GetAsync<OsPrompt>(storageKey)).Value;
+            }
+            catch (Exception ex) when (ex is JSException or System.Security.Cryptography.CryptographicException
+                or System.Text.Json.JsonException or FormatException) { }
+            if (lifetime.IsCancellationRequested) return;
+            persisted = saved;
+            if (saved != null)
+            {
+                prompt = saved.Choose(saved.Selected);
+                question = prompt.Text;
+            }
+            var prior = await Discovery.RestoreAsync(Host, Provider, resume.Token, previous =>
+            {
+                if (revision != generation || lifetime.IsCancellationRequested) return;
+                if (saved == null) prompt = prompt.Edit(previous);
+                question = prompt.Text;
+                working = true;
+                StateHasChanged();
+            }, saved?.Text);
+            if (prior.HasValue && revision == generation && !lifetime.IsCancellationRequested)
+            {
+                if (saved == null) prompt = prompt.Edit(prior.Value.Question);
+                question = prompt.Text;
+                Display(prior.Value.Result);
+            }
+        }
+        catch (UnauthorizedAccessException) { message = "Access or AI settings changed. Refresh the page."; }
+        catch (OperationCanceledException) when (resume.IsCancellationRequested) { }
+        finally
+        {
+            working = false;
+            restoring = false;
+            if (!lifetime.IsCancellationRequested) StateHasChanged();
+        }
+    }
+
+    private OsChoice[]? picks;
+
+    private void Display(OsSearch result)
+    {
+        picks = result.Items;
+        unconfirmed = result.Unconfirmed;
+        if (result.DirectoryAvailable != false) return;
+        if (picks.Length == 0) message = "The distro guide is unavailable. Try another search or check back later.";
+        else message = "Showing built-in matches while the distro guide is unavailable.";
+    }
+
+    private void ClearResults()
+    {
+        generation++;
+        selection = null;
+        picks = null;
+        unconfirmed = [];
+        message = null;
+    }
+
+    private CancellationTokenSource? pause;
+
+    private async Task DraftChanged(ChangeEventArgs args)
+    {
+        if (Busy) return;
+        pause?.Cancel();
+        if (picks != null || message != null) ClearResults();
+        editing = args.Value as string;
+        var draft = prompt.Edit(editing);
+        using var delay = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+        pause = delay;
+        try
+        {
+            await Task.Delay(350, delay.Token);
+            await Save(draft);
+        }
+        catch (OperationCanceledException) when (delay.IsCancellationRequested) { }
+        finally { if (pause == delay) pause = null; }
+    }
+
+    private Task Edited(string? value) => Busy || (editing == null && question == value)
+        ? Task.CompletedTask : Apply(prompt.Edit(value));
+    private Task ChoosePrompt(string id) => Busy ? Task.CompletedTask : Apply(prompt.Choose(id));
+
+    private Task Apply(OsPrompt next)
+    {
+        pause?.Cancel();
+        Discovery.ForgetPrompt();
+        editing = null;
+        prompt = next;
+        question = prompt.Text;
+        ClearResults();
+        return Save(prompt);
+    }
+
+    private async Task Save(OsPrompt value)
+    {
+        if (storage == null || storageKey == null || lifetime.IsCancellationRequested || value == persisted) return;
+        try
+        {
+            persisted = value;
+            if (value.Custom == null && value.Selected is "overview" or "custom") await storage.DeleteAsync(storageKey);
+            else await storage.SetAsync(storageKey, value);
+        }
+        catch (JSException)
+        {
+            persisted = null;
+            message = "This browser couldn’t save the prompt. You can still search.";
+        }
+    }
+
+    private async Task Ask()
+    {
+        if (Busy) return;
+        // A submit can arrive before the textarea loses focus and fires change.
+        var input = editing ?? question;
+        if (string.IsNullOrWhiteSpace(input)) { message = "Describe what you want to run first."; return; }
+        var saving = editing == null ? Task.CompletedTask : Apply(prompt.Edit(input));
+        var revision = ++generation;
+        bool missingGuide = false;
+        message = null;
+        working = true;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+        checks = 0;
+        timeout.CancelAfter(TimeSpan.FromSeconds(90));
+        try
+        {
+            void Update(Action update)
+            {
+                _ = InvokeAsync(() =>
+                {
+                    if (revision != generation || !working || timeout.IsCancellationRequested) return;
+                    update();
+                    StateHasChanged();
+                });
+            }
+            await saving;
+            var result = await Discovery.AskAsync(Host, Provider, input.Trim(), timeout.Token,
+                preview: names => Update(() => preview = names),
+                checks: count => Update(() => checks = Math.Max(count, checks)),
+                available: items => Update(() => picks = items));
+            if (revision != generation || lifetime.IsCancellationRequested) return;
+            Display(result);
+            missingGuide = result.DirectoryAvailable == false;
+        }
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+        catch (LinuxSearchException ex) { message = ex.Message; }
+        catch (UnauthorizedAccessException) { ClearResults(); message = "Access or AI settings changed. Refresh the page."; }
+        catch (NoSearchSourcesException) { message = "No publisher sources were available. Try again later."; }
+        catch (Exception) { message = "Search failed. Check the provider and internet connection."; }
+        finally { working = false; preview = []; }
+
+        // Leave the picker usable. The guide can fill in labels but must never
+        // move an installer under the pointer or replace an open version dialog.
+        if (missingGuide && revision == generation && picks is { Length: > 0 } displayed &&
+            Discovery.PendingGuide() is { } pending && !lifetime.IsCancellationRequested)
+        {
+            message = null;
+            StateHasChanged();
+            try
+            {
+                var entries = await pending.WaitAsync(timeout.Token);
+                if (revision != generation || lifetime.IsCancellationRequested || picks != displayed) return;
+                if (entries.Length > 0) picks = DistroSearch.AddLevels(displayed, entries);
+                else message = "Showing built-in matches while the distro guide is unavailable.";
+            }
+            catch (OperationCanceledException) { }
+        }
+    }
+
+    public void Dispose() { lifetime.Cancel(); lifetime.Dispose(); }
+}

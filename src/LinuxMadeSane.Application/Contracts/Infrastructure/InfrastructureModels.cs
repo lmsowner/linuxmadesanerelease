@@ -49,6 +49,7 @@ public sealed record TimeDiagnostics(DateTimeOffset LocalTime, DateTimeOffset Ut
     string Provider, string Service, string ServiceState, string Synchronization, string SourceDetails,
     IReadOnlyList<string> Notices)
 {
+    public bool? StartsAtBoot { get; init; }
     public string ActiveSource { get; init; } = "Not reported";
     public string EstimatedOffset { get; init; } = "Not reported";
     public string LastSynchronization { get; init; } = "Not reported";

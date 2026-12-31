@@ -1,43 +1,72 @@
-// Copyright (c) 2026 LMS Developer. All rights reserved.
-// Applicable licence and release scope: see LICENSE.md for details.
+// Copyright (c) 2026 LMS Developer. See LICENSE.md.
 using System.Text.Json;
-using Microsoft.AspNetCore.WebUtilities;
 
 namespace LinuxMadeSane.Web.Services;
 
+public enum CeChannel { Stable, Preview }
+
 public sealed class ApplicationReleaseChannel(string path)
 {
-    public string Read(string fallback)
+    private readonly object checkpointLock = new();
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+
+    public CeChannel Read()
     {
-        if (!File.Exists(path)) return Normalize(fallback);
-        try { return Normalize(JsonSerializer.Deserialize<ChannelState>(File.ReadAllText(path), new JsonSerializerOptions(JsonSerializerDefaults.Web))?.Channel); }
-        catch (Exception ex) when (ex is JsonException or ArgumentException) { return "stable"; }
+        try
+        {
+            return File.Exists(path) && JsonSerializer.Deserialize<ChannelState>(File.ReadAllText(path), Json)
+                is { Channel: "preview", PreviewConfirmed: true } ? CeChannel.Preview : CeChannel.Stable;
+        }
+        catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException) { return CeChannel.Stable; }
     }
-    public async Task SaveAsync(string channel, CancellationToken token)
+
+    public async Task SaveAsync(CeChannel channel, bool previewConfirmed, CancellationToken token)
     {
-        channel = Normalize(channel);
+        if (channel == CeChannel.Preview && !previewConfirmed)
+            throw new InvalidOperationException("Confirm the Preview terms before saving.");
+        var state = new ChannelState(Name(channel), channel == CeChannel.Preview);
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
-            await File.WriteAllTextAsync(temporary, JsonSerializer.Serialize(new ChannelState(channel), new JsonSerializerOptions(JsonSerializerDefaults.Web)), token);
+            await File.WriteAllTextAsync(temporary, JsonSerializer.Serialize(state, Json), token);
             File.Move(temporary, path, overwrite: true);
         }
-        finally { if (File.Exists(temporary)) File.Delete(temporary); }
+        finally { File.Delete(temporary); }
     }
-    public static string Normalize(string? channel) => channel switch
+
+    public static string Name(CeChannel channel) => channel switch
     {
-        null or "" or "stable" => "stable",
-        "development" => "development",
-        _ => throw new ArgumentException("Choose stable or development.")
+        CeChannel.Stable => "stable",
+        CeChannel.Preview => "preview",
+        _ => throw new ArgumentOutOfRangeException(nameof(channel))
     };
-    public static string Url(string url, string channel, string? version = null)
+
+    // Independent of channel selection, so switching away and back retains replay protection.
+    internal void Remember(CeChannel channel, long sequence, string hash)
     {
-        var uri = new Uri(url);
-        var values = QueryHelpers.ParseQuery(uri.Query);
-        values["channel"] = Normalize(channel);
-        if (version is not null) values["version"] = version;
-        return QueryHelpers.AddQueryString(uri.GetLeftPart(UriPartial.Path), values) + uri.Fragment;
+        var file = path + "." + Name(channel) + ".checkpoint";
+        lock (checkpointLock)
+        {
+            if (File.Exists(file))
+            {
+                var last = JsonSerializer.Deserialize<Checkpoint>(File.ReadAllText(file), Json)
+                    ?? throw new InvalidDataException("Invalid release checkpoint.");
+                if (last.Sequence > sequence || last.Sequence == sequence && hash != last.Hash)
+                    throw new InvalidDataException("This update list is older than the last check or has been replaced.");
+                if (sequence == last.Sequence) return;
+            }
+            Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+            var temporary = file + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                File.WriteAllText(temporary, JsonSerializer.Serialize(new Checkpoint(sequence, hash), Json));
+                File.Move(temporary, file, true);
+            }
+            finally { File.Delete(temporary); }
+        }
     }
-    private sealed record ChannelState(string Channel);
+
+    private sealed record ChannelState(string Channel, bool PreviewConfirmed);
+    private sealed record Checkpoint(long Sequence, string Hash);
 }

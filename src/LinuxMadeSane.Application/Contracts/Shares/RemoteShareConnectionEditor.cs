@@ -7,6 +7,8 @@ namespace LinuxMadeSane.Application.Contracts.Shares;
 
 public sealed class RemoteShareConnectionEditor
 {
+    public Guid? SmbCredentialId { get; set; }
+
     [Required]
     public string Target { get; set; } = string.Empty;
 

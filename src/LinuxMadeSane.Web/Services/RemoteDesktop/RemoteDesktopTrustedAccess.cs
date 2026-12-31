@@ -1,7 +1,7 @@
 // Copyright (c) 2026 LMS Developer. All rights reserved.
 // Applicable licence and release scope: see LICENSE.md for details.
 namespace LinuxMadeSane.Web.Services.RemoteDesktop;
-// Only the internal bridge enters this scope, after authorising a live LMS session.
+// Only authorised desktop operations enter this scope. Never retain it across UI callbacks.
 public sealed class RemoteDesktopTrustedAccess
 {
     private readonly AsyncLocal<Guid?> user = new();

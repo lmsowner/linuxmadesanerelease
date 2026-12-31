@@ -10,13 +10,19 @@ public sealed class RemoteDesktopAuthorizer(ISecurityUserStore users, IRemoteDes
     IManagedHostStore hosts, LinuxMadeSaneDbContext db, ITrustedNetworkAccessService? networks = null, Workspace.WorkspaceAccess? workspace = null,
     NativeWorkspace.ApplicationDirectory? applications = null)
 {
+    internal static async Task<bool> ValidNetworkViewerAsync(ITrustedNetworkAccessService? networks,
+        string? remoteAddress, string? requestHost, CancellationToken token) =>
+        networks is not null && System.Net.IPAddress.TryParse(remoteAddress, out var address)
+        && await networks.EvaluateAsync(address, requestHost, token) is
+            { IsAllowed: true, IsTrusted: true, IsTrustedAccessEnabled: true,
+              IsAuthenticationEnabled: false, RequiresAuthentication: false };
+
     internal static async Task<bool> ValidViewerAsync(
         ISecurityUserStore users, ITrustedNetworkAccessService? networks, Guid viewer,
         DateTimeOffset revision, string? remoteAddress, string? requestHost, CancellationToken token)
     {
         if (viewer == Guid.Empty)
-            return networks is not null && System.Net.IPAddress.TryParse(remoteAddress, out var address)
-                && (await networks.EvaluateAsync(address, requestHost, token)).IsTrusted;
+            return await ValidNetworkViewerAsync(networks, remoteAddress, requestHost, token);
 
         var user = await users.GetAsync(viewer, token);
         return user?.IsEnabled == true && user.UpdatedAtUtc == revision;

@@ -5,3 +5,4 @@ using System.Runtime.CompilerServices;
 
 [assembly: InternalsVisibleTo("LinuxMadeSane.Tests")]
 [assembly: InternalsVisibleTo("WorkspaceFixture")]
+[assembly: InternalsVisibleTo("VirtualisationFixture")]

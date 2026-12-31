@@ -1,5 +1,6 @@
 // Copyright (c) 2026 LMS Developer. All rights reserved.
 // Applicable licence and release scope: see LICENSE.md for details.
+using LinuxMadeSane.Web.Services;
 using LinuxMadeSane.Core.Enums;
 using LinuxMadeSane.Core.Models;
 using Microsoft.AspNetCore.Components;
@@ -27,24 +28,34 @@ public partial class FileBrowserExplorer
         ? "Searching the displayed PDF, text and log files…"
         : "No matching PDF, text or log files. Clear the content search to show the other files.";
 
+    private IReadOnlyDictionary<string, FolderSizeResult>? previousSizes;
+
     protected override void OnParametersSet()
     {
         if (previousContentItems is not null && (!ReferenceEquals(previousContentItems, Items) ||
             previousContentPath != CurrentPath || previousContentScope != ContentSearchScope))
             ResetContentSearch(clearQuery: true);
+        // The workspace returns an immutable per-pane size snapshot. A completed
+        // or expired calculation can change ordering without changing the listing.
+        if (sortOrder is "size" or "size-desc" && !ReferenceEquals(previousSizes, FolderSizes) &&
+            (previousSizes is null || previousSizes.Count != FolderSizes.Count ||
+             previousSizes.Any(pair => !FolderSizes.TryGetValue(pair.Key, out var size) || size.Bytes != pair.Value.Bytes)))
+            projectedKey = null;
+        previousSizes = FolderSizes;
         previousContentItems = Items; previousContentPath = CurrentPath; previousContentScope = ContentSearchScope;
     }
 
     private IEnumerable<SftpItem> BuildNameFilteredItems()
     {
         var filter = itemFilter.Trim();
-        return Items.Where(item => filter.Length == 0 || item.Name.Contains(filter, StringComparison.OrdinalIgnoreCase));
+        return filter.Length == 0 ? Items : Items.Where(item => item.Name.Contains(filter, StringComparison.OrdinalIgnoreCase));
     }
 
     private void ResetContentSearch(bool clearQuery)
     {
         var running = contentSearchCts; contentSearchCts = null;
         if (running is not null) _ = running.CancelAsync();
+        if (contentMatchPaths is not null) contentVersion++;
         contentMatchPaths = null; contentSearchFeedback = null;
         contentAdditionalItems.Clear();
         _ = ContentSearchItemsChanged.InvokeAsync(Array.Empty<SftpItem>());
@@ -110,6 +121,7 @@ public partial class FileBrowserExplorer
         var folder = CurrentPath;
         using var cancellation = new CancellationTokenSource();
         contentSearchCts = cancellation;
+        contentVersion++;
         contentMatchPaths = new(StringComparer.Ordinal);
         contentAdditionalItems.Clear();
         contentSearchTone = "info";
@@ -131,9 +143,16 @@ public partial class FileBrowserExplorer
             {
                 if (match.ItemType != SftpItemType.File || (nameFilter.Length > 0 && !match.Name.Contains(nameFilter, StringComparison.OrdinalIgnoreCase))) return;
                 if (!allowedPaths.Contains(match.FullPath) && (!includeSubfolders || !match.FullPath.StartsWith(folder.TrimEnd('/') + "/", StringComparison.Ordinal))) return;
-                contentMatchPaths!.Add(match.FullPath);
+                if (contentMatchPaths!.Add(match.FullPath)) contentVersion++;
                 if (!originals.ContainsKey(match.FullPath))
-                    contentAdditionalItems[match.FullPath] = new(match.Name, match.FullPath, match.ItemType, match.SizeBytes, match.LastModifiedUtc, "");
+                {
+                    var entry = new SftpItem(match.Name, match.FullPath, match.ItemType, match.SizeBytes, match.LastModifiedUtc, "");
+                    if (contentAdditionalItems.GetValueOrDefault(match.FullPath) != entry)
+                    {
+                        contentAdditionalItems[match.FullPath] = entry;
+                        contentVersion++;
+                    }
+                }
             }
             foreach (var searchRequest in requests)
             {

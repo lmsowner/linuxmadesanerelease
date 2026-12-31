@@ -22,7 +22,7 @@ public static class PortalAddonUpdateEndpoint
             {
                 var registration=context.RequestServices.GetRequiredService<PortalAddonBootstrapService>();
                 var updates=context.RequestServices.GetRequiredService<ApplicationUpdateService>();
-                await registration.UpdateAsync(updates.GetStatus().Channel,token:context.RequestAborted,beforeRestart:async()=>
+                await registration.UpdateAsync(updates.ConnectorChannel,token:context.RequestAborted,beforeRestart:async()=>
                 {
                     await context.Response.WriteAsJsonAsync(new{message="Signed Portal add-on installed. LMS is restarting."});
                     await context.Response.CompleteAsync();

@@ -10,7 +10,6 @@
 @inject PageStatusCache StatusCache
 @inject RemoteDesktopRuntime Runtime
 @inject IManagedHostStore Hosts
-@inject ISavedConnectionCredentialService Credentials
 @inject RemoteDesktopDiscoveryJobs DiscoveryJobs
 @inject ISshHostDiscoveryService Discovery
 @inject IJSRuntime JS
@@ -161,7 +160,7 @@ else
                 <p>If authentication is rejected, verify the macOS account and its sharing permission. If the desktop connects but the display stays blank or stops updating, choose Auto or Raw in the viewer’s Encoding menu and reconnect.</p></details>
             }
         }
-        <SavedCredentialPicker MacScreenSharing="@MacScreenSharing" @key="editor.Protocol" @ref="picker" InitialSelectionId="@(editor.CredentialId == Guid.Empty ? null : editor.CredentialId)" CredentialKind="@RemoteDesktopConnections.CredentialKind(editor.Protocol)" SavedOnly="true" ShowAddButton="true" InlineManageButton="true" AddRequested="CreateCredentialAsync" Selected="CredentialSelected" Cleared="ClearCredential" />
+        <SavedCredentialPicker Desktop="@Connections" MacScreenSharing="@MacScreenSharing" @key="editor.Protocol" @ref="picker" InitialSelectionId="@(editor.CredentialId == Guid.Empty ? null : editor.CredentialId)" CredentialKind="@RemoteDesktopConnections.CredentialKind(editor.Protocol)" SavedOnly="true" ShowAddButton="true" InlineManageButton="true" AddRequested="CreateCredentialAsync" Selected="CredentialSelected" Cleared="ClearCredential" />
         <details><summary>Advanced settings</summary>
             <div class="remote-desktop-editor-grid">
                 <UiComboboxField TValue="int" Label="Colour depth" @bind-Value="editor.ColourDepth" Compact="true">@foreach (var depth in new[] { 8,16,24,32 }) { <option value="@depth">@depth bit</option> }</UiComboboxField>
@@ -183,7 +182,7 @@ else
     </EditForm>
 </UiModal>
 </div>
-<SavedCredentialsPanel MacScreenSharing="@MacScreenSharing" FixedKind="@RemoteDesktopConnections.CredentialKind(editor.Protocol)" @ref="credentialEditor" EditorOnly="true" Saved="CredentialCreatedAsync" />
+<SavedCredentialsPanel Desktop="@Connections" MacScreenSharing="@MacScreenSharing" FixedKind="@RemoteDesktopConnections.CredentialKind(editor.Protocol)" @ref="credentialEditor" EditorOnly="true" Saved="CredentialCreatedAsync" />
 <UiModal IsOpen="@(operation is not null)" Title="Remote desktop engine" OnClose="CloseOperation">
     <p>Remove the remote desktop containers? Connections and LMS credentials will be preserved. Active remote sessions will disconnect.</p>
     @if (busy || !string.IsNullOrEmpty(message)) { <p class="callout @tone" role="status">@message</p> }
@@ -279,7 +278,7 @@ else
     {
         if (userId is null) return;
         if (!cached) await StatusCache.InvalidateAsync("remote-desktop");
-        hosts=await Hosts.ListAsync(); connections=await Connections.ListAsync(); credentialNames=await Credentials.ListAsync(userId.Value); engine=await StatusCache.GetAsync("remote-desktop", "engine", () => Runtime.StatusAsync()); availableCredentials=await Connections.AvailableCredentialIdsAsync();
+        hosts=await Hosts.ListAsync(); connections=await Connections.ListAsync(); credentialNames=await Connections.CredentialNamesAsync(); engine=await StatusCache.GetAsync("remote-desktop", "engine", () => Runtime.StatusAsync()); availableCredentials=await Connections.AvailableCredentialIdsAsync();
         _=ResolveConnectionNamesAsync();
     }
     private async Task RefreshViewAsync()
@@ -319,10 +318,25 @@ else
     private void CloseEditor() { if(!busy) editing=false; }
     private Task SelectHostAsync(string id) { editor.HostId=id; if(Guid.TryParse(id,out var key) && hosts.FirstOrDefault(h=>h.Id==key) is { } host) { editor.Hostname=host.Hostname; if(string.IsNullOrEmpty(editor.Name)) editor.Name=host.Name; } return Task.CompletedTask; }
     private Task ProtocolChanged(RemoteDesktopProtocol p) { if(editor.Port is 3389 or 5900) editor.Port=p==RemoteDesktopProtocol.Rdp?3389:5900; editor.Protocol=p; editor.CredentialId=Guid.Empty; return Task.CompletedTask; }
-    private async Task CredentialSelected(SavedConnectionCredential c) { editor.CredentialId=c.Summary.Id; if(userId is { } owner) credentialNames=await Credentials.ListAsync(owner); }
+    private async Task CredentialSelected(SavedConnectionCredential c) { editor.CredentialId=c.Summary.Id; if(userId.HasValue) credentialNames=await Connections.CredentialNamesAsync(); }
     private void ClearCredential() => editor.CredentialId=Guid.Empty;
-    private Task CreateCredentialAsync() => credentialEditor?.OpenCreateAsync(editor.Name,editor.Hostname,0,RemoteDesktopConnections.CredentialKind(editor.Protocol)) ?? Task.CompletedTask;
-    private async Task CredentialCreatedAsync(SavedConnectionCredentialSummary c) { if(userId is null) return; credentialNames=await Credentials.ListAsync(userId.Value); editor.CredentialId=c.Id; if(picker is not null) await picker.SelectCreatedAsync(c.Id); }
+    private async Task CreateCredentialAsync()
+    {
+        if (credentialEditor is null || busy) return;
+        busy = true;
+        try
+        {
+            await credentialEditor.OpenCreateAsync(editor.Name, editor.Hostname, 0, RemoteDesktopConnections.CredentialKind(editor.Protocol));
+        }
+        catch (Exception ex)
+        {
+            editorTone = "error";
+            editorMessage = ex is UnauthorizedAccessException ? "Desktop access has changed. Reload Hosts to continue."
+                : "Unable to load desktop logins. Refresh and try again.";
+        }
+        finally { busy = false; }
+    }
+    private async Task CredentialCreatedAsync(SavedConnectionCredentialSummary c) { if(userId is null) return; credentialNames=await Connections.CredentialNamesAsync(); editor.CredentialId=c.Id; if(picker is not null) await picker.SelectCreatedAsync(c.Id); }
     private async Task SaveAsync()
     {
         busy=true; editorMessage=""; editorTone="error";

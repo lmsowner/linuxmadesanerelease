@@ -98,6 +98,10 @@ public sealed class BrowserRegistration(BrowserRegistrationState state, LmsManag
         context.Response.Headers["Referrer-Policy"] = "no-referrer";
         try
         {
+            // A saved SSH connection can be checked locally. Browser registration needs
+            // a published peer and a named account on each side.
+            if (!finish && context.Request.Path.Value?.EndsWith("/repair-connection", StringComparison.OrdinalIgnoreCase) == true && !store.Enrolled(id))
+                return Results.Redirect($"/hosts/{id}/management?repair=true");
             var origin = await PublishedAsync();
             var path = context.Request.Path.ToString();
             if (origin != $"{context.Request.Scheme}://{context.Request.Host}")

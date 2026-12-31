@@ -10,7 +10,7 @@
 <PageTitle>About | Linux Made Sane</PageTitle>
 
 <div class="about-page">
-    <TabControl NavigationKey="about-1" ActiveValue="@activeTab" ActiveValueChanged="ChangeTab" Class="page-tab-control about-tabs" PanelClass="page-tab-panel">
+    <TabControl RouteManaged="true" ActiveValue="@activeTab" ActiveValueChanged="ChangeTab" Class="page-tab-control about-tabs" PanelClass="page-tab-panel">
         <ChildContent>
             <TabPage Value="about" Title="About"><ChildContent>
                 <div class="about-page-content">
@@ -32,15 +32,17 @@
         </div>
         <div class="about-hero-art" aria-hidden="true"><img src="/images/lms-logo.png" alt="" /><span>LINUX MADE SANE</span></div>
     </section>
+    <p class="about-credit">Special thanks to <a href="https://linuxbasecamp.com/distros" target="_blank" rel="noopener noreferrer">Linux Basecamp</a> for their guide to Linux distributions and the experience levels in our distro search.</p>
     <BuildChanges />
-    <AboutInstallCommands />
+    <PreviewFeedback Version="@ProductVersion" />
+    <AboutInstallCommands Version="@ProductVersion" />
     <LmsResponsibilityNotice />
 
                 </div>
             </ChildContent></TabPage>
             <TabPage Value="licensing" Title="Licensing"><ChildContent>
                 <section id="licensing" class="about-reader" aria-label="Licensing">
-                    <TabControl NavigationKey="about-2" Class="about-reader-tabs" PanelClass="about-reader-panel" ActiveValue="@licenceView" ActiveValueChanged="ChangeLicenceView">
+                    <TabControl RouteManaged="true" Class="about-reader-tabs" PanelClass="about-reader-panel" ActiveValue="@licenceView" ActiveValueChanged="ChangeLicenceView">
                         <ChildContent>
                             <TabPage Value="instance" Title="This instance"><ChildContent>
                                 <Licensing Embedded="true" />
@@ -145,9 +147,12 @@
     {
         var uri = new Uri(Navigation.Uri);
         var query = Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(uri.Query);
-        var tab = query.TryGetValue("tab", out var value) ? value.ToString() : null;
+        // Preserve bookmarks from the former generic tab controls.
+        var tab = query.TryGetValue("tab", out var value) || query.TryGetValue("nav-about-1", out value)
+            ? value.ToString() : null;
         var openLicence = uri.Fragment == "#licence-text" || tab == "notices";
-        var document = query.TryGetValue("document", out var requested) ? requested.ToString() : null;
+        var document = query.TryGetValue("document", out var requested) || query.TryGetValue("nav-about-2", out requested)
+            ? requested.ToString() : null;
         licenceView = openLicence ? "LICENSE" : LicenceDocuments.FirstOrDefault(n => n.FileName == document)?.FileName ?? "instance";
         activeTab = openLicence ? "licensing"
             : string.IsNullOrEmpty(tab) && uri.Fragment == "#licensing" ? "licensing"
@@ -158,7 +163,7 @@
     private void ChangeTab(string? tab)
     {
         activeTab = NormaliseTab(tab);
-        Navigation.NavigateTo(Navigation.GetUriWithQueryParameter("tab", activeTab == "about" ? null : activeTab), replace: true);
+        Navigation.NavigateTo(activeTab == "about" ? "/about" : "/about?tab=" + activeTab, replace: true);
     }
     private static string NormaliseTab(string? tab) => tab is "licensing" or "packages" ? tab : "about";
     public void Dispose() => Navigation.LocationChanged -= LocationChanged;

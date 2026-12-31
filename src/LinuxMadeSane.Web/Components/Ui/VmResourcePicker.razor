@@ -1,0 +1,124 @@
+@* Copyright (c) 2026 LMS Developer. See LICENSE.md. *@
+@using LinuxMadeSane.Web.Services.Virtualisation
+
+<div class="vm-sizing">
+    <div class="sizing-toolbar">
+        <strong>VM resources</strong>
+        @if (Sizing.CanFit)
+        {
+            <UiSelectField TValue="string" Label="Preset" aria-label="Size preset" Compact="true" Inline="true"
+                           @bind-Value="preset" @bind-Value:after="ApplyPreset" Disabled="@Disabled">
+                @foreach (var p in Sizing.Presets)
+                {
+                    <option value="@p.Name">@p.Name@(p == Sizing.Suggested ? " · Suggested" : "")</option>
+                }
+                <option value="Custom">Custom</option>
+            </UiSelectField>
+            <UiCheckboxField Label="Exact values" Compact="true" @bind-Value="exact" Disabled="@(Disabled || !Sizing.Fits(Value))" />
+        }
+    </div>
+    @if (Sizing.SearchSize is { } estimate && !Sizing.Fits(estimate))
+    {
+        <p role="status">The search suggested @VmSizing.Summary(estimate). This host can’t fit that size right now.</p>
+    }
+    @if (!Sizing.CanFit)
+    {
+        <p role="status">This system needs @VmSizing.Summary(Sizing.Minimum). Available now · @VmSizing.Summary(Sizing.Limit).</p>
+    }
+    else
+    {
+        <div class="sizing-grid">
+            <div>
+                @if (exact)
+                {
+                    <UiNumberField TValue="int?" Label="CPU (vCPUs)" aria-label="CPU (vCPUs)" Compact="true" Disabled="@Disabled"
+                                   @bind-Value="cpu" @bind-Value:after="Change" min="@Min.Cpu" max="@Max.Cpu" />
+                }
+                else
+                {
+                    <UiSelectField TValue="int?" Label="CPU" aria-label="CPU" Compact="true" Disabled="@Disabled" @bind-Value="cpu" @bind-Value:after="Change">
+                        @foreach (int n in VmSizing.Choices(Min.Cpu, Max.Cpu, Value.Cpu, 1))
+                        {
+                            <option value="@n">@VmSizing.Cpu(n)</option>
+                        }
+                    </UiSelectField>
+                }
+                @Range(Value.Cpu, Min.Cpu, Max.Cpu, VmSizing.Cpu)
+            </div>
+            <div>
+                @if (exact)
+                {
+                    <UiNumberField TValue="int?" Label="RAM (MiB)" aria-label="RAM (MiB)" Compact="true" Disabled="@Disabled"
+                                   @bind-Value="ram" @bind-Value:after="Change" min="@Min.Ram" max="@Max.Ram" />
+                }
+                else
+                {
+                    <UiSelectField TValue="int?" Label="RAM" aria-label="RAM" Compact="true" Disabled="@Disabled" @bind-Value="ram" @bind-Value:after="Change">
+                        @foreach (int n in VmSizing.Choices(Min.Ram, Max.Ram, Value.Ram, 512))
+                        {
+                            <option value="@n">@VmSizing.Ram(n)</option>
+                        }
+                    </UiSelectField>
+                }
+                @Range(Value.Ram, Min.Ram, Max.Ram, VmSizing.Ram)
+            </div>
+            <div>
+                @if (exact)
+                {
+                    <UiNumberField TValue="int?" Label="Disk (GiB)" aria-label="Disk (GiB)" Compact="true" Disabled="@Disabled"
+                                   @bind-Value="disk" @bind-Value:after="Change" min="@Min.Disk" max="@Max.Disk" />
+                }
+                else
+                {
+                    <UiSelectField TValue="int?" Label="Disk space" aria-label="Disk space" Compact="true" Disabled="@Disabled" @bind-Value="disk" @bind-Value:after="Change">
+                        @foreach (int n in VmSizing.Choices(Min.Disk, Max.Disk, Value.Disk, 4))
+                        {
+                            <option value="@n">@n GiB</option>
+                        }
+                    </UiSelectField>
+                }
+                @Range(Value.Disk, Min.Disk, Max.Disk, n => $"{n} GiB")
+            </div>
+        </div>
+        @if (!Sizing.Fits(Value))
+        {
+            <p role="alert">Enter whole numbers within the ranges shown.</p>
+        }
+        @if (Sizing.AssignedCpu + Value.Cpu > Max.Cpu)
+        {
+            <p>Guests will share processor time. They may slow down when busy.</p>
+        }
+    }
+</div>
+
+@code {
+    [Parameter, EditorRequired] public VmSizing Sizing { get; set; } = default!;
+    [Parameter, EditorRequired] public ProvisionSize Value { get; set; } = default!;
+    [Parameter] public EventCallback<ProvisionSize> ValueChanged { get; set; }
+    [Parameter] public bool Disabled { get; set; }
+    private bool exact;
+    private string preset = "";
+    private int? cpu, ram, disk;
+    private ProvisionSize Min => Sizing.Minimum;
+    private ProvisionSize Max => Sizing.Limit;
+
+    private RenderFragment Range(int n, int min, int max, Func<int, string> format) => @<div class="range">
+        <div class="track" aria-hidden="true"><div style="@($"width:{Math.Clamp(100L * n / max, 0, 100)}%")"></div></div>
+        <div class="limits meta-text"><span>Min @format(min)</span><span>Max @format(max)</span></div>
+    </div>;
+
+    protected override void OnParametersSet()
+    {
+        (cpu, ram, disk) = (Value.Cpu, Value.Ram, Value.Disk);
+        preset = Sizing.Presets.FirstOrDefault(p => p.Cpu == cpu && p.Ram == ram && p.Disk == disk)?.Name ?? "Custom";
+    }
+
+    private Task Change() => ValueChanged.InvokeAsync(new("Custom", cpu ?? 0, ram ?? 0, disk ?? 0));
+    private Task ApplyPreset()
+    {
+        if (Sizing.Presets.FirstOrDefault(p => p.Name == preset) is { } selected)
+            return ValueChanged.InvokeAsync(selected);
+        exact = true;
+        return Task.CompletedTask;
+    }
+}

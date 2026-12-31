@@ -497,6 +497,8 @@ public sealed class ResticHostBackupService(LinuxMadeSaneDbContext database, ISe
                     var media = await ProgressCommand(new("python3", ["-c", LmsConfigurationRecovery.FullSystemScript, "--repository", repository.Path, "--bundle", scratch], true,
                         TimeSpan.FromMinutes(35), "Create ReaR boot recovery media; no disks will be formatted"), token);
                     if (media.ExitCode != 0) throw RecoveryMediaFailure(media.StandardError);
+                    if (media.StreamingOutputTruncated)
+                        throw new InvalidOperationException("Recovery media output exceeded the capture limit. Check the build before retrying.");
                     using var full = JsonDocument.Parse(media.StandardOutput);
                     sources.AddRange(full.RootElement.GetProperty("sources").EnumerateArray().Select(item => item.GetString()!));
                 }
@@ -708,6 +710,10 @@ public sealed class ResticHostBackupService(LinuxMadeSaneDbContext database, ISe
             }
             var result = await ProgressCommand(new(InfrastructureDiagnosticsService.ResticExecutable, ["--repo", repository.Path, "--password-file", path, "--no-cache", ..passwordOptions, ..arguments],
                 true, TimeSpan.FromHours(12), "Restic " + arguments[0]), token);
+            // Mutating backup operations use exit status and display-only logs. Read-only
+            // JSON queries cannot accept a partial document or a partial set of entries.
+            if (result.StreamingOutputTruncated && arguments[0] is "snapshots" or "ls" or "stats")
+                throw new InvalidOperationException("Restic query output exceeded the capture limit.");
             if (result.ExitCode != 0) throw new InvalidOperationException($"Restic {arguments[0]} failed (exit {result.ExitCode}): {result.StandardError} {result.StandardOutput}");
             return result.StandardOutput;
         }

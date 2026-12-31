@@ -4,15 +4,29 @@
 @page "/system"
 @page "/system/{Section}"
 @rendermode @(new InteractiveServerRenderMode(prerender: false))
+@using LinuxMadeSane.Web.Components.Infrastructure
 @using LinuxMadeSane.Application.Contracts.Infrastructure
 @using LinuxMadeSane.Application.Interfaces
-@using LinuxMadeSane.Web.Components.Infrastructure
 @inject IInfrastructureDiagnosticsService Diagnostics
+@implements IDisposable
 @inject NavigationManager Navigation
 @if (Section == "backup") { return; }
 <PageTitle>System | Linux Made Sane</PageTitle>
 <div class="page-shell">
-    <UiHeroPanel Title="System" Description="Manage this LMS instance." Compact="true" />
+    <UiHeroPanel Title="System" Description="Manage this LMS instance." Compact="true">
+        <Actions>
+            @if (Section == "time")
+            {
+                <div class="time-toolbar">
+                    @if (time is not null)
+                    {
+                        <span class="meta-text">Checked @time.UtcTime.ToString("HH:mm:ss 'UTC'") · Every minute</span>
+                    }
+                    <UiCommandButton Label="@(busy ? "Checking…" : "Refresh")" Glyph="UiIconGlyph.Refresh" Disabled="@busy" OnClick="RefreshAsync" />
+                </div>
+            }
+        </Actions>
+    </UiHeroPanel>
     <TabControl ActiveValue="@(Section ?? "services")" ActiveValueChanged="Navigate" Class="page-tab-control" PanelClass="page-tab-panel">
         <ChildContent>
             <TabPage Value="services" Title="Services"><ChildContent><Services Embedded="true" /></ChildContent></TabPage>
@@ -23,52 +37,139 @@
             <TabPage Value="ups" Title="Power / UPS"><ChildContent><UpsPanel /></ChildContent></TabPage>
             <TabPage Value="appearance" Title="Appearance"><ChildContent><LoginDesignPicker /></ChildContent></TabPage>
             <TabPage Value="time" Title="Time"><ChildContent>
-                <UiCommandButton Label="@(busy ? "Reading time status…" : "Refresh")" Disabled="@busy" OnClick="Load" />
+                @if (error is not null) { <p class="callout error" role="alert">@error</p> }
                 @if (time is not null)
                 {
-                    <section class="surface-card">
-                        <h2>@time.Synchronization</h2>
-                        <dl><dt>Local time</dt><dd>@time.LocalTime.ToString("yyyy-MM-dd HH:mm:ss zzz")</dd>
-                        <dt>UTC</dt><dd>@time.UtcTime.ToString("yyyy-MM-dd HH:mm:ss 'UTC'")</dd>
-                        <dt>Timezone</dt><dd>@time.Timezone</dd><dt>Provider</dt><dd>@time.Provider · @time.ServiceState</dd>
-                        <dt>Active source</dt><dd>@time.ActiveSource</dd><dt>Estimated offset</dt><dd>@time.EstimatedOffset</dd>
-                        <dt>Last reference update</dt><dd>@time.LastSynchronization</dd></dl>
+                    var timesyncd = time.Provider.StartsWith("systemd-timesyncd", StringComparison.Ordinal);
+                    <section class="surface-card time-status" aria-label="Time synchronization">
+                        <div class="time-heading">
+                            <h2>Time synchronization</h2>
+                            <strong>@time.Synchronization</strong>
+                        </div>
+                        <div class="time-columns">
+                            <dl>
+                                <dt>Local time</dt><dd>@time.LocalTime.ToString("yyyy-MM-dd HH:mm:ss zzz")</dd>
+                                <dt>Time zone</dt><dd>@time.Timezone</dd>
+                                <dt>Service</dt><dd>@time.Provider.Replace(".service", "") · @time.ServiceState</dd>
+                                <dt>Starts at boot</dt><dd>@(time.StartsAtBoot switch { true => "Yes", false => "No", _ => "Unknown" })</dd>
+                            </dl>
+                            <dl>
+                                <dt>Time source</dt><dd>@time.ActiveSource</dd>
+                                <dt>Clock offset</dt><dd>@time.EstimatedOffset</dd>
+                                <dt>@(timesyncd ? "Last sync" : "Last reference")</dt><dd>@time.LastSynchronization</dd>
+                            </dl>
+                        </div>
                         @foreach (var notice in time.Notices) { <p class="callout">@notice</p> }
-                        <h3>Sources and synchronization details</h3><pre>@time.SourceDetails</pre>
-                        <div class="infrastructure-actions"><UiCommandButton Label="Restart existing time service" Disabled="@(busy || time.Provider == "Not identified")" OnClick="(() => Control(false))" />
-                        <UiCommandButton Label="Enable existing time service at boot" Disabled="@(busy || time.Provider == "Not identified")" OnClick="(() => Control(true))" /></div>
+                        @if (timesyncd)
+                        {
+                            <details>
+                                <summary>Set up an NTP server for this host</summary>
+                                <ol>
+                                    <li>On this host, create or edit <code>/etc/systemd/timesyncd.conf.d/90-local.conf</code> as an administrator. Create the directory if needed.</li>
+                                    <li>Replace the example with your NTP server’s hostname or IP address. Allow outbound UDP to port 123.
+                                        <pre>@("[Time]\nNTP=ntp.example.org")</pre>
+                                    </li>
+                                    <li>Save the file and select <strong>Restart time service</strong> to request a fresh sync. Refresh reads the current status without starting a new sync.</li>
+                                    <li>Refresh and check that the active source matches your server and the last successful sync advances. Network settings may also supply time sources.</li>
+                                </ol>
+                                <p>To serve time to other machines, use an NTP server such as chrony. The systemd client does not serve time.</p>
+                            </details>
+                        }
+                        <details><summary>Synchronization details</summary><pre>@time.SourceDetails</pre></details>
+                        <div class="infrastructure-actions">
+                            <UiCommandButton Label="Restart time service" Glyph="UiIconGlyph.Restart" Disabled="@(busy || time.Provider == "Not identified")" OnClick="(() => ReadAsync(false))" />
+                            @if (time.StartsAtBoot == false)
+                            {
+                                <UiCommandButton Label="Start automatically at boot" Glyph="UiIconGlyph.Run" Disabled="@busy" OnClick="(() => ReadAsync(true))" />
+                            }
+                        </div>
                     </section>
                 }
-                <p>LMS diagnoses your existing Linux time provider. It does not replace it.</p>
             </ChildContent></TabPage>
         </ChildContent>
     </TabControl>
-    @if (busy) { <p class="callout" aria-busy="true">Reading system information…</p> }
-    @if (error is not null) { <p class="callout error" role="alert">@error</p> }
 </div>
 @code {
     [Parameter] public string? Section { get; set; }
+    private CancellationTokenSource? timeTab;
+    private bool startRefresh;
     private TimeDiagnostics? time;
     private bool busy;
     private string? error;
-    protected override async Task OnParametersSetAsync()
+
+    protected override void OnParametersSet()
     {
+        if (Section == "time")
+        {
+            if (timeTab is null)
+            {
+                timeTab = new();
+                busy = startRefresh = true;
+                error = null;
+                time = null;
+            }
+            return;
+        }
+        StopTimeTab();
         if (Section == "backup") Navigation.NavigateTo("/storage?nav-storage-1=backup", replace: true);
-        else if (Section == "time") await Load();
     }
     private void Navigate(string value) => Navigation.NavigateTo("/system/" + value);
-    private async Task Load()
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
     {
-        busy = true; error = null; await InvokeAsync(StateHasChanged); await Task.Yield();
-        try { time = await Diagnostics.GetTimeAsync(); }
-        catch (Exception e) { error = e.Message; }
-        finally { busy = false; }
+        if (!startRefresh || timeTab is null) return;
+        var token = timeTab.Token;
+        startRefresh = busy = false;
+        await RefreshAsync();
+        if (!token.IsCancellationRequested) _ = WatchAsync(token);
     }
-    private async Task Control(bool enable)
+
+    private async Task WatchAsync(CancellationToken token)
     {
-        busy = true; error = null;
-        try { await Diagnostics.ControlTimeServiceAsync(enable); await Load(); }
-        catch (Exception e) { error = e.Message; }
-        finally { busy = false; }
+        try
+        {
+            using var timer = new PeriodicTimer(TimeSpan.FromMinutes(1));
+            while (await timer.WaitForNextTickAsync(token))
+                await InvokeAsync(() => token.IsCancellationRequested ? Task.CompletedTask : RefreshAsync());
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
     }
+
+    private Task RefreshAsync() => ReadAsync(null);
+
+    private async Task ReadAsync(bool? enable)
+    {
+        if (busy || timeTab is null) return;
+        var token = timeTab.Token;
+        busy = true;
+        error = null;
+        try
+        {
+            if (enable.HasValue) await Diagnostics.ControlTimeServiceAsync(enable.Value, token);
+            var status = await Diagnostics.GetTimeAsync(token);
+            if (!token.IsCancellationRequested) time = status;
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            if (!token.IsCancellationRequested) error = e.Message;
+        }
+        finally
+        {
+            if (!token.IsCancellationRequested)
+            {
+                busy = false;
+                StateHasChanged();
+            }
+        }
+    }
+
+    private void StopTimeTab()
+    {
+        startRefresh = false;
+        timeTab?.Cancel();
+        timeTab?.Dispose();
+        timeTab = null;
+    }
+
+    public void Dispose() => StopTimeTab();
 }

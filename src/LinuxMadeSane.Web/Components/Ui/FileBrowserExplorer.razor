@@ -4,6 +4,7 @@
 @using LinuxMadeSane.Core.Enums
 @using LinuxMadeSane.Core.Models
 @using LinuxMadeSane.Web.Services
+@using Microsoft.AspNetCore.Components.Web.Virtualization
 @implements IAsyncDisposable
 @inject IJSRuntime JSRuntime
 
@@ -203,17 +204,36 @@
                                                             Title="Select all visible items"
                                                             Value="@AllItemsSelected"
                                                             ValueChanged="ToggleSelectAllAsync"
-                                                            Disabled="@(VisibleItems.Count == 0 || IsBusy)" /><span>Select all</span></div>
+                                                            Disabled="@(VisibleItems.Length == 0 || IsBusy)" /><span>Select all</span></div>
+                                        }
+                                        @if (!IsThumbnailView && contentMatchPaths is null && VisibleItems.Length > VirtualizationThreshold)
+                                        {
+                                            <UiSwitchField @bind-Value="showAllRows" Label="Show all rows"
+                                                           Title="Render the entire list for keyboard and assistive navigation. Large folders may be slow." Compact="true" />
+                                        }
+                                        @if (CanBatchSelect || batchRows is not null)
+                                        {
+                                            <CompactUIButton Label="@(batchRows is null ? "Batch select" : "Close batch selection")"
+                                                             HideIcon="true" OnClick="ToggleBatchAsync" />
+                                        }
+                                        @if (batchMessage is not null)
+                                        {
+                                            <span role="status">@batchMessage</span>
                                         }
                                         @ItemFilters
                                     </div>
-                                @if (!IsThumbnailView)
+                                @if (batchRows is not null && BatchCurrent)
                                 {
-                                    <div data-marquee-surface="true" class="table-shell file-browser-table-shell"
+                                    <div @key="batchRevision" @ref="batchHost" style="min-height:0;overflow:auto;flex:1"></div>
+                                }
+                                else if (!IsThumbnailView)
+                                {
+                                    <div data-marquee-surface="true" class="table-shell file-browser-table-shell" tabindex="@(UseViewport ? 0 : (int?)null)"
+                                         data-windowed="@(UseViewport ? "true" : null)"
                                          @oncontextmenu="RequestCurrentDirectoryContextMenuAsync"
                                          @oncontextmenu:preventDefault="true"
                                          @oncontextmenu:stopPropagation="true">
-                                        <table>
+                                        <table aria-rowcount="@(UseViewport ? VisibleItems.Length + (CanNavigateUp ? 2 : 1) : (int?)null)">
                                         <thead>
                                             <tr>
                                                 <th class="file-browser-select-column" title="Select all visible items">
@@ -222,7 +242,7 @@
                                                                            Title="Select all visible items"
                                                                            Value="@AllItemsSelected"
                                                                            ValueChanged="ToggleSelectAllAsync"
-                                                                           Disabled="@(VisibleItems.Count == 0 || IsBusy)" />
+                                                                           Disabled="@(VisibleItems.Length == 0 || IsBusy)" />
                                                     </div>
                                                 </th>
                                                 <th class="file-browser-name-column" aria-sort="@(sortOrder=="name-desc" ? "descending" : sortOrder=="name" ? "ascending" : "none")">
@@ -303,7 +323,7 @@
                                                 </tr>
                                             }
 
-                                            @if (VisibleItems.Count == 0)
+                                            @if (VisibleItems.Length == 0)
                                             {
                                                 <tr>
                                                     <td class="file-browser-filter-empty-state" colspan="@CurrentTableColumnCount">
@@ -323,105 +343,18 @@
                                                 </tr>
                                             }
 
-                                            @foreach (var item in VisibleItems)
+                                            @if (UseViewport)
                                             {
-                                                var isBlockedFolder = IsBlockedFolder(item);
-                                                var isSelected = IsItemSelected(item);
-
-                                                <tr data-file-path="@NormalizePath(item.FullPath)" data-archive-drop-folder="@(item.ItemType == SftpItemType.Folder ? NormalizePath(item.FullPath) : null)" data-file-selected="@isSelected.ToString().ToLowerInvariant()" class="interactive-row @(SelectedItem == item || isSelected ? "interactive-row-selected" : null) @(isBlockedFolder ? "interactive-row-blocked" : null)"
-                                                    @onclick="@(() => ActivateItemAsync(item))"
-                                                     @ondblclick="@(() => OpenItemAsync(item))"
-                                                    @oncontextmenu="@((MouseEventArgs args) => RequestItemContextMenuAsync(args, item))"
-                                                    @oncontextmenu:preventDefault="true"
-                                                    @oncontextmenu:stopPropagation="true">
-                                                    <td class="file-browser-select-cell" @ondblclick:stopPropagation="true">
-                                                        <UiCompactCheckbox Label="@($"Select {item.Name}")"
-                                                                           Title="@($"Select {item.Name}")"
-                                                                           Value="@isSelected"
-                                                                           ValueChanged="@((bool selected) => ToggleItemSelectionAsync(item, selected))"
-                                                                           Disabled="@IsBusy" />
-                                                    </td>
-                                                    <td>
-                                                        <span class="entry-name" draggable="@(DesktopDownloadUrl?.Invoke(item) is not null ? "true" : null)" data-desktop-download="@DesktopDownloadUrl?.Invoke(item)" data-desktop-name="@item.Name" title="@(DesktopDownloadUrl?.Invoke(item) is not null ? "Drag to your desktop to download (experimental)" : item.Name)">
-                                                            <span class="file-browser-item-icon @GetItemIconClass(item.ItemType)" aria-hidden="true">@RenderEntryIcon(item)</span>
-                                                            @if (isBlockedFolder)
-                                                            {
-                                                                <span class="file-browser-warning-icon" aria-hidden="true" title="Not accessible">@RenderBlockedIcon()</span>
-                                                            }
-                                                            @if (item.ItemType == SftpItemType.Link)
-                                                            {
-                                                                <span class="file-browser-link-entry">
-                                                                    <span class="file-browser-link-name">@item.Name</span>
-                                                                    @if (!string.IsNullOrWhiteSpace(item.LinkTarget))
-                                                                    {
-                                                                        <span class="file-browser-link-target">-&gt; @item.LinkTarget</span>
-                                                                    }
-                                                                </span>
-                                                            }
-                                                            else
-                                                            {
-                                                                @item.Name
-                                                            }
-                                                        </span>
-                                                        @if (ContentMatchLocation(item) is { } location) { <small class="file-browser-match-location">@location</small> }
-                                                    </td>
-                                                    @if (showOwnerColumn)
-                                                    {
-                                                        <td>@FormatMetadataValue(item.OwnerName)</td>
-                                                    }
-                                                    @if (showGroupColumn)
-                                                    {
-                                                        <td>@FormatMetadataValue(item.GroupName)</td>
-                                                    }
-                                                    @if (showPermissionsColumn)
-                                                    {
-                                                        <td class="file-browser-permissions-cell">@FormatPermissions(item)</td>
-                                                    }
-                                                    <td class="file-browser-size-column">
-                                                        @if (item.ItemType == SftpItemType.Folder)
-                                                        {
-                                                            @if (isBlockedFolder)
-                                                            {
-                                                                <span class="file-browser-item-note">Not accessible</span>
-                                                            }
-                                                            else if (IsFolderSizeLoading(item))
-                                                            {
-                                                                <span class="file-browser-folder-size-progress"
-                                                                      aria-live="polite">@FormatDriveSize(GetFolderSizeProgress(item))</span>
-                                                                <span @onclick:stopPropagation="true" @onpointerdown:stopPropagation="true" @ondblclick:stopPropagation="true">
-                                                                    <CompactUIButton Class="file-browser-get-size-button" Label="Cancel" HideIcon="true"
-                                                                                     Title="@($"Cancel size calculation for {item.Name}")"
-                                                                                     Disabled="@(!FolderSizeCancellationRequested.HasDelegate)"
-                                                                                     OnClick="@(() => CancelFolderSizeAsync(item))" />
-                                                                </span>
-                                                            }
-                                                            else if (FolderSizes.GetValueOrDefault(NormalizePath(item.FullPath)) is { Problem: not null } partialSize)
-                                                            {
-                                                                <PartialFolderSize Result="@partialSize"
-                                                                                   Disabled="@(IsBusy || FolderSizeBatchProgress is not null || !FolderSizeRequested.HasDelegate)"
-                                                                                   Retry="@(() => RequestFolderSizeAsync(item))" />
-                                                            }
-                                                            else if (TryGetFolderSize(item, out var folderSizeBytes))
-                                                            {
-                                                                <span class="file-browser-folder-size">@FormatDriveSize(folderSizeBytes)</span>
-                                                            }
-                                                            else
-                                                            {
-                                                                <span @onclick:stopPropagation="true" @onpointerdown:stopPropagation="true" @ondblclick:stopPropagation="true">
-                                                                    <CompactUIButton Class="file-browser-get-size-button" Label="Get size" HideIcon="true"
-                                                                                     Title="@($"Calculate space used by {item.Name}")"
-                                                                                     Disabled="@(IsBusy || FolderSizeBatchProgress is not null || !FolderSizeRequested.HasDelegate)"
-                                                                                     OnClick="@(() => RequestFolderSizeAsync(item))" />
-                                                                </span>
-                                                            }
-                                                        }
-                                                        else
-                                                        {
-                                                            @(item.SizeUnavailable ? "Unavailable" : FormatBytes(item.SizeBytes))
-                                                        }
-                                                    </td>
-                                                    <td class="file-browser-modified-column">@(item.LastModifiedUtc?.ToLocalTime().ToString("yyyy-MM-dd HH:mm") ?? "n/a")</td>
-                                                </tr>
+                                                <Virtualize TItem="SftpItem" Items="@VisibleItems" ItemSize="36" OverscanCount="8"
+                                                            SpacerElement="tr" ChildContent="@ListRow" />
+                                            }
+                                            else
+                                            {
+                                                var renderRow = ListRow;
+                                                @foreach (var item in VisibleItems)
+                                                {
+                                                    @renderRow(item)
+                                                }
                                             }
                                         </tbody>
                                         </table>
@@ -454,7 +387,7 @@
                                                 </div>
                                             }
 
-                                            @if (VisibleItems.Count == 0)
+                                            @if (VisibleItems.Length == 0)
                                             {
                                                 <div class="file-browser-thumbnail-empty">
                                                     @if (contentMatchPaths is not null)
@@ -540,14 +473,15 @@
                         {
                             <div class="surface-subcard stack-list file-browser-detail-panel @(IsDetailPanelFocused ? "focused" : null)">
                                 <div class="file-browser-detail-panel-body">
-                                    @if (VisibleSelectionCount > 0 && DetailItem is null)
+                                    @{ var detail = DetailItem; var selectedCount = detail is null ? VisibleSelectionCount : 0; }
+                                    @if (selectedCount > 0)
                                     {
                                         <div class="empty-state">
-                                            <h3>@(VisibleSelectionCount == 1 ? "1 item selected" : $"{VisibleSelectionCount} items selected")</h3>
+                                            <h3>@(selectedCount == 1 ? "1 item selected" : $"{selectedCount} items selected")</h3>
                                             <p>Use the toolbar or right-click menu for bulk actions. Preview and editing open when a single item is selected.</p>
                                         </div>
                                     }
-                                    else if (DetailItem is null)
+                                    else if (detail is null)
                                     {
                                         <div class="empty-state">
                                             <h3>No file selected</h3>
@@ -556,12 +490,12 @@
                                     }
                                     else if (DetailsContent is not null)
                                     {
-                                        var detailItem = DetailItem!;
+                                        var detailItem = detail!;
                                         @DetailsContent(detailItem)
                                     }
                                     else
                                     {
-                                        var detailItem = DetailItem!;
+                                        var detailItem = detail!;
                                         <div class="stack-list">
                                             <div class="file-browser-detail-header">
                                                 <strong>@detailItem.Name</strong>
@@ -640,7 +574,7 @@
                                 @if (DetailActions is not null)
                                 {
                                     <div class="toolbar-row toolbar-row-spaced">
-                                        @DetailActions(DetailItem)
+                                        @DetailActions(detail)
                                     </div>
                                 }
                             </div>
@@ -757,10 +691,34 @@
     private string? ParentPath => GetParentPath(CurrentPath, NormalizedRootPath);
     private string BusyHeading => string.IsNullOrWhiteSpace(BusyTitle) ? "Working" : BusyTitle.Trim();
     private string BusyDescription => string.IsNullOrWhiteSpace(BusyMessage) ? "Loading folder contents." : BusyMessage.Trim();
-    private IReadOnlyList<SftpItem> VisibleItems => BuildVisibleItems();
+    // Each pane receives replacement snapshots from local, SFTP and backup readers.
+    // Selection, progress and header renders do not change the ordering.
+    private readonly record struct ListingKey(IReadOnlyList<SftpItem> Source, int Count, string Path,
+        string? Scope, string Filter, string Sort, long ContentVersion, long SizeRevision);
+    private ListingKey? projectedKey;
+    private SftpItem[] projectedItems = [];
+    private long contentVersion;
+    private bool showAllRows;
+    private const int VirtualizationThreshold = 500;
+    private bool UseViewport => !showAllRows && contentMatchPaths is null && VisibleItems.Length > VirtualizationThreshold;
+
+    private SftpItem[] VisibleItems
+    {
+        get
+        {
+            var key = new ListingKey(Items, Items.Count, CurrentPath, ContentSearchScope, itemFilter.Trim(),
+                sortOrder, contentVersion, sortOrder is "size" or "size-desc" ? FolderSizeRevision : 0);
+            if (projectedKey != key)
+            {
+                projectedItems = BuildVisibleItems();
+                projectedKey = key;
+            }
+            return projectedItems;
+        }
+    }
     private SftpItem? DetailItem => ResolveDetailItem();
-    private int VisibleSelectionCount => VisibleItems.Count(IsItemSelected);
-    private bool AllItemsSelected => VisibleItems.Count > 0 && VisibleItems.All(IsItemSelected);
+    private int VisibleSelectionCount => SelectedPaths.Count == 0 ? 0 : VisibleItems.Count(IsItemSelected);
+    private bool AllItemsSelected => VisibleItems.Length > 0 && SelectedPaths.Count >= VisibleItems.Length && VisibleItems.All(IsItemSelected);
     private bool IsDetailPanelFocused => ShowDetailPanel && DetailPanelFocused;
     private bool HasActiveItemFilter => !string.IsNullOrWhiteSpace(itemFilter);
     private bool IsThumbnailView => displayMode == FileBrowserDisplayMode.Thumbnails;
@@ -788,6 +746,7 @@
         detailPanelInteropReference ??= DotNetObjectReference.Create(this);
         await JSRuntime.InvokeVoidAsync("lmsFileBrowser.watchMarquee", marqueeElement, detailPanelInteropReference);
         marqueeRegistered = true;
+        await SyncBatchAsync();
         await TryCalculateFolderSizesAsync();
     }
 
@@ -813,6 +772,23 @@
         // A partial result waits for a deliberate retry or refresh.
         var folders = PendingSizeFolders().Where(item => !FolderSizes.ContainsKey(NormalizePath(item.FullPath))).ToArray();
         return folders.Length == 0 ? Task.CompletedTask : FolderSizesRequested.InvokeAsync(folders);
+    }
+
+    // A modified marquee edits the rendered rows only. Preserve selected rows
+    // outside the viewport and outside the current filter.
+    [JSInvokable]
+    public Task OnMarqueeWindowChangedAsync(string path, string[] rendered, string[] paths)
+    {
+        if (IsBusy || path != CurrentPath || !UseViewport) return Task.CompletedTask;
+        var edited = rendered.ToHashSet(StringComparer.Ordinal);
+        var selected = SelectedPaths.Where(value => !edited.Contains(value)).ToHashSet(StringComparer.Ordinal);
+        var requested = paths.Where(edited.Contains).ToHashSet(StringComparer.Ordinal);
+        foreach (var item in VisibleItems)
+        {
+            var candidate = NormalizePath(item.FullPath);
+            if (requested.Contains(candidate)) selected.Add(candidate);
+        }
+        return MarqueeSelectionChanged.InvokeAsync(selected.ToArray());
     }
 
     [JSInvokable]
@@ -1268,9 +1244,112 @@
     private static int CountVisibleDirectories(IReadOnlyList<FileBrowserDirectoryNode> nodes) =>
         nodes.Sum(node => 1 + CountVisibleDirectories(node.Children));
 
-    private IReadOnlyList<SftpItem> BuildVisibleItems()
+    private RenderFragment<SftpItem> ListRow => item =>
     {
-        var filtered = BuildNameFilteredItems().Concat(contentAdditionalItems.Values);
+        var path = NormalizePath(item.FullPath);
+        var isBlockedFolder = IsBlockedFolder(item);
+        var isSelected = SelectedPaths.Contains(path);
+        var download = DesktopDownloadUrl?.Invoke(item);
+        return @<tr @key="item.FullPath" data-file-path="@path" data-archive-drop-folder="@(item.ItemType == SftpItemType.Folder ? path : null)" data-file-selected="@isSelected.ToString().ToLowerInvariant()" class="interactive-row @(SelectedItem == item || isSelected ? "interactive-row-selected" : null) @(isBlockedFolder ? "interactive-row-blocked" : null)"
+                @onclick="@(() => ActivateItemAsync(item))"
+                 @ondblclick="@(() => OpenItemAsync(item))"
+                @oncontextmenu="@((MouseEventArgs args) => RequestItemContextMenuAsync(args, item))"
+                @oncontextmenu:preventDefault="true"
+                @oncontextmenu:stopPropagation="true">
+                <td class="file-browser-select-cell" @ondblclick:stopPropagation="true">
+                    <UiCompactCheckbox Label="@($"Select {item.Name}")"
+                                       Title="@($"Select {item.Name}")"
+                                       Value="@isSelected"
+                                       ValueChanged="@((bool selected) => ToggleItemSelectionAsync(item, selected))"
+                                       Disabled="@IsBusy" />
+                </td>
+                <td>
+                    <span class="entry-name" draggable="@(download is not null ? "true" : null)" data-desktop-download="@download" data-desktop-name="@item.Name" title="@(download is not null ? "Drag to your desktop to download (experimental)" : item.Name)">
+                        <span class="file-browser-item-icon @GetItemIconClass(item.ItemType)" aria-hidden="true">@RenderEntryIcon(item)</span>
+                        @if (isBlockedFolder)
+                        {
+                            <span class="file-browser-warning-icon" aria-hidden="true" title="Not accessible">@RenderBlockedIcon()</span>
+                        }
+                        @if (item.ItemType == SftpItemType.Link)
+                        {
+                            <span class="file-browser-link-entry">
+                                <span class="file-browser-link-name">@item.Name</span>
+                                @if (!string.IsNullOrWhiteSpace(item.LinkTarget))
+                                {
+                                    <span class="file-browser-link-target">-&gt; @item.LinkTarget</span>
+                                }
+                            </span>
+                        }
+                        else
+                        {
+                            @item.Name
+                        }
+                    </span>
+                    @if (ContentMatchLocation(item) is { } location) { <small class="file-browser-match-location">@location</small> }
+                </td>
+                @if (showOwnerColumn)
+                {
+                    <td>@FormatMetadataValue(item.OwnerName)</td>
+                }
+                @if (showGroupColumn)
+                {
+                    <td>@FormatMetadataValue(item.GroupName)</td>
+                }
+                @if (showPermissionsColumn)
+                {
+                    <td class="file-browser-permissions-cell">@FormatPermissions(item)</td>
+                }
+                <td class="file-browser-size-column">
+                    @if (item.ItemType == SftpItemType.Folder)
+                    {
+                        @if (isBlockedFolder)
+                        {
+                            <span class="file-browser-item-note">Not accessible</span>
+                        }
+                        else if (IsFolderSizeLoading(item))
+                        {
+                            <span class="file-browser-folder-size-progress"
+                                  aria-live="polite">@FormatDriveSize(GetFolderSizeProgress(item))</span>
+                            <span @onclick:stopPropagation="true" @onpointerdown:stopPropagation="true" @ondblclick:stopPropagation="true">
+                                <CompactUIButton Class="file-browser-get-size-button" Label="Cancel" HideIcon="true"
+                                                 Title="@($"Cancel size calculation for {item.Name}")"
+                                                 Disabled="@(!FolderSizeCancellationRequested.HasDelegate)"
+                                                 OnClick="@(() => CancelFolderSizeAsync(item))" />
+                            </span>
+                        }
+                        else if (FolderSizes.GetValueOrDefault(NormalizePath(item.FullPath)) is { Problem: not null } partialSize)
+                        {
+                            <PartialFolderSize Result="@partialSize"
+                                               Disabled="@(IsBusy || FolderSizeBatchProgress is not null || !FolderSizeRequested.HasDelegate)"
+                                               Retry="@(() => RequestFolderSizeAsync(item))" />
+                        }
+                        else if (TryGetFolderSize(item, out var folderSizeBytes))
+                        {
+                            <span class="file-browser-folder-size">@FormatDriveSize(folderSizeBytes)</span>
+                        }
+                        else
+                        {
+                            <span @onclick:stopPropagation="true" @onpointerdown:stopPropagation="true" @ondblclick:stopPropagation="true">
+                                <CompactUIButton Class="file-browser-get-size-button" Label="Get size" HideIcon="true"
+                                                 Title="@($"Calculate space used by {item.Name}")"
+                                                 Disabled="@(IsBusy || FolderSizeBatchProgress is not null || !FolderSizeRequested.HasDelegate)"
+                                                 OnClick="@(() => RequestFolderSizeAsync(item))" />
+                            </span>
+                        }
+                    }
+                    else
+                    {
+                        @(item.SizeUnavailable ? "Unavailable" : FormatBytes(item.SizeBytes))
+                    }
+                </td>
+                <td class="file-browser-modified-column">@(item.LastModifiedUtc?.ToLocalTime().ToString("yyyy-MM-dd HH:mm") ?? "n/a")</td>
+            </tr>;
+    };
+
+    private SftpItem[] BuildVisibleItems()
+    {
+        var filtered = BuildNameFilteredItems();
+        if (contentAdditionalItems.Count != 0) filtered = filtered.Concat(contentAdditionalItems.Values);
         if (contentMatchPaths is not null) filtered = filtered.Where(item => contentMatchPaths.Contains(item.FullPath));
         // Keep directories together, with unknown dates/sizes last in either direction.
         var grouped=filtered.OrderBy(item=>item.ItemType==SftpItemType.Folder ? 0 : 1);
@@ -1283,7 +1362,9 @@
             "name-desc"=>grouped.ThenByDescending(item=>item.Name,StringComparer.OrdinalIgnoreCase),
             _=>grouped.ThenBy(item=>item.Name,StringComparer.OrdinalIgnoreCase)
         };
-        return ordered.ThenBy(item=>item.Name,StringComparer.OrdinalIgnoreCase).ThenBy(item=>item.FullPath,StringComparer.Ordinal).ToArray();
+        if (sortOrder is not ("name" or "name-desc"))
+            ordered = ordered.ThenBy(item => item.Name, StringComparer.OrdinalIgnoreCase);
+        return ordered.ThenBy(item => item.FullPath, StringComparer.Ordinal).ToArray();
     }
 
     private SftpItem? ResolveDetailItem()
@@ -1386,6 +1467,7 @@
             catch (JSDisconnectedException) { }
         }
 
+        CloseBatch();
         detailPanelInteropReference?.Dispose();
         detailPanelInteropReference = null;
     }

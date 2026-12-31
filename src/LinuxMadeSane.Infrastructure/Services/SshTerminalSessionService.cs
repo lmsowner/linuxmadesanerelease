@@ -15,6 +15,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.AspNetCore.DataProtection;
 using Renci.SshNet;
 using Renci.SshNet.Common;
+using LinuxMadeSane.Core.Security;
 
 namespace LinuxMadeSane.Infrastructure.Services;
 
@@ -37,6 +38,7 @@ public sealed class SshTerminalSessionService(
         TerminalConnectionRequest request,
         CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.TerminalSession);
         cancellationToken.ThrowIfCancellationRequested();
         var setupStarted = Stopwatch.GetTimestamp();
         using var setupCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -253,6 +255,7 @@ public sealed class SshTerminalSessionService(
 
     public Task<TerminalSessionSnapshot?> GetSnapshotAsync(Guid sessionId, CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.TerminalSession);
         cancellationToken.ThrowIfCancellationRequested();
 
         if (!sessions.TryGetValue(sessionId, out var state))
@@ -287,6 +290,7 @@ public sealed class SshTerminalSessionService(
 
     public Task SendInputAsync(Guid sessionId, string input, CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.TerminalInput);
         cancellationToken.ThrowIfCancellationRequested();
         var state = GetActiveSession(sessionId);
 
@@ -337,6 +341,7 @@ public sealed class SshTerminalSessionService(
         IProgress<CommandExecutionUpdate>? progress = null,
         CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.TerminalCommand);
         ArgumentNullException.ThrowIfNull(request);
         cancellationToken.ThrowIfCancellationRequested();
         var state = GetActiveSession(request.TerminalSessionId);
@@ -583,6 +588,7 @@ public sealed class SshTerminalSessionService(
 
     public Task ResizeAsync(Guid sessionId, int columns, int rows, CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.TerminalSession);
         cancellationToken.ThrowIfCancellationRequested();
         var state = GetActiveSession(sessionId);
 
@@ -618,6 +624,7 @@ public sealed class SshTerminalSessionService(
 
     public async Task CloseSessionAsync(Guid sessionId, CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.TerminalSession);
         cancellationToken.ThrowIfCancellationRequested();
 
         if (!sessions.TryRemove(sessionId, out var state))
@@ -661,6 +668,7 @@ public sealed class SshTerminalSessionService(
 
     public async Task CloseOwnedSessionsAsync(Guid ownerId, CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.TerminalSession);
         cancellationToken.ThrowIfCancellationRequested();
 
         while (true)

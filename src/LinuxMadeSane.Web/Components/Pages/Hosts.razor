@@ -10,7 +10,6 @@
 @using LinuxMadeSane.Core.Models
 @using LinuxMadeSane.Core.Versioning
 @using LinuxMadeSane.Core.Models.LocalAi
-@inject PortalAddonBootstrapService PortalRegistration
 @inject FleetPortalRegistrationService FleetRegistration
 @inject ILocalAiEngineManagerService AiEngineManager
 @inject PageStatusCache StatusCache
@@ -31,8 +30,7 @@
 @inject LmsHostEdgeGatewaySummaryService EdgeGatewaySummaryService
 @inject LmsHostBenchmarkService BenchmarkService
 @inject RemoteLmsSshTunnelService RemoteLmsSshTunnelService
-@inject IHostAdministratorCredentials AdministratorCredentials
-@inject ISavedCredentialAccessContext SetupUser
+@inject IHostAdministrationContext SetupUser
 @inject LmsHostSetupLaunches SetupLaunches
 @inject IJSRuntime JSRuntime
 @inject NavigationManager NavigationManager
@@ -43,16 +41,19 @@
     <UiHeroPanel Title="Hosts"
                  Compact="true">
         <Actions>
-            <UiCommandButton Label="@(refreshingHosts ? "Refreshing…" : "Refresh")" Glyph="UiIconGlyph.Refresh" Disabled="@(refreshingHosts || isStatusRefreshInProgress || isLmsUpdateRefreshInProgress)" OnClick="RefreshHostsAsync" Title="Refresh host status, versions, AI and routing. Completed results may be cached for five minutes." />
+            <UiCommandButton Label="@(refreshingHosts ? "Refreshing…" : "Refresh")" Glyph="UiIconGlyph.Refresh" Disabled="@(loadingInventory || refreshingHosts || isStatusRefreshInProgress || isLmsUpdateRefreshInProgress)" OnClick="RefreshHostsAsync" Title="Refresh host status, versions, AI and routing. Completed results may be cached for five minutes." />
             <UiCommandButton Label="Search logs" Glyph="UiIconGlyph.Search" Href="/system/logs" />
-            <UiCommandButton Label="Update LMS on all hosts" Glyph="UiIconGlyph.Download" Title="Update all registered LMS hosts using each host’s selected Dev or Stable channel" Disabled="@(updatingAllHosts || LmsHostRows.Count == 0)" OnClick="UpdateAllLmsHostsAsync" />
+            <UiCommandButton Label="Update LMS on all hosts" Glyph="UiIconGlyph.Download" Title="Update all registered LMS hosts using each host’s own update channel" Disabled="@(updatingAllHosts || LmsHostRows.Count == 0)" OnClick="UpdateAllLmsHostsAsync" />
             @if (portalRegistered) { <UiCommandButton Label="Register with Portal" Glyph="UiIconGlyph.Connection" OnClick="@(()=>portalRegistration?.Open())" /> }
-            <UiCommandButton Label="Package updates" Glyph="UiIconGlyph.Download" OnClick="@(() => packageUpdates?.Open())" />
+            <UiCommandButton Label="Package updates" Disabled="loadingInventory" Glyph="UiIconGlyph.Download" OnClick="@(() => packageUpdates?.Open())" />
             <UiCommandButton Label="Add host" Glyph="UiIconGlyph.Plus" Href="/hosts/new" />
         </Actions>
     </UiHeroPanel>
 
-    <FleetPortalRegistration @ref="portalRegistration" Hosts="@LmsHostRows.Select(row=>row.Host).ToArray()" />
+    @if (!loadingInventory && !inventoryFailed)
+    {
+        <FleetPortalRegistration @ref="portalRegistration" Hosts="@LmsHostRows.Select(row=>row.Host).ToArray()" />
+    }
     <FleetPackageUpdates @ref="packageUpdates" Hosts="@hostRows.Select(row=>row.Host).ToArray()" AiAvailable="@terminalAiAvailable" />
 
     @if (!string.IsNullOrWhiteSpace(lmsConnectStatus))
@@ -66,6 +67,18 @@
                 Class="page-tab-control hosts-tab-control"
                 PanelClass="page-tab-panel hosts-tab-panel">
             <TabPage Value="@LmsHostsTabValue" Title="@($"LMS Hosts ({LmsHostRows.Count})")">
+                @if (LmsHostRows.Any(row => row.LmsUpdate?.UsesExistingUpdater == true))
+                {
+                    <p class="hosts-release-note meta-text">Older servers use their own Stable or Development channel.</p>
+                }
+                @if (LmsHostRows.Any(row => row.LmsUpdate?.UpdateKeysMissing == true))
+                {
+                    <p class="hosts-release-note meta-text" role="status">This machine needs trusted keys for its own signed releases. Remote updates are available separately.</p>
+                }
+                else if (LmsHostRows.Any(row => row.LmsUpdate is { State: LmsHostUpdateAvailabilityState.Unknown, UsesExistingUpdater: false } check && HasKnownInstalledLmsVersion(check)))
+                {
+                    <p class="hosts-release-note meta-text" role="status">Some release checks failed. Open the host details to check its version and update channel.</p>
+                }
                 <table class="hosts-table hosts-table-lms" role="table" aria-label="LMS hosts">
                     <colgroup>
                         <col class="hosts-col-name" />
@@ -96,7 +109,7 @@
                         {
                             <tr>
                                 <td colspan="9" class="hosts-loading-cell">
-                                    <span class="meta-text">No LMS hosts registered yet.</span>
+                                    <span class="meta-text">@(loadingInventory ? "Loading LMS hosts…" : inventoryFailed ? "Host list unavailable. Refresh to retry." : "No LMS hosts registered yet.")</span>
                                 </td>
                             </tr>
                         }
@@ -122,7 +135,7 @@
                                             </div>
                                             <div class="stack-tight hosts-name-stack">
                                                 <div class="inventory-host-title">
-                                                    <strong class="hosts-name-text">@GetHostDisplayName(row.Host)</strong>
+                                                    <strong class="hosts-name-text" title="@GetHostDisplayName(row.Host)">@GetHostDisplayName(row.Host)</strong>
                                                     @if(FleetRegistration.Status(row.Host.Id) is {Registered:true})
                                                     { <span class="hosts-portal-badge" title="Registered in Portal" aria-label="Registered in Portal"><UiGlyphIcon Glyph="UiIconGlyph.Connection" /></span> }
                                                 </div>
@@ -142,15 +155,18 @@
                                     <td data-label="Authentication"><span class="hosts-row-value hosts-last-seen-value">@FormatAuthentication(row.Host.PrimaryAuthenticationType)</span></td>
                                     <td class="hosts-version-cell" data-label="Version">
                                         <div class="stack-tight hosts-version-stack" title="@GetLmsVersionTooltip(row)">
-                                            <UiPill Tone="@GetLmsUpdateTone(row)" Class="hosts-version-pill">@GetLmsVersionLabel(row)</UiPill>
-                                            @if (row.LmsUpdate is { State: LmsHostUpdateAvailabilityState.Unknown } check &&
-                                                 HasKnownInstalledLmsVersion(check) && GetLmsUpdateOperation(row.Host.Id) is null)
+                                            @if (row.LmsUpdate is { State: LmsHostUpdateAvailabilityState.Unknown, UsesExistingUpdater: false } update &&
+                                                 HasKnownInstalledLmsVersion(update) && GetLmsUpdateOperation(row.Host.Id) is null)
                                             {
-                                                <small class="meta-text">Latest unavailable · Refresh Hosts</small>
+                                                <span class="hosts-installed-version">@update.InstalledVersion</span>
+                                            }
+                                            else
+                                            {
+                                                <UiPill Tone="@GetLmsUpdateTone(row)" Class="hosts-version-pill">@GetLmsVersionLabel(row)</UiPill>
                                             }
                                         </div>
                                     </td>
-                                    <td data-label="Channel"><span class="hosts-row-value hosts-last-seen-value">@(row.LmsUpdate?.ReleaseChannel switch { "development" => "Development", "stable" => "Stable", _ => "Unknown" })</span></td>
+                                    <td data-label="Channel"><span class="hosts-row-value hosts-last-seen-value">@(row.LmsUpdate?.ReleaseChannel switch { "development" => "Development", "preview" => "Preview", "stable" => "Stable", _ => "Unknown" })</span></td>
                                     <td data-label="AI Server" class="hosts-ai-cell">
                                         @if (hostAi.TryGetValue(row.Host.Id, out var ai))
                                         {
@@ -158,11 +174,11 @@
                                             @if (ai.LocalEngineInstalled && ai.LocalEngineRunning)
                                             {
                                                 @if (LinuxMadeSane.Core.Models.Ai.AiLocalMachine.IsLocalMachine(row.Host.Id))
-                                                { <a class="hosts-ai-available" @onclick:stopPropagation="true" @onkeydown:stopPropagation="true" href="/ai/engine" title="Manage this host’s local AI">Local AI available</a> }
+                                                { <a class="hosts-ai-available" @onclick:stopPropagation="true" @onkeydown:stopPropagation="true" href="/ai/engine" title="Manage this host’s local AI">Manage AI</a> }
                                                 else if (ai.SharingReady)
-                                                { <button class="hosts-ai-available hosts-ai-link" type="button" @onclick:stopPropagation="true" @onkeydown:stopPropagation="true" title="Connect to this host’s shared AI" @onclick="@(() => OpenPeerAi(row.Host, ai))">Local AI available</button> }
+                                                { <button class="hosts-ai-available hosts-ai-link" type="button" @onclick:stopPropagation="true" @onkeydown:stopPropagation="true" title="Connect to this host’s shared AI" @onclick="@(() => OpenPeerAi(row.Host, ai))">Connect</button> }
                                                 else
-                                                { <span class="hosts-ai-available" title="Local AI is running; sharing is not ready">Local AI available</span> }
+                                                { <span class="hosts-ai-available" title="Local AI is running; sharing is not ready">Running</span> }
                                             }
                                         }
                                         else { <span class="hosts-row-value hosts-last-seen-value">No</span> }
@@ -336,7 +352,7 @@
                         {
                             <tr>
                                 <td colspan="5" class="hosts-loading-cell">
-                                    <span class="meta-text">No SSH-only hosts registered yet.</span>
+                                    <span class="meta-text">@(loadingInventory ? "Loading SSH hosts…" : inventoryFailed ? "Host list unavailable. Refresh to retry." : "No SSH-only hosts registered yet.")</span>
                                 </td>
                             </tr>
                         }
@@ -359,7 +375,7 @@
                                             </div>
                                             <div class="stack-tight hosts-name-stack">
                                                 <div class="inventory-host-title">
-                                                    <strong class="hosts-name-text">@GetHostDisplayName(row.Host)</strong>
+                                                    <strong class="hosts-name-text" title="@GetHostDisplayName(row.Host)">@GetHostDisplayName(row.Host)</strong>
                                                     @if(FleetRegistration.Status(row.Host.Id) is {Registered:true})
                                                     { <span class="hosts-portal-badge" title="Registered in Portal" aria-label="Registered in Portal"><UiGlyphIcon Glyph="UiIconGlyph.Connection" /></span> }
                                                 </div>
@@ -439,10 +455,12 @@
                 </table>
             </TabPage>
             <TabPage Value="sftp" Title="SFTP Hosts">
-                <SftpHostsPanel />
+                @if (openingPanel) { <p role="status">Loading SFTP hosts…</p> }
+                else { <SftpHostsPanel /> }
             </TabPage>
             <TabPage Value="remote-desktop" Title="Remote Desktop (RDP/VNC)">
-                <RemoteDesktopPanel />
+                @if (openingPanel) { <p role="status">Loading remote desktops…</p> }
+                else { <RemoteDesktopPanel /> }
             </TabPage>
     </TabControl>
 </div>
@@ -603,7 +621,7 @@
 
 @code {
 
-    private void PortalStatusesChanged()=>_ = SafeInvokeAsync(StateHasChanged);
+    private void PortalStatusesChanged() => _ = InvokeAsync(QueueHostRedraw);
     private FleetPackageUpdates? packageUpdates;
     private FleetPortalRegistration? portalRegistration;
     private bool portalRegistered;
@@ -622,7 +640,7 @@
             var status = await StatusCache.GetAsync("hosts", ("ai", StatusKey(hostRows.First(row => row.Host.Id == hostId).Host)), () => Task.Run(() => LinuxMadeSane.Core.Models.Ai.AiLocalMachine.IsLocalMachine(hostId)
                 ? service.GetLocalAsync(token)
                 : service.GetRemoteAsync(directBaseUrl, token), token));
-            if (!token.IsCancellationRequested) await InvokeAsync(() => { hostAi[hostId] = status; StateHasChanged(); });
+            if (!token.IsCancellationRequested) await InvokeAsync(() => { hostAi[hostId] = status; QueueHostRedraw(); });
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception ex) { Logger.LogDebug(ex, "Could not check AI for host {HostId}", hostId); }
@@ -652,9 +670,23 @@
 
     private const string LmsHostsTabValue = "lms";
     private const string SshHostsTabValue = "ssh";
-    private IReadOnlyList<HostRowState> hostRows = [];
+    // Partition once per inventory change, never on every loop index during rendering.
+    private IReadOnlyList<HostRowState> rows = [];
+    private IReadOnlyList<HostRowState> hostRows
+    {
+        get => rows;
+        set
+        {
+            rows = value;
+            LmsHostRows = value.Where(row => ManagedHostCapabilities.IsLmsHost(row.Host)).ToArray();
+            SshHostRows = value.Where(row => !ManagedHostCapabilities.IsLmsHost(row.Host)).ToArray();
+        }
+    }
+    private IReadOnlyList<HostRowState> LmsHostRows { get; set; } = [];
+    private IReadOnlyList<HostRowState> SshHostRows { get; set; } = [];
     private readonly Dictionary<Guid, LmsHostEdgeGatewaySummary> edgeGatewaySummaries = [];
-    private CancellationTokenSource? statusRefreshCancellationTokenSource;
+    private readonly CancellationTokenSource lifetime = new();
+    private bool loadingInventory = true, inventoryFailed, tabSelected, redrawPending;
     private bool isStatusRefreshInProgress;
     private bool isLmsUpdateRefreshInProgress;
     private bool updatingAllHosts;
@@ -677,16 +709,6 @@
     private string lmsConnectTone = "info";
     private readonly HashSet<Guid> thumbnailCacheFlushHostIds = [];
     private readonly Dictionary<Guid, LmsHostUpdateOperation> lmsUpdateOperations = [];
-
-    private IReadOnlyList<HostRowState> LmsHostRows =>
-        hostRows
-            .Where(row => ManagedHostCapabilities.IsLmsHost(row.Host))
-            .ToArray();
-
-    private IReadOnlyList<HostRowState> SshHostRows =>
-        hostRows
-            .Where(row => !ManagedHostCapabilities.IsLmsHost(row.Host))
-            .ToArray();
 
     private string RemoveHostDialogSubtitle =>
         hostPendingRemoval is null
@@ -717,7 +739,7 @@
     {
         try { terminalAiAvailable = await HasTerminalAiAsync(); }
         catch (Exception exception) { Logger.LogWarning(exception, "Could not check local terminal AI availability"); terminalAiAvailable = false; }
-        await SafeInvokeAsync(StateHasChanged);
+        if (!lifetime.IsCancellationRequested) await InvokeAsync(QueueHostRedraw);
     }
 
     private async Task OpenHostTerminalAsync(ManagedHost host, string? updateFailure = null)
@@ -753,22 +775,60 @@
 
     protected override async Task OnInitializedAsync()
     {
-        FleetRegistration.Changed+=PortalStatusesChanged;
-        var portalStatus=await PortalRegistration.StatusAsync();
-        portalRegistered=portalStatus is {IsEnabled:true,PortalInstanceId:not null,PortalOrganizationId:not null};
+        FleetRegistration.Changed += PortalStatusesChanged;
         var query = Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(new Uri(NavigationManager.Uri).Query);
         if (query.TryGetValue("tab", out var tab)) await HandleHostTabChangedAsync(tab.ToString());
         // Old management links and current sign-in returns both select the row.
         if ((query.TryGetValue("details", out var selectedHost) || query.TryGetValue("management", out selectedHost)) &&
             Guid.TryParse(selectedHost, out var selectedId))
             expandedHostId = detailedHostId = selectedId;
-        var hosts = await HostService.ListHostsAsync();
-        await TerminalWorkspaceRegistry.RefreshSessionsAsync();
-        hostRows = hosts
-            .OrderBy(ManagedHostCapabilities.GetSortRank)
-            .ThenBy(host => host.Name, StringComparer.OrdinalIgnoreCase)
-            .Select(host =>
+    }
+
+    private bool openingPanel;
+    protected override Task OnAfterRenderAsync(bool firstRender)
+    {
+        // Send the selected tab before the child starts reading credentials or polling its engine.
+        if (lifetime.IsCancellationRequested) return Task.CompletedTask;
+        if (openingPanel)
+        {
+            openingPanel = false;
+            StateHasChanged();
+        }
+        return firstRender ? LoadInventoryAsync(lifetime.Token) : Task.CompletedTask;
+    }
+
+    private async Task LoadInventoryAsync(CancellationToken token)
+    {
+        if (token.IsCancellationRequested) return;
+        loadingInventory = true;
+        inventoryFailed = false;
+        try
+        {
+            // SQLite and paired-host files can complete synchronously. Keep those
+            // reads off the circuit, in a private scope with no UI state.
+            var data = await Task.Run(async () =>
             {
+                await using var scope = ServiceScopeFactory.CreateAsyncScope();
+                var services = scope.ServiceProvider;
+                var portal = await services.GetRequiredService<PortalAddonBootstrapService>().StatusAsync(token);
+                var hosts = await services.GetRequiredService<IManagedHostService>().ListHostsAsync(token);
+                var store = services.GetRequiredService<LmsManagementStore>();
+                var inventory = hosts.OrderBy(ManagedHostCapabilities.GetSortRank)
+                    .ThenBy(host => host.Name, StringComparer.OrdinalIgnoreCase)
+                    .Select(host =>
+                    {
+                        token.ThrowIfCancellationRequested();
+                        return (host, management: store.Enrolled(host.Id) ? store.Get(false, host.Id) : null);
+                    }).ToArray();
+                return (registered: portal is { IsEnabled: true, PortalInstanceId: not null, PortalOrganizationId: not null }, inventory);
+            }, token);
+            token.ThrowIfCancellationRequested();
+            await TerminalWorkspaceRegistry.RefreshSessionsAsync(cancellationToken: token);
+            token.ThrowIfCancellationRequested();
+            portalRegistered = data.registered;
+            hostRows = data.inventory.Select(entry =>
+            {
+                var (host, management) = entry;
                 var hasActiveSession = HasActiveTerminalSession(host.Id);
 
                 return new HostRowState
@@ -776,7 +836,7 @@
                     Host = host,
                     ConnectionTest = hasActiveSession
                         ? BuildLiveSessionConnectionResult()
-                        : ManagementStore.Get(false, host.Id) is {} management
+                        : management is not null
                             ? new HostConnectionTestResult(ConnectionTestStatus.NotRun, "Checking management connection.", management.Registration.Origin, management.Verified ?? DateTimeOffset.UtcNow)
                             : BuildCachedConnectionResult(host),
                     IsStatusLoading = !hasActiveSession
@@ -784,22 +844,46 @@
             })
             .ToArray();
 
-        if (expandedHostId is { } expandedId && hostRows.FirstOrDefault(row => row.Host.Id == expandedId) is { } expandedRow)
-            activeHostTab = ManagedHostCapabilities.IsLmsHost(expandedRow.Host) ? LmsHostsTabValue : "ssh";
-        isStatusRefreshInProgress = hostRows.Any(row => !HasActiveTerminalSession(row.Host.Id));
+            if (!tabSelected && expandedHostId is { } expandedId && hostRows.FirstOrDefault(row => row.Host.Id == expandedId) is { } expandedRow)
+                activeHostTab = ManagedHostCapabilities.IsLmsHost(expandedRow.Host) ? LmsHostsTabValue : SshHostsTabValue;
+            loadingInventory = false;
+            StateHasChanged();
+            _ = RefreshTerminalAiAvailabilityAsync();
+            _ = MonitorTerminalSessionsAsync(token);
+            await RefreshHostDataAsync(token);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            if (token.IsCancellationRequested) return;
+            Logger.LogWarning(ex, "Could not load host inventory or refresh its status");
+            inventoryFailed = loadingInventory;
+            loadingInventory = false;
+            lmsConnectTone = "error";
+            lmsConnectStatus = "Could not load all host data. Refresh to retry.";
+            StateHasChanged();
+        }
     }
 
-    protected override Task OnAfterRenderAsync(bool firstRender)
+    // A fleet refresh can produce five callbacks per host. Batch progress
+    // notifications while leaving user-initiated tab changes immediate.
+    private void QueueHostRedraw()
     {
-        if (firstRender)
-        {
-            statusRefreshCancellationTokenSource = new CancellationTokenSource();
-            _ = RefreshHostDataAsync(statusRefreshCancellationTokenSource.Token);
-            _ = RefreshTerminalAiAvailabilityAsync();
-            _ = MonitorTerminalSessionsAsync(statusRefreshCancellationTokenSource.Token);
-        }
+        if (redrawPending || lifetime.IsCancellationRequested || activeHostTab is not (LmsHostsTabValue or SshHostsTabValue)) return;
+        redrawPending = true;
+        _ = RedrawAsync(lifetime.Token);
+    }
 
-        return Task.CompletedTask;
+    private async Task RedrawAsync(CancellationToken token)
+    {
+        try
+        {
+            await Task.Delay(125, token);
+            if (!token.IsCancellationRequested && activeHostTab is (LmsHostsTabValue or SshHostsTabValue))
+                StateHasChanged();
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        finally { redrawPending = false; }
     }
 
     private string? GetCachedDirectBaseUrl(Guid hostId) =>
@@ -812,15 +896,51 @@
         LastSeenUtc = null, LastConnectionTestStatus = default, OperatingStatus = default
     };
 
+    private async Task CheckRemoteReleasesAsync(CancellationToken token)
+    {
+        var targets = LmsHostRows.Where(row => !IsCurrentLmsEndpoint(row.Host) && !IsLmsUpdateActiveFor(row.Host) &&
+            row.LmsUpdate is { State: LmsHostUpdateAvailabilityState.Unknown } check && HasKnownInstalledLmsVersion(check))
+            .Select(row => (row.Host.Id, Previous: row.LmsUpdate!)).ToArray();
+        if (targets.Length == 0) return;
+        await InvokeAsync(StateHasChanged);
+        using var slots = new SemaphoreSlim(3);
+        await Task.WhenAll(targets.Select(async target =>
+        {
+            await slots.WaitAsync(token);
+            try
+            {
+                var check = await RemoteLmsSshTunnelService.CheckRemoteUpdaterAsync(target.Id, token);
+                await ApplyLmsUpdateResultAsync(check with
+                {
+                    VerifiedDirectBaseUrl = target.Previous.VerifiedDirectBaseUrl,
+                    DirectWebReachable = target.Previous.DirectWebReachable
+                });
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+            catch (Exception ex)
+            {
+                Logger.LogDebug(ex, "Remote release check unavailable for {HostId}", target.Id);
+                await ApplyLmsUpdateResultAsync(target.Previous with { Detail = "The remote update check failed. Check the host’s connection and Updates page." });
+            }
+            finally { slots.Release(); }
+        }));
+    }
+
     private async Task RefreshHostsAsync()
     {
-        if (refreshingHosts) return;
+        if (refreshingHosts || loadingInventory) return;
+        if (inventoryFailed)
+        {
+            lmsConnectStatus = "";
+            await LoadInventoryAsync(lifetime.Token);
+            return;
+        }
         refreshingHosts = true;
         lmsConnectStatus = "Refreshing host status and versions…";
         lmsConnectTone = "info";
         await InvokeAsync(StateHasChanged);
         await StatusCache.InvalidateAsync("hosts");
-        var token = statusRefreshCancellationTokenSource?.Token ?? CancellationToken.None;
+        var token = lifetime.Token;
         try
         {
             await RefreshHostDataAsync(token);
@@ -854,11 +974,8 @@
     {
         keySetupCancellation?.Cancel();
         FleetRegistration.Changed-=PortalStatusesChanged;
-        if (statusRefreshCancellationTokenSource is not null)
-        {
-            await statusRefreshCancellationTokenSource.CancelAsync();
-            statusRefreshCancellationTokenSource.Dispose();
-        }
+        await lifetime.CancelAsync();
+        lifetime.Dispose();
     }
 
     private string TerminalSessionSummary()=>string.Join(';',hostRows.Select(row=>$"{row.Host.Id}:{TerminalWorkspaceRegistry.GetOpenSessionCount(row.Host.Id)}:{HasActiveTerminalSession(row.Host.Id)}"));
@@ -873,6 +990,8 @@
 
     private Task HandleHostTabChangedAsync(string? value)
     {
+        tabSelected = true;
+        openingPanel = value != activeHostTab && value is ("sftp" or "remote-desktop");
         activeHostTab = value is "ssh" or "sftp" or "remote-desktop" ? value : LmsHostsTabValue;
         return Task.CompletedTask;
     }
@@ -959,7 +1078,7 @@
                 try
                 {
                     var result = await StatusCache.GetAsync("hosts", ("benchmark", StatusKey(row.Host)), () => BenchmarkService.GetAsync(row.Host, token));
-                    await InvokeAsync(() => { if (!token.IsCancellationRequested) { hostBenchmarks[row.Host.Id] = result; StateHasChanged(); } });
+                    await InvokeAsync(() => { if (!token.IsCancellationRequested) { hostBenchmarks[row.Host.Id] = result; QueueHostRedraw(); } });
                 }
                 finally { gate.Release(); }
             }));
@@ -980,7 +1099,7 @@
                 {
                     if (cancellationToken.IsCancellationRequested) return;
                     edgeGatewaySummaries[row.Host.Id] = summary;
-                    StateHasChanged();
+                    QueueHostRedraw();
                 });
             }
             finally
@@ -1002,6 +1121,8 @@
         await RefreshStatusesAsync(token);
         if (token.IsCancellationRequested) return;
         await Task.WhenAll(RefreshLmsUpdateStatusesAsync(token), RefreshEdgeGatewaySummariesAsync(token), RefreshBenchmarksAsync(token));
+        if (!token.IsCancellationRequested && await SetupUser.GetAdministratorIdAsync(token) != null)
+            await CheckRemoteReleasesAsync(token);
     }
 
     private async Task RefreshStatusesAsync(CancellationToken cancellationToken)
@@ -1026,7 +1147,7 @@
             {
                 var result = await ProbeHostStatusAsync(host, cancellationToken);
                 cancellationToken.ThrowIfCancellationRequested();
-                await ApplyHostStatusResultAsync(result);
+                await ApplyHostStatusResultAsync(host, result);
             }, cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -1063,6 +1184,7 @@
             {
                 var completed = await Task.WhenAny(checks); checks.Remove(completed);
                 var update = await completed;
+                cancellationToken.ThrowIfCancellationRequested();
                 await ApplyLmsUpdateResultAsync(update);
                 aiChecks.Add(RefreshHostAiAsync(update.HostId, cancellationToken));
             }
@@ -1080,7 +1202,7 @@
         finally
         {
             isLmsUpdateRefreshInProgress = false;
-            await InvokeAsync(StateHasChanged);
+            if (!cancellationToken.IsCancellationRequested) await InvokeAsync(StateHasChanged);
         }
     }
 
@@ -1102,38 +1224,22 @@
         return publicManifestVersionCheck;
     }
 
-    private Task ApplyHostStatusResultAsync(HostStatusProbeResult result) =>
+    private Task ApplyHostStatusResultAsync(ManagedHost expected, HostStatusProbeResult result) =>
         InvokeAsync(() =>
         {
-            hostRows = hostRows
-                .Select(row =>
-                {
-                    if (row.Host.Id != result.HostId)
-                    {
-                        return row;
-                    }
-
-                    if (HasActiveTerminalSession(row.Host.Id))
-                    {
-                        return new HostRowState
-                        {
-                            Host = row.Host,
-                            ConnectionTest = BuildLiveSessionConnectionResult(),
-                            IsStatusLoading = false,
-                            LmsUpdate = row.LmsUpdate
-                        };
-                    }
-
-                    return new HostRowState
-                    {
-                        Host = ApplyConnectionResult(row.Host, result.Connection),
-                        ConnectionTest = result.Connection,
-                        IsStatusLoading = false,
-                        LmsUpdate = row.LmsUpdate
-                    };
-                })
-                .ToArray();
-            StateHasChanged();
+            // A probe launched before removal or key replacement cannot override the new row.
+            if (lifetime.IsCancellationRequested ||
+                hostRows.FirstOrDefault(entry => entry.Host.Id == result.HostId) is not { } row ||
+                !ReferenceEquals(row.Host, expected)) return;
+            if (HasActiveTerminalSession(row.Host.Id))
+                row.ConnectionTest = BuildLiveSessionConnectionResult();
+            else
+            {
+                row.Host = ApplyConnectionResult(row.Host, result.Connection);
+                row.ConnectionTest = result.Connection;
+            }
+            row.IsStatusLoading = false;
+            QueueHostRedraw();
         });
 
     private async Task ApplyWebAccessAsync(Guid hostId, LmsWebUiStatus status)
@@ -1148,20 +1254,11 @@
     private Task ApplyLmsUpdateResultAsync(LmsHostUpdateAvailability update) =>
         InvokeAsync(() =>
         {
-            hostRows = hostRows
-                .Select(row => row.Host.Id == update.HostId
-                    ? new HostRowState
-                    {
-                        Host = row.Host,
-                        ConnectionTest = row.ConnectionTest,
-                        IsStatusLoading = row.IsStatusLoading,
-                        LmsUpdate = update
-                    }
-                    : row)
-                .ToArray();
-            StateHasChanged();
+            if (lifetime.IsCancellationRequested ||
+                hostRows.FirstOrDefault(entry => entry.Host.Id == update.HostId) is not { } row) return;
+            row.LmsUpdate = update;
+            QueueHostRedraw();
         });
-
 
     private async Task<HostStatusProbeResult> ProbeHostStatusAsync(
         ManagedHost host,
@@ -1284,7 +1381,9 @@
             return false;
         }
 
-        return row.LmsUpdate?.IsUpdateAvailable == true;
+        return row.LmsUpdate is { State: LmsHostUpdateAvailabilityState.Unknown, UsesExistingUpdater: true } or { IsUpdateAvailable: true } ||
+            row.LmsUpdate is { State: LmsHostUpdateAvailabilityState.Unknown, ReleaseChannel: "stable" or "preview" } check &&
+            HasKnownInstalledLmsVersion(check);
     }
 
     private bool IsLmsUpdateActiveFor(ManagedHost host) =>
@@ -1320,7 +1419,7 @@
     {
         if (startingLmsSetup.HasValue) return;
         startingLmsSetup = host.Id;
-        var owner = await SetupUser.GetAuthenticatedUserIdAsync();
+        var owner = await SetupUser.GetAdministratorIdAsync();
         if (!owner.HasValue)
         {
             startingLmsSetup = null;
@@ -1370,30 +1469,44 @@
     private static string BuildLmsUninstallHref(ManagedHost host) =>
         $"/hosts/{host.Id}?uninstall=lms";
 
-    private Task UpdateAllLmsHostsAsync()
+    private async Task UpdateAllLmsHostsAsync()
     {
-        if (updatingAllHosts) return Task.CompletedTask;
-        var targets = LmsHostRows.Select(row => row.Host).Where(host => !IsLmsUpdateActiveFor(host)).ToArray();
+        if (updatingAllHosts || await SetupUser.GetAdministratorIdAsync() is null) return;
+        var targets = LmsHostRows.Where(row => !IsLmsUpdateActiveFor(row.Host) &&
+            (IsCurrentLmsEndpoint(row.Host) ? row.LmsUpdate?.UpdateKeysMissing != true :
+                row.LmsUpdate?.State != LmsHostUpdateAvailabilityState.Current))
+            .Select(row => row.Host).ToArray();
+        if (targets.Length == 0)
+        {
+            lmsConnectStatus = "No updates are ready. Refresh Hosts to check again.";
+            lmsConnectTone = "info";
+            return;
+        }
+        var existing = LmsHostRows.Where(row => row.LmsUpdate?.UsesExistingUpdater == true)
+            .Select(row => row.Host.Id).Intersect(targets.Select(host => host.Id)).ToHashSet();
+        if (existing.Count != 0 && !await ConfirmHostUpdaterAsync($"Update {existing.Count} older LMS server(s) on their own channels?")) return;
         updatingAllHosts = true;
         foreach (var host in targets) SetLmsUpdateOperation(host.Id, new(LmsHostUpdateOperationState.Started, "Queued for update.", DateTimeOffset.UtcNow));
         lmsConnectStatus = $"Updating {targets.Length} LMS host(s), each on its own release channel. Per-host progress appears in the list.";
         lmsConnectTone = "info";
-        _ = RunAllLmsHostUpdatesAsync(targets);
-        return Task.CompletedTask;
+        _ = RunAllLmsHostUpdatesAsync(targets, existing);
+        return;
     }
 
-    private async Task RunAllLmsHostUpdatesAsync(IReadOnlyList<ManagedHost> targets)
+    private async Task RunAllLmsHostUpdatesAsync(IReadOnlyList<ManagedHost> targets, IReadOnlySet<Guid> existing)
     {
         // Finish remote updates before self-update, which may restart this LMS process.
         foreach (var host in targets.Where(host => !IsCurrentLmsEndpoint(host)))
-            await RunLmsHostUpdateInBackgroundAsync(host.Id, batch: true);
+            await RunLmsHostUpdateInBackgroundAsync(host.Id, existing.Contains(host.Id), batch: true);
         await StatusCache.InvalidateAsync("hosts");
         await RefreshLmsUpdateStatusesAsync(CancellationToken.None);
+        await CheckRemoteReleasesAsync(lifetime.Token);
         foreach (var host in targets.Where(IsCurrentLmsEndpoint))
         {
             try
             {
-                var result = await LocalApplicationUpdates.InstallLatestAsync(CancellationToken.None);
+                if (await SetupUser.GetAdministratorIdAsync() is null) throw new UnauthorizedAccessException("Administrator access is required.");
+                var result = await LocalApplicationUpdates.InstallLatestAsync(CancellationToken.None, SetupUser);
                 await SafeInvokeAsync(() => SetLmsUpdateOperation(host.Id, new(
                     result.State == ApplicationUpdateState.Failed ? LmsHostUpdateOperationState.Failed : result.State == ApplicationUpdateState.Installing ? LmsHostUpdateOperationState.Applying : LmsHostUpdateOperationState.Completed,
                     result.Summary, DateTimeOffset.UtcNow)));
@@ -1403,13 +1516,15 @@
         await SafeInvokeAsync(() => { updatingAllHosts = false; lmsConnectStatus = "Update All finished or handed off to the local updater. Review each host’s result."; });
     }
 
-    private Task StartLmsHostUpdateAsync(ManagedHost host)
+    private async Task StartLmsHostUpdateAsync(ManagedHost host)
     {
-        if (IsLmsUpdateActiveFor(host) || IsCurrentLmsEndpoint(host))
+        if (IsLmsUpdateActiveFor(host) || IsCurrentLmsEndpoint(host) || await SetupUser.GetAdministratorIdAsync() is null)
         {
-            return Task.CompletedTask;
+            return;
         }
 
+        var existing = LmsHostRows.Any(row => row.Host.Id == host.Id && row.LmsUpdate?.UsesExistingUpdater == true);
+        if (existing && !await ConfirmHostUpdaterAsync($"Update {host.Name} on its own channel?")) return;
         SetLmsUpdateOperation(
             host.Id,
             new LmsHostUpdateOperation(
@@ -1417,96 +1532,36 @@
                 "Update started.",
                 DateTimeOffset.UtcNow));
 
-        _ = RunLmsHostUpdateInBackgroundAsync(host.Id);
-        return Task.CompletedTask;
+        _ = RunLmsHostUpdateInBackgroundAsync(host.Id, existing);
+        return;
     }
 
-    private async Task RunLmsHostUpdateInBackgroundAsync(Guid hostId, bool batch = false)
-    {
-        var progress = new Progress<ManagedHostLmsInstallProgressUpdate>(update =>
-        {
-            _ = ApplyLmsHostUpdateProgressAsync(hostId, update);
-        });
+    private ValueTask<bool> ConfirmHostUpdaterAsync(string prompt) =>
+        JSRuntime.InvokeAsync<bool>("confirm", prompt + " Older servers use their existing release source without the new CE signature checks. Continue only if you trust that source.");
 
+    private async Task RunLmsHostUpdateInBackgroundAsync(Guid hostId, bool useHostUpdater, bool batch = false)
+    {
         try
         {
-            var managedUpdate = await RemoteLmsSshTunnelService.UpdateAsync(hostId);
-            if (managedUpdate is not null)
+            if (await SetupUser.GetAdministratorIdAsync() is null)
+                throw new UnauthorizedAccessException("Administrator access is required.");
+            var managedUpdate = await RemoteLmsSshTunnelService.UpdateAsync(hostId, allowExistingUpdater: useHostUpdater)
+                ?? throw new InvalidOperationException("Migrate this host to signed CE updates first.");
+            await SafeInvokeAsync(() => SetLmsUpdateOperation(hostId, new(
+                LmsHostUpdateOperationState.Completed, managedUpdate.Summary,
+                GetLmsUpdateOperation(hostId)?.StartedAtUtc ?? DateTimeOffset.UtcNow, DateTimeOffset.UtcNow)));
+            if (!batch)
             {
-                await SafeInvokeAsync(() => SetLmsUpdateOperation(hostId, new(
-                    LmsHostUpdateOperationState.Completed, managedUpdate.Summary,
-                    GetLmsUpdateOperation(hostId)?.StartedAtUtc ?? DateTimeOffset.UtcNow, DateTimeOffset.UtcNow)));
-                if (!batch)
-                {
-                    await StatusCache.InvalidateAsync("hosts");
-                    await RefreshLmsUpdateStatusesAsync(CancellationToken.None);
-                }
-                return;
+                await StatusCache.InvalidateAsync("hosts");
+                await RefreshLmsUpdateStatusesAsync(CancellationToken.None);
+                await CheckRemoteReleasesAsync(lifetime.Token);
             }
-            await using var scope = ServiceScopeFactory.CreateAsyncScope();
-            var hostService = scope.ServiceProvider.GetRequiredService<IManagedHostService>();
-            var host = hostRows.FirstOrDefault(row => row.Host.Id == hostId)?.Host
-                ?? throw new InvalidOperationException("Host not found.");
-            var options = BuildLmsUpdateOptions();
-            options.AdministratorInput = await AdministratorCredentials.ResolveAsync(hostId, host.Username);
-            var result = await hostService.InstallLmsAsync(
-                hostId,
-                options,
-                progress,
-                CancellationToken.None);
-
-            await ApplyLmsHostUpdateResultAsync(hostId, result);
         }
         catch (Exception ex)
         {
             await ApplyLmsHostUpdateFailureAsync(hostId, ex.Message);
         }
     }
-
-    private Task ApplyLmsHostUpdateProgressAsync(Guid hostId, ManagedHostLmsInstallProgressUpdate update) =>
-        SafeInvokeAsync(() =>
-        {
-            // Progress<T> posts callbacks asynchronously. A late callback must not replace the final result.
-            if (GetLmsUpdateOperation(hostId)?.CompletedAtUtc is not null) return;
-            var state = update.State switch
-            {
-                ManagedHostLmsInstallProgressState.Starting => LmsHostUpdateOperationState.Started,
-                ManagedHostLmsInstallProgressState.Completed => LmsHostUpdateOperationState.Completed,
-                ManagedHostLmsInstallProgressState.Failed => LmsHostUpdateOperationState.Failed,
-                _ => LmsHostUpdateOperationState.Applying
-            };
-
-            var message = state switch
-            {
-                LmsHostUpdateOperationState.Started => "Update started.",
-                LmsHostUpdateOperationState.Applying => "Applying update.",
-                LmsHostUpdateOperationState.Completed => "Update finished.",
-                LmsHostUpdateOperationState.Failed => FirstNonBlank(update.Message, "Update failed.")!,
-                _ => FirstNonBlank(update.Message, "Update status changed.")!
-            };
-
-            SetLmsUpdateOperation(
-                hostId,
-                new LmsHostUpdateOperation(
-                    state,
-                    message,
-                    update.OccurredAtUtc,
-                    state is LmsHostUpdateOperationState.Completed or LmsHostUpdateOperationState.Failed
-                        ? update.OccurredAtUtc
-                        : null));
-        });
-
-    private Task ApplyLmsHostUpdateResultAsync(Guid hostId, ManagedHostLmsInstallResult result) =>
-        SafeInvokeAsync(() =>
-        {
-            SetLmsUpdateOperation(
-                hostId,
-                new LmsHostUpdateOperation(
-                    result.Success ? LmsHostUpdateOperationState.Completed : LmsHostUpdateOperationState.Failed,
-                    result.Success ? "Update finished." : FirstNonBlank(result.Detail, result.Summary, "Update failed.")!,
-                    result.StartedAtUtc,
-                    result.CompletedAtUtc));
-        });
 
     private Task ApplyLmsHostUpdateFailureAsync(Guid hostId, string message) =>
         SafeInvokeAsync(() =>
@@ -1519,16 +1574,6 @@
                     DateTimeOffset.UtcNow,
                     DateTimeOffset.UtcNow));
         });
-
-    private static ManagedHostLmsInstallOptions BuildLmsUpdateOptions() =>
-        new()
-        {
-            StartService = true,
-            ConfigureLocalSshRunner = true,
-            EnableLocalSudo = true,
-            UpdateExistingInstall = true,
-            MarkAsLmsHostOnSuccess = true
-        };
 
     private async Task SafeInvokeAsync(Action action)
     {
@@ -1591,6 +1636,8 @@
             };
         }
 
+        if (row.LmsUpdate is { UsesExistingUpdater: true, State: LmsHostUpdateAvailabilityState.Unknown } existing) return existing.InstalledVersion;
+
         if (row.LmsUpdate is null)
         {
             return isLmsUpdateRefreshInProgress ? "Checking" : "Unknown";
@@ -1650,6 +1697,8 @@
                 _ => UiPillTone.Warning
             };
         }
+
+        if (row.LmsUpdate is { UsesExistingUpdater: true, State: LmsHostUpdateAvailabilityState.Unknown }) return UiPillTone.Neutral;
 
         if (row.LmsUpdate is null)
         {
@@ -2138,10 +2187,10 @@
 
     private sealed class HostRowState
     {
-        public required ManagedHost Host { get; init; }
+        public required ManagedHost Host { get; set; }
         public HostConnectionTestResult? ConnectionTest { get; set; }
         public bool IsStatusLoading { get; set; }
-        public LmsHostUpdateAvailability? LmsUpdate { get; init; }
+        public LmsHostUpdateAvailability? LmsUpdate { get; set; }
     }
 
     private sealed record HostStatusProbeResult(

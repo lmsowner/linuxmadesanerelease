@@ -6,7 +6,6 @@ using LinuxMadeSane.Core.Abstractions;
 using LinuxMadeSane.Core.Models;
 using LinuxMadeSane.Core.Models.Ai;
 using LinuxMadeSane.Core.Versioning;
-using Microsoft.Extensions.Options;
 
 namespace LinuxMadeSane.Web.Services;
 
@@ -24,6 +23,8 @@ public sealed record LmsHostUpdateAvailability(
     string LatestVersion,
     string Detail)
 {
+    public bool UpdateKeysMissing { get; init; }
+    public bool UsesExistingUpdater { get; init; }
     public string? ReleaseChannel { get; init; }
     public string? VerifiedDirectBaseUrl { get; init; }
     public bool IsUpdateAvailable => State == LmsHostUpdateAvailabilityState.UpdateAvailable;
@@ -39,22 +40,22 @@ public sealed record LmsHostWebAccessStatus(
 
 public sealed record LmsLatestVersionCheck(string Version, string Failure)
 {
+    public bool UpdateKeysMissing { get; init; }
     public bool HasVersion => !string.IsNullOrWhiteSpace(Version);
 }
 
 public sealed class LmsHostUpdateAvailabilityService(
     HttpClient httpClient,
-    IOptionsMonitor<ApplicationUpdateOptions> optionsMonitor,
     ILogger<LmsHostUpdateAvailabilityService> logger,
     ApplicationUpdateService? localUpdates = null,
     IServiceScopeFactory? scopes = null,
     LmsWebUiProbe? webProbe = null)
 {
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, bool> existingUpdaters = new();
     private readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, string> hostChannels = new();
     private readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, bool> hostWebAccess = new();
     private readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, string> directBaseUrls = new();
     public string? GetDirectBaseUrl(Guid hostId) => directBaseUrls.GetValueOrDefault(hostId);
-    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private static readonly TimeSpan ManifestTimeout = TimeSpan.FromSeconds(8);
     private readonly LmsWebUiProbe ui = webProbe ?? new LmsWebUiProbe(httpClient);
 
@@ -69,11 +70,11 @@ public sealed class LmsHostUpdateAvailabilityService(
 
         var latestVersionCheck = await CheckLatestVersionAsync(cancellationToken);
 
-        var development = new Lazy<Task<LmsLatestVersionCheck>>(
-            () => CheckLatestVersionAsync(cancellationToken, "development"));
+        var preview = new Lazy<Task<LmsLatestVersionCheck>>(
+            () => CheckLatestVersionAsync(cancellationToken, "preview"));
         var work = hosts
             .Where(ManagedHostCapabilities.IsLmsHost)
-            .Select(host => CheckHostAsync(host, latestVersionCheck, cancellationToken, development))
+            .Select(host => CheckHostAsync(host, latestVersionCheck, cancellationToken, preview))
             .ToArray();
 
         var results = await Task.WhenAll(work);
@@ -86,7 +87,7 @@ public sealed class LmsHostUpdateAvailabilityService(
         IReadOnlyCollection<ManagedHost> hosts, PageStatusCache cache, CancellationToken token)
     {
         var stable = new Lazy<Task<LmsLatestVersionCheck>>(() => CheckLatestVersionAsync(token));
-        var development = new Lazy<Task<LmsLatestVersionCheck>>(() => CheckLatestVersionAsync(token, "development"));
+        var preview = new Lazy<Task<LmsLatestVersionCheck>>(() => CheckLatestVersionAsync(token, "preview"));
         return hosts.Select(CheckRow).ToList();
 
         async Task<LmsHostUpdateAvailability> CheckRow(ManagedHost host)
@@ -95,7 +96,7 @@ public sealed class LmsHostUpdateAvailabilityService(
             try
             {
                 return await cache.GetAsync("hosts", ("update", key), async () =>
-                    await CheckHostAsync(host, await stable.Value, token, development),
+                    await CheckHostAsync(host, await stable.Value, token, preview),
                     result => result.State != LmsHostUpdateAvailabilityState.Unknown);
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
@@ -122,7 +123,10 @@ public sealed class LmsHostUpdateAvailabilityService(
         {
             var failure = SimplifyFailureMessage(ex);
             logger.LogDebug(ex, "LMS release manifest check failed.");
-            return new LmsLatestVersionCheck(string.Empty, failure);
+            return new LmsLatestVersionCheck(string.Empty, failure)
+            {
+                UpdateKeysMissing = ex is MissingReleaseKeysException
+            };
         }
     }
 
@@ -169,14 +173,14 @@ public sealed class LmsHostUpdateAvailabilityService(
         ManagedHost host,
         LmsLatestVersionCheck latestVersionCheck,
         CancellationToken cancellationToken,
-        Lazy<Task<LmsLatestVersionCheck>>? development = null) =>
-        Task.Run(() => CheckHostCoreAsync(host, latestVersionCheck, cancellationToken, development), cancellationToken);
+        Lazy<Task<LmsLatestVersionCheck>>? preview = null) =>
+        Task.Run(() => CheckHostCoreAsync(host, latestVersionCheck, cancellationToken, preview), cancellationToken);
 
     private async Task<LmsHostUpdateAvailability> CheckHostCoreAsync(
         ManagedHost host,
         LmsLatestVersionCheck latestVersionCheck,
         CancellationToken cancellationToken,
-        Lazy<Task<LmsLatestVersionCheck>>? development)
+        Lazy<Task<LmsLatestVersionCheck>>? preview)
     {
         var installedVersion = AiLocalMachine.IsLocalMachine(host.Id)
             ? LinuxMadeSaneBuildVersion.GetCurrent(typeof(Program).Assembly)
@@ -185,13 +189,20 @@ public sealed class LmsHostUpdateAvailabilityService(
         var channel = AiLocalMachine.IsLocalMachine(host.Id)
             ? localUpdates?.GetStatus().Channel ?? "stable"
             : hostChannels.GetValueOrDefault(host.Id, "stable");
-        if (channel == "development")
-            latestVersionCheck = await (development?.Value ?? CheckLatestVersionAsync(cancellationToken, channel));
+        if (!AiLocalMachine.IsLocalMachine(host.Id) && existingUpdaters.GetValueOrDefault(host.Id))
+            return new LmsHostUpdateAvailability(host.Id, LmsHostUpdateAvailabilityState.Unknown, installedVersion, "Unknown",
+                "Use Update to check this server’s own release channel and install a newer build if available.")
+            {
+                ReleaseChannel = channel, UsesExistingUpdater = true, VerifiedDirectBaseUrl = GetDirectBaseUrl(host.Id),
+                DirectWebReachable = hostWebAccess.GetValueOrDefault(host.Id)
+            };
+        if (channel == "preview")
+            latestVersionCheck = await (preview?.Value ?? CheckLatestVersionAsync(cancellationToken, channel));
         return BuildAvailability(
             host.Id,
             installedVersion,
             latestVersionCheck.Version,
-            latestVersionCheck.Failure) with { VerifiedDirectBaseUrl = GetDirectBaseUrl(host.Id), ReleaseChannel = AiLocalMachine.IsLocalMachine(host.Id) ? channel : hostChannels.GetValueOrDefault(host.Id), DirectWebReachable = AiLocalMachine.IsLocalMachine(host.Id) || hostWebAccess.GetValueOrDefault(host.Id) };
+            latestVersionCheck.Failure) with { UpdateKeysMissing = latestVersionCheck.UpdateKeysMissing, VerifiedDirectBaseUrl = GetDirectBaseUrl(host.Id), ReleaseChannel = AiLocalMachine.IsLocalMachine(host.Id) ? channel : hostChannels.GetValueOrDefault(host.Id), DirectWebReachable = AiLocalMachine.IsLocalMachine(host.Id) || hostWebAccess.GetValueOrDefault(host.Id) };
     }
 
     public static LmsHostUpdateAvailability BuildAvailability(
@@ -237,30 +248,10 @@ public sealed class LmsHostUpdateAvailabilityService(
 
     private async Task<string> GetLatestVersionAsync(CancellationToken cancellationToken, string channel = "stable")
     {
-        var manifestUrl = NormalizeAbsoluteUrl(
-            optionsMonitor.CurrentValue.ManifestUrl,
-            "https://www.linuxmadesane.com/api/downloads/manifest");
-
         using var requestCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         requestCts.CancelAfter(ManifestTimeout);
-
-        using var response = await httpClient.GetAsync(ApplicationReleaseChannel.Url(manifestUrl, channel), requestCts.Token);
-        if ((int)response.StatusCode == 429)
-        {
-            var delay = response.Headers.RetryAfter?.Delta ?? TimeSpan.FromMinutes(1);
-            throw new HttpRequestException($"Release checks are busy. Refresh Hosts in {Math.Clamp(Math.Ceiling(delay.TotalSeconds),1,3600)} seconds.");
-        }
-        response.EnsureSuccessStatusCode();
-        await using var stream = await response.Content.ReadAsStreamAsync(requestCts.Token);
-        var manifest = await JsonSerializer.DeserializeAsync<ReleaseManifestDto>(stream, JsonOptions, requestCts.Token);
-        if (manifest is null)
-        {
-            throw new InvalidOperationException("The release manifest was empty.");
-        }
-
-        return (manifest.Channel is not null ? manifest.LatestCommunityVersion : FirstNonBlank(
-            manifest.LatestCommunityVersion,
-            manifest.LatestVersion)) ?? throw new InvalidOperationException("The release manifest did not include a latest version.");
+        if (localUpdates is null) throw new InvalidOperationException("Signed CE updates unavailable.");
+        return (await localUpdates.GetReleaseAsync(channel == "preview" ? CeChannel.Preview : CeChannel.Stable, requestCts.Token)).Version;
     }
 
     private async Task<string> ProbeRemoteInstalledVersionAsync(
@@ -270,6 +261,7 @@ public sealed class LmsHostUpdateAvailabilityService(
         var webVersion = string.Empty;
         hostWebAccess[host.Id] = false;
         hostChannels.TryRemove(host.Id, out _);
+        existingUpdaters.TryRemove(host.Id, out _);
         directBaseUrls.TryRemove(host.Id, out _);
         if (scopes != null && allowSshFallback)
         {
@@ -280,7 +272,7 @@ public sealed class LmsHostUpdateAvailabilityService(
                 {
                     var peer = await scope.ServiceProvider.GetRequiredService<LmsManagementLinks>().ProbeAsync(host.Id, cancellationToken);
                     if (peer is {} device && !string.IsNullOrWhiteSpace(device.Offer.InstalledVersion) &&
-                        device.Offer.ReleaseChannel is "stable" or "development")
+                        device.Offer.ReleaseChannel is "stable" or "preview" && HasLinuxMadeSaneVersionShape(device.Offer.InstalledVersion))
                     {
                         hostChannels[host.Id] = device.Offer.ReleaseChannel;
                         directBaseUrls[host.Id] = device.Registration.Origin;
@@ -298,7 +290,13 @@ public sealed class LmsHostUpdateAvailabilityService(
             hostWebAccess[host.Id] = access.Available;
             if (access.Available) directBaseUrls[host.Id] = access.Origin.ToString();
             webVersion = access.Version;
-            if (access.Channel is "stable" or "development") { hostChannels[host.Id] = access.Channel; return webVersion; }
+            if (access.UsesExistingUpdater && access.Channel != null)
+            {
+                hostChannels[host.Id] = access.Channel;
+                existingUpdaters[host.Id] = true;
+                return webVersion;
+            }
+            if (access.Channel is "stable" or "preview") { hostChannels[host.Id] = access.Channel; return webVersion; }
         }
 
         if (allowSshFallback && scopes is not null)
@@ -314,7 +312,7 @@ public sealed class LmsHostUpdateAvailabilityService(
                 {
                     using var metadata = JsonDocument.Parse(result.StandardOutput.Trim());
                     var channel = ReadJsonString(metadata.RootElement, "releaseChannel");
-                    if (channel is "stable" or "development") hostChannels[host.Id] = channel;
+                    if (channel is "stable" or "preview" or "development") hostChannels[host.Id] = channel;
                     var version = ReadJsonString(metadata.RootElement, "version");
                     if (HasLinuxMadeSaneVersionShape(version)) return version!;
                 }
@@ -331,16 +329,11 @@ public sealed class LmsHostUpdateAvailabilityService(
         p=root/'update-channel.json'
         if p.exists():
          try:
-          value=json.loads(p.read_text()).get('channel')
-          if value in ('stable','development'): channel=value
+          state=json.loads(p.read_text())
+          if state.get('channel')=='development': channel='development'
+          elif state.get('channel')=='stable': channel='stable'
+          elif state.get('channel')=='preview' and state.get('previewConfirmed') is True: channel='preview'
          except (OSError,ValueError): pass
-        if channel is None:
-         p=pathlib.Path('/etc/linuxmadesane/ce/service.env')
-         if p.exists():
-          for line in p.read_text().splitlines():
-           if line.startswith('ApplicationUpdates__Channel='):
-            value=line.split('=',1)[1].strip().strip('"').strip("'")
-            if value in ('stable','development'): channel=value
         version=None
         for name in ('/opt/linuxmadesane/ce/current/version.txt','/opt/linuxmadesane/ce/current/app/version.txt'):
          p=pathlib.Path(name)
@@ -400,6 +393,8 @@ public sealed class LmsHostUpdateAvailabilityService(
         }
 
         var normalized = version.Trim();
+        if (ApplicationUpdateVersionComparer.IsDateVersion(normalized) ||
+            ApplicationUpdateVersionComparer.BuildType(normalized) is "Stable" or "Preview" or "Release") return true;
         if (normalized.StartsWith('v') || normalized.StartsWith('V'))
         {
             normalized = normalized[1..];
@@ -428,21 +423,4 @@ public sealed class LmsHostUpdateAvailabilityService(
             : message;
     }
 
-    private static string NormalizeAbsoluteUrl(string? value, string fallback)
-    {
-        if (Uri.TryCreate(value?.Trim(), UriKind.Absolute, out var uri))
-        {
-            return uri.ToString();
-        }
-
-        return fallback;
-    }
-
-    private sealed record ReleaseManifestDto(
-        string LatestVersion,
-        string LatestCommunityVersion,
-        string LatestProVersion)
-    {
-        public string? Channel { get; init; }
-    }
 }

@@ -24,6 +24,7 @@ SERVICE_PORT="${SERVICE_PORT:-5080}"
 START_SERVICE="${START_SERVICE:-true}"
 INSTALL_SYSTEM_PACKAGES="${INSTALL_SYSTEM_PACKAGES:-true}"
 CONFIGURE_LOCAL_SSH="${CONFIGURE_LOCAL_SSH:-true}"
+RESTRICT_LOCAL=false
 ENABLE_LOCAL_SUDO="${ENABLE_LOCAL_SUDO:-true}"
 RUNNER_USER="${RUNNER_USER:-linuxmadesane-runner}"
 RUNNER_GROUP="${RUNNER_GROUP:-linuxmadesane-runner}"
@@ -31,7 +32,7 @@ RUNNER_HOME="${RUNNER_HOME:-/var/lib/linuxmadesane/runner}"
 RUNNER_WORKSPACE="${RUNNER_WORKSPACE:-${RUNNER_HOME}/workspace}"
 LMS_CHANNEL="${LMS_CHANNEL:-stable}"
 LMS_BASE_URL="${LMS_BASE_URL:-https://www.linuxmadesane.com}"
-UPDATE_HELPER_PATH="${UPDATE_HELPER_PATH:-/usr/local/sbin/linux-made-sane-update}"
+UPDATE_HELPER_PATH="${UPDATE_HELPER_PATH:-/usr/local/sbin/lms-ce-update}"
 LMS_DATABASE_CONNECTION_STRING="${LMS_DATABASE_CONNECTION_STRING:-}"
 LMS_DATA_PROTECTION_KEY_DIRECTORY="${LMS_DATA_PROTECTION_KEY_DIRECTORY:-}"
 INSTALL_DESKTOP_HELPER="${INSTALL_DESKTOP_HELPER:-auto}"
@@ -43,9 +44,13 @@ DESKTOP_HELPER_PREFERENCE_PATH="${DESKTOP_HELPER_PREFERENCE_PATH:-/etc/linuxmade
 DESKTOP_HELPER_SUDOERS_PATH="${DESKTOP_HELPER_SUDOERS_PATH:-/etc/sudoers.d/linux-made-sane-desktop-helper}"
 DESKTOP_HELPER_LAUNCHER_PATH="${DESKTOP_HELPER_LAUNCHER_PATH:-/usr/local/lib/linuxmadesane/linux-made-sane-desktop-helper-launcher}"
 
+SIGNED_VERSION=""
+PREVIEW_CONFIRMED=false
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --channel) LMS_CHANNEL="$2"; shift 2 ;;
+    --signed-version) SIGNED_VERSION="$2"; shift 2 ;;
+    --confirm-preview) PREVIEW_CONFIRMED=true; shift ;;
     --artifact) ARTIFACT_PATH="$2"; shift 2 ;;
     --install-root) INSTALL_ROOT="$2"; shift 2 ;;
     --data-root) DATA_ROOT="$2"; shift 2 ;;
@@ -56,6 +61,7 @@ while [[ $# -gt 0 ]]; do
     --no-start) START_SERVICE=false; shift ;;
     --skip-system-packages) INSTALL_SYSTEM_PACKAGES=false; shift ;;
     --no-local-ssh) CONFIGURE_LOCAL_SSH=false; shift ;;
+    --restricted-local) RESTRICT_LOCAL=true; shift ;;
     --no-local-sudo) ENABLE_LOCAL_SUDO=false; shift ;;
     --desktop-helper) INSTALL_DESKTOP_HELPER=true; shift ;;
     --no-desktop-helper) INSTALL_DESKTOP_HELPER=false; shift ;;
@@ -63,25 +69,33 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-case "$LMS_CHANNEL" in stable|development) ;; *) lms_die "choose stable or development" ;; esac
+case "$LMS_CHANNEL" in stable|preview) ;; *) lms_die "choose stable or preview" ;; esac
 
 DESKTOP_HELPER_LOCAL_LMS_URL="${DESKTOP_HELPER_LOCAL_LMS_URL:-http://127.0.0.1:${SERVICE_PORT}/desktop-assistant}"
 
-if [[ -z "$ARTIFACT_PATH" ]]; then
-  ARTIFACT_PATH="$(lms_find_latest_artifact "linux-made-sane-ce-*.tar.gz" "$REPO_ROOT/artifacts/packages" || true)"
-fi
-
-[[ -n "$ARTIFACT_PATH" ]] || lms_die "no CE artifact found under $REPO_ROOT/artifacts/packages"
-ARTIFACT_PATH="$(lms_abs_path "$ARTIFACT_PATH")"
-[[ -e "$ARTIFACT_PATH" ]] || lms_die "artifact not found: $ARTIFACT_PATH"
-
+[[ "$LMS_CHANNEL" == stable || "$PREVIEW_CONFIRMED" == true ]] ||
+  lms_die "Preview is experimental. Review approved terms and confirm with --confirm-preview."
 STAGING_DIR="$(mktemp -d)"
 cleanup() {
   rm -rf "$STAGING_DIR"
 }
 trap cleanup EXIT
 
-PACKAGE_ROOT="$(lms_unpack_artifact "$ARTIFACT_PATH" "$STAGING_DIR")"
+if [[ -n "$SIGNED_VERSION" ]]; then
+  [[ -z "$ARTIFACT_PATH" ]] || lms_die "Do not mix local and signed installation."
+  python3 -I "$SCRIPT_DIR/lms-ce-update" bootstrap "$LMS_CHANNEL" "$SIGNED_VERSION" "$STAGING_DIR"
+  PACKAGE_ROOT="$STAGING_DIR"
+  printf '%s\n' "$SIGNED_VERSION" >"$PACKAGE_ROOT/version.txt"
+else
+  # Local trusted build trees are for administrators and isolated installer tests.
+  [[ -n "$ARTIFACT_PATH" && -e "$ARTIFACT_PATH" ]] ||
+    lms_die "Specify --signed-version VERSION or an explicit trusted local --artifact directory."
+  [[ ! -e "${LMS_DEST_ROOT%/}$INSTALL_ROOT/current/build.json" ]] ||
+    lms_die "Signed CE installations require the signed update helper."
+  [[ -n "$LMS_DEST_ROOT" || -d "$ARTIFACT_PATH" ]] ||
+    lms_die "Use --signed-version for live binary installations."
+  PACKAGE_ROOT="$(lms_unpack_artifact "$(lms_abs_path "$ARTIFACT_PATH")" "$STAGING_DIR")"
+fi
 APP_SOURCE="$PACKAGE_ROOT/app"
 [[ -d "$APP_SOURCE" ]] || lms_die "artifact does not contain an app directory: $PACKAGE_ROOT"
 PACKAGE_VERSION="$(sed -n '1p' "$PACKAGE_ROOT/version.txt" 2>/dev/null | tr -d '\r\n')"
@@ -108,6 +122,36 @@ DESKTOP_HELPER_PREFERENCE_FILE="${PREFIX}${DESKTOP_HELPER_PREFERENCE_PATH}"
 DESKTOP_HELPER_SUDOERS_FILE="${PREFIX}${DESKTOP_HELPER_SUDOERS_PATH}"
 DESKTOP_HELPER_LAUNCHER_FILE="${PREFIX}${DESKTOP_HELPER_LAUNCHER_PATH}"
 EXECUTABLE_PATH="$CURRENT_DIR/LinuxMadeSane.Web"
+SERVICE_POLICY_DIR="/etc/systemd/system/linux-made-sane.service.d"
+SERVICE_POLICY="$SERVICE_POLICY_DIR/50-restricted-local.conf"
+if [[ -z "$LMS_DEST_ROOT" && ( -e "$SERVICE_POLICY" || -L "$SERVICE_POLICY" ) ]]; then
+  RESTRICT_LOCAL=true
+fi
+EXTRA_ENV=()
+MERGE_FLAGS=()
+FIRST_RESTRICTION=false
+UPDATES_ENABLED=true
+if [[ "$RESTRICT_LOCAL" == true ]]; then
+  source "$SCRIPT_DIR/lib/restricted-local.sh"
+  lms_check_restricted_layout
+  [[ -f "$REPO_ROOT/scripts/retire-local-runner.py" ]] ||
+    lms_die "Restricted installation requires the local runner retirement script."
+  # Also recognise retries after a failed transition left a legacy release linked.
+  [[ -e "$SERVICE_POLICY" && -O "$EXECUTABLE_PATH" && -O "$CURRENT_DIR/." ]] || FIRST_RESTRICTION=true
+  MERGE_FLAGS=(--restricted)
+  CONFIGURE_LOCAL_SSH=false
+  INSTALL_DESKTOP_HELPER=false
+  UPDATES_ENABLED=false
+  EXTRA_ENV=("LocalHostBootstrap__Enabled=false" "ApplicationUpdates__AllowManagedInstallation=false"
+             "LocalMonitoring__AllowPrivilegedReads=false")
+  if [[ -f "$ENV_FILE" ]]; then
+    # Generate a restricted rollback configuration before retiring any legacy grants.
+    cp -- "$ENV_FILE" "$STAGING_DIR/restricted.env"
+    python3 -I "$REPO_ROOT/scripts/merge-ce-service-env.py" --restricted "$STAGING_DIR/restricted.env" \
+      "ApplicationUpdates__Enabled=false" "ApplicationUpdates__InstallAutomatically=false" "${EXTRA_ENV[@]}"
+  fi
+  lms_preview_sudo_retirement
+fi
 if [[ -z "$LMS_DATABASE_CONNECTION_STRING" ]]; then
   LMS_DATABASE_CONNECTION_STRING="$(lms_read_env_value "$ENV_FILE" "ConnectionStrings__LinuxMadeSane" || true)"
 fi
@@ -119,6 +163,9 @@ LMS_DATA_PROTECTION_KEY_DIRECTORY="${LMS_DATA_PROTECTION_KEY_DIRECTORY:-${DATA_R
 FRESH_INSTALL=false
 if [[ ! -e "$CURRENT_DIR" && ! -L "$CURRENT_DIR" && ! -e "$ENV_FILE" && ! -e "$UNIT_FILE" && ! -e "$DATA_ROOT_ABS/linuxmadesane.db" ]]; then
   FRESH_INSTALL=true
+fi
+if [[ -n "$SIGNED_VERSION" && "$FRESH_INSTALL" != true ]]; then
+  lms_die "Use sudo /usr/local/sbin/lms-ce-update $LMS_CHANNEL $SIGNED_VERSION for existing systems."
 fi
 PREVIOUS_CURRENT_TARGET="$(lms_current_release_target "$CURRENT_DIR")"
 PREVIOUS_ENV_FILE=""
@@ -144,6 +191,12 @@ rollback_failed_install() {
     restart_previous=true
   fi
 
+  if [[ "$FIRST_RESTRICTION" == true ]]; then
+    # The legacy binary may predate the profile. Preserve recovery without
+    # automatically launching a service-owned release under the old settings.
+    restart_previous=false
+    lms_log "Restricted transition interrupted. Keep the service stopped and retry from the recovery console."
+  fi
   if [[ -n "$PREVIOUS_ENV_FILE" && -f "$PREVIOUS_ENV_FILE" ]]; then
     mv -f -- "$PREVIOUS_ENV_FILE" "$ENV_FILE" || true
   fi
@@ -162,6 +215,13 @@ fi
 
 if [[ "$LMS_DEST_ROOT" == "" ]]; then
   lms_prepare_live_service_user "$SERVICE_USER" "$SERVICE_GROUP" "$INSTALL_ROOT"
+fi
+
+if [[ "$RESTRICT_LOCAL" == true ]]; then
+  lms_apply_restricted_policy
+  if [[ -e "$STAGING_DIR/restricted.env" ]]; then
+    install -m 0640 -o root -g "$SERVICE_GROUP" "$STAGING_DIR/restricted.env" "$ENV_FILE"
+  fi
 fi
 
 if lms_is_truthy "$CONFIGURE_LOCAL_SSH"; then
@@ -183,15 +243,36 @@ ROLLBACK_ARMED=true
 trap rollback_failed_install ERR
 
 cp -a "$APP_SOURCE"/. "$RELEASE_DIR"/
-lms_migrate_http_discovery_state "$PREVIOUS_CURRENT_TARGET" "$DATA_ROOT_ABS"
-if [[ -n "$PREVIOUS_CURRENT_TARGET" ]]; then
+if [[ "$RESTRICT_LOCAL" == true ]]; then
+  # Only the new release is secured recursively. Migrate old state as the data owner.
+  chown -R root:root "$RELEASE_DIR"
+  chmod -R go-w "$RELEASE_DIR"
+  chown "$SERVICE_USER:$SERVICE_GROUP" "$DATA_ROOT_ABS"
+  if [[ -n "$PREVIOUS_CURRENT_TARGET" ]]; then
+    runuser -u "$SERVICE_USER" -- bash -e -c \
+      "$(declare -f lms_log lms_migrate_http_discovery_state); lms_migrate_http_discovery_state \"\$1\" \"\$2\"" \
+      migrate "$PREVIOUS_CURRENT_TARGET" "$DATA_ROOT_ABS"
+    runuser -u "$SERVICE_USER" -- python3 -I - \
+      --previous-release "$PREVIOUS_CURRENT_TARGET" --data-root "$DATA_ROOT_ABS" \
+      --connection-string "$LMS_DATABASE_CONNECTION_STRING" --fstab /etc/fstab --prefix "" \
+      < "$REPO_ROOT/scripts/migrate-persistent-storage.py"
+  fi
+  if [[ "$LMS_DATABASE_CONNECTION_STRING" == "Data Source=$DATA_ROOT_ABS/linuxmadesane.db" ]]; then
+    runuser -u "$SERVICE_USER" -- python3 -I - < "$REPO_ROOT/scripts/retire-local-runner.py"
+  else
+    lms_log "Custom database. Review and retire the previous local runner credential manually."
+  fi
+else
+  lms_migrate_http_discovery_state "$PREVIOUS_CURRENT_TARGET" "$DATA_ROOT_ABS"
+fi
+if [[ "$RESTRICT_LOCAL" == false && -n "$PREVIOUS_CURRENT_TARGET" ]]; then
   python3 "$REPO_ROOT/scripts/migrate-persistent-storage.py" \
     --previous-release "$PREVIOUS_CURRENT_TARGET" --data-root "$DATA_ROOT_ABS" \
     --connection-string "$LMS_DATABASE_CONNECTION_STRING" --fstab "${PREFIX}/etc/fstab" --prefix "$PREFIX"
 fi
 ln -sfn "$RELEASE_DIR" "$CURRENT_DIR"
 
-python3 "$REPO_ROOT/scripts/merge-ce-service-env.py" \
+python3 -I "$REPO_ROOT/scripts/merge-ce-service-env.py" ${MERGE_FLAGS[@]+"${MERGE_FLAGS[@]}"} \
   "$ENV_FILE" \
   "ASPNETCORE_ENVIRONMENT=Production" \
   "ASPNETCORE_URLS=http://0.0.0.0:${SERVICE_PORT}" \
@@ -206,15 +287,16 @@ python3 "$REPO_ROOT/scripts/merge-ce-service-env.py" \
   "InitialSetupBootstrap__InstallerHomeDirectory=${LMS_INSTALLER_HOME}" \
   "InitialSetupBootstrap__InstallerShell=${LMS_INSTALLER_SHELL}" \
   "InitialSetupBootstrap__InstalledAtUtc=${LMS_INSTALLER_INSTALLED_AT_UTC}" \
-  "ApplicationUpdates__Enabled=true" \
-  "ApplicationUpdates__ManifestUrl=${LMS_BASE_URL}/api/downloads/manifest" \
+  "ApplicationUpdates__Enabled=$UPDATES_ENABLED" \
+  "ApplicationUpdates__ManifestUrl=https://www.linuxmadesane.com/releases/community/${LMS_CHANNEL}.json" \
   "ApplicationUpdates__InstallScriptUrl=${LMS_BASE_URL}/install.sh" \
   "ApplicationUpdates__Edition=community" \
   "ApplicationUpdates__Channel=${LMS_CHANNEL}" \
-  "ApplicationUpdates__Rid=linux-x64" \
+  "ApplicationUpdates__Rid=$(python3 -c 'import platform; print({"aarch64":"linux-arm64","armv7l":"linux-arm"}.get(platform.machine(),"linux-x64"))')" \
   "ApplicationUpdates__CheckIntervalMinutes=360" \
   "ApplicationUpdates__InstallAutomatically=false" \
   "ApplicationUpdates__UpdateHelperPath=${UPDATE_HELPER_PATH}" \
+  ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"} \
   "DesktopSession__SocketPath=${DESKTOP_HELPER_SOCKET_PATH}"
 
 lms_render_systemd_unit \
@@ -227,7 +309,7 @@ lms_render_systemd_unit \
   "$ENV_FILE" \
   "$EXECUTABLE_PATH"
 
-if [[ -f "$RELEASE_DIR/optional/desktop-helper.tar.gz" ]]; then
+if [[ "$RESTRICT_LOCAL" == false && -f "$RELEASE_DIR/optional/desktop-helper.tar.gz" ]]; then
   lms_render_desktop_helper_file \
     "$REPO_ROOT/deploy/systemd/linux-made-sane-desktop-helper.service.template" \
     "$DESKTOP_HELPER_UNIT_FILE" \
@@ -264,22 +346,27 @@ if [[ -f "$RELEASE_DIR/optional/desktop-helper.tar.gz" ]]; then
   fi
 fi
 
-lms_write_update_helper \
-  "$SERVICE_USER" \
-  "$LMS_BASE_URL" \
-  "$UPDATE_HELPER_PATH" \
-  "$INSTALL_ROOT" \
-  "$DATA_ROOT" \
-  "$CONFIG_ROOT" \
-  "$SERVICE_GROUP" \
-  "$SERVICE_UNIT" \
-  "$SERVICE_PORT" \
-  "$LMS_DATABASE_CONNECTION_STRING" \
-  "$LMS_DATA_PROTECTION_KEY_DIRECTORY"
-
-lms_maybe_chown "$SERVICE_USER:$SERVICE_GROUP" "$INSTALL_ROOT_ABS"
-lms_maybe_chown_directory "$SERVICE_USER:$SERVICE_GROUP" "$DATA_ROOT_ABS"
-lms_maybe_chown "$SERVICE_USER:$SERVICE_GROUP" "$CONFIG_ROOT_ABS"
+if [[ "$RESTRICT_LOCAL" == true ]]; then
+  chown root:"$SERVICE_GROUP" "$ENV_FILE"
+  chmod 0640 "$ENV_FILE"
+else
+  lms_write_update_helper "$SERVICE_USER"
+  if [[ -n "$SIGNED_VERSION" ]]; then
+    chmod -R go-w "$RELEASE_DIR"
+    if [[ -z "$LMS_DEST_ROOT" ]]; then
+      chown root:root "$INSTALL_ROOT_ABS" "$INSTALL_ROOT_ABS/releases"
+      chmod go-w "$INSTALL_ROOT_ABS" "$INSTALL_ROOT_ABS/releases"
+    fi
+    if [[ "$LMS_CHANNEL" == preview ]]; then
+      printf '%s\n' '{"channel":"preview","previewConfirmed":true}' >"$DATA_ROOT_ABS/update-channel.json"
+      lms_maybe_chown "$SERVICE_USER:$SERVICE_GROUP" "$DATA_ROOT_ABS/update-channel.json"
+    fi
+  else
+    lms_maybe_chown "$SERVICE_USER:$SERVICE_GROUP" "$INSTALL_ROOT_ABS"
+  fi
+  lms_maybe_chown_directory "$SERVICE_USER:$SERVICE_GROUP" "$DATA_ROOT_ABS"
+  lms_maybe_chown "$SERVICE_USER:$SERVICE_GROUP" "$CONFIG_ROOT_ABS"
+fi
 lms_prepare_desktop_session_socket_directory "$DESKTOP_HELPER_SOCKET_PATH" "$SERVICE_USER" "$SERVICE_GROUP"
 
 if [[ -z "$LMS_DEST_ROOT" && -f "$APP_SOURCE/tools/linux-made-sane-account-link" ]]; then
@@ -297,6 +384,9 @@ lms_maybe_systemctl_reload
 lms_maybe_systemctl_enable "$SERVICE_UNIT"
 if [[ "$START_SERVICE" == "true" ]]; then
   lms_maybe_systemctl_restart "$SERVICE_UNIT"
+  if [[ -n "$SIGNED_VERSION" && -z "$LMS_DEST_ROOT" ]]; then
+    python3 -I "$SCRIPT_DIR/lms-ce-update" check-health "$SIGNED_VERSION" "$SERVICE_PORT"
+  fi
   if [[ "$INSTALL_DESKTOP_HELPER" == "true" && "$LMS_DEST_ROOT" == "" ]] && lms_has_systemd; then
     if ! lms_wait_for_file_socket "$DESKTOP_HELPER_SOCKET_PATH" 30; then
       lms_log "Desktop Assistant broker socket was not created at $DESKTOP_HELPER_SOCKET_PATH"
@@ -311,7 +401,7 @@ if [[ -n "$PREVIOUS_ENV_FILE" && -f "$PREVIOUS_ENV_FILE" ]]; then
   rm -f -- "$PREVIOUS_ENV_FILE"
 fi
 
-if [[ "$LMS_DEST_ROOT" == "" && -x "$DESKTOP_HELPER_MANAGER_FILE" ]]; then
+if [[ "$RESTRICT_LOCAL" == false && "$LMS_DEST_ROOT" == "" && -x "$DESKTOP_HELPER_MANAGER_FILE" ]]; then
   if ! "$DESKTOP_HELPER_MANAGER_FILE" "$([[ "$INSTALL_DESKTOP_HELPER" == "true" ]] && printf enable || printf disable)"; then
     lms_log "Desktop Helper choice could not be applied; the verified core LMS service remains installed"
   fi
@@ -323,7 +413,9 @@ fi
 lms_log "CE install complete"
 printf 'version: %s\nservice unit: %s\ninstall root: %s\ndata root: %s\nconfig file: %s\nport: %s\n' \
   "$PACKAGE_VERSION" "$SERVICE_UNIT" "$INSTALL_ROOT_ABS" "$DATA_ROOT_ABS" "$ENV_FILE" "$SERVICE_PORT"
-printf 'local SSH runner: %s@localhost:22\n' "$RUNNER_USER"
+if [[ "$RESTRICT_LOCAL" == false ]]; then
+  printf 'local SSH runner: %s@localhost:22\n' "$RUNNER_USER"
+fi
 if [[ "$INSTALL_DESKTOP_HELPER" == "true" && -f "$DESKTOP_HELPER_UNIT_FILE" ]]; then
   printf 'desktop helper: %s\n' "$DESKTOP_HELPER_UNIT_FILE"
   printf 'desktop helper socket: %s\n' "$DESKTOP_HELPER_SOCKET_PATH"
@@ -333,7 +425,11 @@ else
   printf 'desktop helper: disabled (enable it from Desktop Assistant > Setup)\n'
 fi
 lms_print_access_urls "$SERVICE_PORT"
-printf 'update command: sudo %s\n' "$UPDATE_HELPER_PATH"
+if [[ "$RESTRICT_LOCAL" == false ]]; then
+  printf 'update command: sudo %s CHANNEL VERSION\n' "$UPDATE_HELPER_PATH"
+else
+  printf '%s\n' 'Restricted installation. Retain root console access. Use linux-made-sane-installation-admin recover for local recovery.'
+fi
 
 lms_print_responsibility_notice
 

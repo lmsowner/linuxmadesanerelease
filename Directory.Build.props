@@ -9,9 +9,12 @@
     <LinuxMadeSaneAssemblyCompatibilityVersion Condition="'$(LinuxMadeSaneAssemblyCompatibilityVersion)' == ''">1.0.0.0</LinuxMadeSaneAssemblyCompatibilityVersion>
 
     <Version>1.0.0</Version>
+    <Version Condition="$([System.Text.RegularExpressions.Regex]::IsMatch('$(LinuxMadeSaneVersion)', '^[0-9]+[.][0-9]+[.][0-9]+(-[a-z]+[.][0-9]+)?$'))">$(LinuxMadeSaneVersion)</Version>
+    <PublishRepositoryUrl>false</PublishRepositoryUrl>
+    <EnableSourceLink>false</EnableSourceLink>
     <FileVersion>$(LinuxMadeSaneAssemblyCompatibilityVersion)</FileVersion>
     <InformationalVersion>$(LinuxMadeSaneVersion)</InformationalVersion>
-    <PackageVersion>1.0.0</PackageVersion>
+    <PackageVersion>$(Version)</PackageVersion>
     <AssemblyVersion>$(LinuxMadeSaneAssemblyCompatibilityVersion)</AssemblyVersion>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <Authors>LMS Developer</Authors>

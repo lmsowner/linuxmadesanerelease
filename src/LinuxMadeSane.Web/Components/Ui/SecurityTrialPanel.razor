@@ -5,6 +5,7 @@
 @using LinuxMadeSane.Core.Abstractions
 @using LinuxMadeSane.Core.Enums
 @inject SecurityTrials Tests
+@inject IJSRuntime JS
 @inject SecurityVisit Visit
 @inject LanIsolation Isolation
 @inject PeerChannel Channel
@@ -23,7 +24,7 @@
             <li>Keep this window open. Open <a href="/security?nav-settings-1=quick-check" target="_blank" rel="noopener">Quick check</a> in a fresh window on this device. Use a private window to test sign-in.</li>
             @if (trial.SshUser is { } user)
             {
-                <li>Make a second new SSH connection as <strong>@user</strong> from @trial.Owner.Address. Keep the old connection open.</li>
+                <li>Make a second new SSH connection as <strong>@user</strong> from the same SSH device. Keep the old connection open.</li>
             }
             <li>Check any other services you rely on, then confirm in the new window. If access fails, revert here or let the test expire.</li>
         </ol>
@@ -46,7 +47,6 @@ else if (Item is { } change)
         @if (change.Step == SecurityStep.Firewall && Firewall != null)
         {
             <FirewallListenerPicker Listeners="Firewall.ListeningPorts" Selection="choice" Disabled="busy">
-                @Administrator
                 <div class="keep-open"><b>Keep access during the test</b>
                     Keep the LMS and SSH ports selected. Check any other services you use before saving.</div>
             </FirewallListenerPicker>
@@ -68,17 +68,16 @@ else if (Item is { } change)
         {
             <p>Have a working passkey or Authenticator ready. You must sign in again during the test.</p>
         }
-        @if (change.Step != SecurityStep.Firewall) { @Administrator }
-        <div class="recovery">
         @if (change.Step != SecurityStep.Isolation || isolated == null)
         {
-            <UiCheckboxField @bind-Value="recovery" Label="I have another way to reach the server console if access fails" Disabled="busy" />
+            @Administrator
         }
+        <div class="recovery">
         <div class="toolbar-row">
             @if (change.Step != SecurityStep.Isolation || isolated == null)
             {
                 <UiCommandButton Label="Start two-minute test" Glyph="UiIconGlyph.Lock" Variant="UiButtonVariant.Primary"
-                    Disabled="@(busy || !recovery || NeedsSsh && sshUser.Length == 0)" OnClick="StartAsync" />
+                    Disabled="@(busy || check?.Verified != true || Ssh?.IsServiceActive != true)" OnClick="StartAsync" />
             }
             <UiCommandButton Label="Cancel" HideIcon="true" Disabled="busy" OnClick="CancelAsync" />
         </div>
@@ -99,22 +98,72 @@ else if (Item is { } change)
 
 @code {
     private RenderFragment Administrator => @<div class="administrator">
-        @if (NeedsSsh)
+        <b>Verify console access before testing</b>
+        @if (Ssh?.IsServiceActive != true)
         {
-            <UiSelectField TValue="string" Compact="true" Label="SSH administrator" @bind-Value="sshUser" Disabled="busy">
+            <span>SSH is unavailable. Quick check needs a working SSH server and a named administrator to test access safely.</span>
+        }
+        else
+        {
+            <UiSelectField TValue="string" Compact="true" Label="SSH administrator" @bind-Value="sshUser" @bind-Value:after="NewCheck" Disabled="busy">
                 <option value="">Choose your named account</option>
                 @foreach (var u in Ssh!.Users.Where(u => u.UserName != "root"))
                 {
                     <option value="@u.UserName">@u.UserName</option>
                 }
             </UiSelectField>
-            <span>Open SSH from <b>@Client.Address</b> using @(Item?.Step == SecurityStep.Keys ? "your key" : "this account"). Check sudo access. Keep it open and sign in again during the test.</span>
-            @if (sshUser.Length > 0)
+            @if (check is { } current)
             {
-                <code>ssh -o ControlPath=none -p @(Ssh!.EffectiveSettings.Ports.FirstOrDefault(22)) @($"{sshUser}@{Navigation.ToAbsoluteUri("/").Host}")</code>
+                @if (current.Verified)
+                {
+                    <b role="status">SSH and sudo verified for @sshUser. Keep this console open.</b>
+                    <span>Start within three minutes of opening the check. You’ll need a second SSH login during the test. Without confirmation, the change rolls back automatically.</span>
+                }
+                else
+                {
+                    <span>1. Open a new SSH terminal to this server from another device. Sign in as <b>@sshUser</b>@(Item?.Step == SecurityStep.Keys ? " using your SSH key" : ""). Keep it open throughout the test.</span>
+                    <code>ssh -o ControlPath=none @(Item?.Step == SecurityStep.Keys ? "-o PreferredAuthentications=publickey " : "")-p @(Ssh.EffectiveSettings.Ports.FirstOrDefault(22)) @($"{sshUser}@{Navigation.ToAbsoluteUri("/").Host}")</code>
+                    <span>2. Run this one-time sudo check in that terminal within three minutes. Enter your password there if prompted. Success produces no output.</span>
+                    <code>@current.Command</code>
+                    <div class="toolbar-row">
+                        <UiCommandButton Label="Copy sudo check" Glyph="UiIconGlyph.Copy" Variant="UiButtonVariant.Toolbar"
+                            data-copy-on-click="true" data-copy-text="@current.Command" Disabled="busy" OnClick="@(() => CopyAsync(current.Command))" />
+                        <UiCommandButton Label="Verify SSH access" Glyph="UiIconGlyph.Lock" Disabled="busy" OnClick="VerifyAsync" />
+                    </div>
+                }
+            }
+            else
+            {
+                <span>Choose the account you’ll use to sign in over SSH and run a sudo check before any settings change.</span>
             }
         }
     </div>;
+
+    private void NewCheck()
+    {
+        message = "";
+        check = sshUser.Length > 0 && Item != null ? new(Item, Client, sshUser) : null;
+    }
+
+    private Task CopyAsync(string command) => WorkAsync("Copying…", async () =>
+    {
+        try
+        {
+            if (await JS.InvokeAsync<bool>("lmsClipboard.finishCopy", command))
+            {
+                message = "Copied. Run the check in the SSH terminal.";
+                return;
+            }
+        }
+        catch (JSException) { }
+        message = "Select the command and copy it manually.";
+    });
+
+    private Task VerifyAsync() => WorkAsync("Checking the SSH login and sudo…", async () =>
+    {
+        await Tests.VerifyAsync(check!, lifetime.Token);
+        message = "";
+    });
 
     [Parameter] public SecurityRecommendation? Item { get; set; }
     [Parameter] public FirewallStatusViewModel? Firewall { get; set; }
@@ -124,18 +173,16 @@ else if (Item is { } change)
     [Parameter] public EventCallback Changed { get; set; }
     [Parameter] public EventCallback Cancelled { get; set; }
     private SecurityClient Client => SecurityClient.Current(ClientAddress, Principal, Visit);
-    private bool NeedsSsh => Item?.Step is SecurityStep.Root or SecurityStep.Keys ||
-        Item?.Step is SecurityStep.Firewall or SecurityStep.Isolation && Ssh?.IsServiceActive == true;
     private readonly CancellationTokenSource lifetime = new();
     private SecurityRecommendation? previous;
     private SecurityTrial? active;
-    private DateTimeOffset since;
+    private SecurityTrials.ConsoleCheck? check;
     private FirewallListenerPicker.Choice choice = new();
     private (Guid Id, string Label, bool Ready)[] candidates = [];
     private readonly HashSet<Guid> peers = [];
     private Guid? isolated;
     private string message = "", sshUser = "";
-    private bool recovery, busy, error;
+    private bool busy, error;
 
     protected override void OnInitialized()
     {
@@ -161,10 +208,10 @@ else if (Item is { } change)
     {
         if (previous == Item) return;
         previous = Item;
+        check = null;
         if (Item == null) return;
         message = sshUser = "";
-        error = recovery = false;
-        since = DateTimeOffset.UtcNow;
+        error = false;
         peers.Clear();
         choice = new() { Source = Client.Address };
         if (Item.Step == SecurityStep.Firewall && Firewall != null)
@@ -199,7 +246,8 @@ else if (Item is { } change)
     private Task CancelAsync() { message = ""; return Cancelled.InvokeAsync(); }
     private Task StartAsync() => WorkAsync("Checking access and preparing rollback…", async () =>
     {
-        active = await Tests.StartAsync(Item!, Client, sshUser, since, choice.Ports.ToArray(), choice.Source, peers.ToArray(), lifetime.Token);
+        active = await Tests.StartAsync(Item!, Client, sshUser, check, choice.Ports.ToArray(), choice.Source, peers.ToArray(), lifetime.Token);
+        check = null;
         message = "Test running. Reconnect now to check access.";
     });
     private Task FinishAsync(SecurityTrial trial, bool keep) => WorkAsync(keep ? "Verifying access…" : "Restoring settings…", async () =>
@@ -236,6 +284,17 @@ else if (Item is { } change)
             using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
             while (await timer.WaitForNextTickAsync(token))
             {
+                if (!busy && check?.Expired == true)
+                {
+                    await InvokeAsync(() =>
+                    {
+                        if (busy || check?.Expired != true) return;
+                        var prior = error ? message : "";
+                        NewCheck();
+                        message = (prior + " Open a new SSH session and use the new command above.").Trim();
+                        StateHasChanged();
+                    });
+                }
                 if (busy || active == null && Tests.Active == null) continue;
                 active = Tests.Active;
                 if (active == null)

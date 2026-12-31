@@ -1,0 +1,23 @@
+[Unit]
+Description=LMS restricted local journal rotation
+
+[Service]
+User=root
+ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/lms-journal-rotation.py
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=lms-journal-rotation
+RuntimeMaxSec=16
+TimeoutStopSec=2
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictSUIDSGID=yes

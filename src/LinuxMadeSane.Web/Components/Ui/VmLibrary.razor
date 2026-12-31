@@ -1,0 +1,80 @@
+@* Copyright (c) 2026 LMS Developer. See LICENSE.md. *@
+@using LinuxMadeSane.Web.Services.Virtualisation
+
+<UiPanel>
+    <div class="library">
+        <div class="library-heading">
+            <h2>Images &amp; ISOs on this host</h2>
+            <span class="meta-text">@Images.Count @(Images.Count == 1 ? "file" : "files") · @Host.FreeGiB GiB free</span>
+        </div>
+        @if (Images.Count == 0)
+        {
+            <p class="meta-text">No local images yet. Verified downloads will appear here.</p>
+        }
+        else
+        {
+            <table class="data-table" aria-label="Local images and ISOs">
+                <thead><tr><th>Image</th><th>Type</th><th>File size</th><th>Cleanup</th><th>Actions</th></tr></thead>
+                <tbody>
+                    @foreach (var image in Images)
+                    {
+                        var saved = image.Download;
+                        <tr @key="image.Id">
+                            <td>
+                                <details>
+                                    <summary>@image.Name</summary>
+                                    <div class="meta-text">@image.FileName · @image.Architecture</div>
+                                    <div class="meta-text">@image.ChecksumLabel</div>
+                                </details>
+                                @if (saved?.Size is { } size)
+                                {
+                                    <div class="meta-text">@VmSizing.Summary(size)</div>
+                                }
+                            </td>
+                            <td>@(image.Kind switch { "iso" => "Installer ISO", "cloud" => "Cloud image", "appliance" => "Appliance", _ => "Disk image" })</td>
+                            <td>@FileSize(image.LocalBytes)</td>
+                            <td>
+                                @if (saved != null)
+                                {
+                                    @(saved.Expires <= DateTimeOffset.UtcNow ? "Pending safety check" : $"Due {saved.Expires:dd MMM yyyy}")
+                                }
+                                else { @(image.Downloaded ? "Earlier download · Protected" : "Manually added · Protected") }
+                            </td>
+                            <td>
+                                <div class="actions">
+                                    @if (image.Architecture == Host.Architecture && Host.Kvm && Host.Libvirt && image.LocalBytes != null)
+                                    {
+                                        <UiCommandButton Label="Create VM" Glyph="UiIconGlyph.Plus" Disabled="@Disabled"
+                                                         Title="@($"Create VM from {image.Name}")" OnClick="() => Create.InvokeAsync(image.Id)" />
+                                    }
+                                    @if (saved != null)
+                                    {
+                                        <UiCommandButton Label="Remove now" Glyph="UiIconGlyph.Delete" Disabled="@Disabled"
+                                                         Title="@($"Remove downloaded copy of {image.Name}")" OnClick="() => Remove.InvokeAsync(new(image.Id, saved.DownloadId))" />
+                                    }
+                                </div>
+                            </td>
+                        </tr>
+                    }
+                </tbody>
+            </table>
+            <p class="meta-text">Unused downloads expire after 30 days. LMS keeps attached images and VM disks.</p>
+        }
+    </div>
+</UiPanel>
+
+@code {
+    [Parameter, EditorRequired] public HostInventory Host { get; set; } = default!;
+    [Parameter, EditorRequired] public IReadOnlyList<ProvisionImage> Images { get; set; } = [];
+    [Parameter] public bool Disabled { get; set; }
+    [Parameter] public EventCallback<string> Create { get; set; }
+    [Parameter] public EventCallback<RemoveMediaRequest> Remove { get; set; }
+
+    private static string FileSize(long? bytes) => bytes switch
+    {
+        null => "Unavailable",
+        < 1048576 => "< 1 MiB",
+        < 1073741824 => $"{bytes / 1048576d:0.#} MiB",
+        _ => $"{bytes / 1073741824d:0.##} GiB"
+    };
+}

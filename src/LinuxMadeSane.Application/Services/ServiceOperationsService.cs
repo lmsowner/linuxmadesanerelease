@@ -9,7 +9,7 @@ using LinuxMadeSane.Core.Models.Services;
 
 namespace LinuxMadeSane.Application.Services;
 
-public sealed class ServiceOperationsService(ILinuxServiceModuleDataService serviceDataService) : IServiceOperationsService
+public sealed class ServiceOperationsService(ILinuxServiceModuleDataService serviceDataService, IHostAdministrationContext administration) : IServiceOperationsService
 {
     public Task<IReadOnlyList<LinuxServiceDefinition>> GetRemovedServicesAsync(CancellationToken cancellationToken = default) => serviceDataService.ListRemovedServicesAsync(cancellationToken);
 
@@ -30,8 +30,15 @@ public sealed class ServiceOperationsService(ILinuxServiceModuleDataService serv
         return service is null ? new ServiceEditor { Id = serviceId } : MapEditor(service);
     }
 
+    private async Task RequireAdministratorAsync(CancellationToken token)
+    {
+        if (await administration.GetAdministratorIdAsync(token) is null)
+            throw new UnauthorizedAccessException("Host administrator access is required to change services.");
+    }
+
     public async Task<Guid> SaveServiceAsync(ServiceEditor editor, CancellationToken cancellationToken = default)
     {
+        await RequireAdministratorAsync(cancellationToken);
         var id = editor.Id ?? Guid.NewGuid();
         var definition = new LinuxServiceDefinition(
             id,
@@ -57,14 +64,20 @@ public sealed class ServiceOperationsService(ILinuxServiceModuleDataService serv
         return id;
     }
 
-    public Task DeleteServiceAsync(Guid serviceId, CancellationToken cancellationToken = default) =>
-        serviceDataService.DeleteServiceAsync(serviceId, cancellationToken);
+    public async Task DeleteServiceAsync(Guid serviceId, CancellationToken cancellationToken = default)
+    {
+        await RequireAdministratorAsync(cancellationToken);
+        await serviceDataService.DeleteServiceAsync(serviceId, cancellationToken);
+    }
 
-    public Task<ServiceControlResult> ControlServiceAsync(
+    public async Task<ServiceControlResult> ControlServiceAsync(
         Guid serviceId,
         ServiceControlAction action,
-        CancellationToken cancellationToken = default) =>
-        serviceDataService.ControlServiceAsync(serviceId, action, cancellationToken);
+        CancellationToken cancellationToken = default)
+    {
+        await RequireAdministratorAsync(cancellationToken);
+        return await serviceDataService.ControlServiceAsync(serviceId, action, cancellationToken);
+    }
 
     public async Task<ServiceDetailsViewModel?> GetDetailsAsync(Guid serviceId, CancellationToken cancellationToken = default)
     {

@@ -5,6 +5,7 @@
 @using LinuxMadeSane.Application.Interfaces
 @using LinuxMadeSane.Core.Enums
 @using LinuxMadeSane.Web.Services
+@inject LinuxMadeSane.Core.Abstractions.IHostAdministrationContext HostAdmin
 @inject ISshAdminService SshAdminService
 @inject IJSRuntime JSRuntime
 
@@ -623,8 +624,17 @@
 
     private void SelectPlatform(string value) => clientPlatform = value;
 
+    private async Task<bool> RecheckAdministratorAsync()
+    {
+        if (CanAdminister && await HostAdmin.GetAdministratorIdAsync() is not null) return true;
+        statusTone = "error";
+        statusMessage = "Host administrator access is required. Reload this page to continue.";
+        return false;
+    }
+
     private async Task InstallPublicKeyAsync()
     {
+        if (!await RecheckAdministratorAsync()) return;
         isBusy = true;
         isInstallingKey = true;
         ClearStatus();
@@ -652,6 +662,7 @@
 
     private async Task VerifyKeyLoginAsync()
     {
+        if (!await RecheckAdministratorAsync()) return;
         if (!verificationStartedAtUtc.HasValue || string.IsNullOrWhiteSpace(installedFingerprint))
         {
             return;
@@ -695,6 +706,7 @@
 
     private async Task RemovePublicKeyAsync(SshAuthorizedKeyViewModel key)
     {
+        if (!await RecheckAdministratorAsync()) return;
         var confirmed = await JSRuntime.InvokeAsync<bool>(
             "confirm",
             $"Remove {key.Comment} ({key.FingerprintSha256}) from {SelectedUserName}? A device using that private key will immediately lose access.");
@@ -750,6 +762,7 @@
 
     private async Task ApplyHardeningAsync()
     {
+        if (!await RecheckAdministratorAsync()) return;
         if (!CanChangeSsh || isBusy) return;
         isBusy = true;
         ClearStatus();
@@ -776,6 +789,7 @@
 
     private async Task KeepTrialAsync()
     {
+        if (!await RecheckAdministratorAsync()) return;
         if (!CanAdminister || isBusy) return;
         if (ActiveTrial is null)
         {
@@ -802,6 +816,7 @@
 
     private async Task RevertTrialAsync()
     {
+        if (!await RecheckAdministratorAsync()) return;
         if (ActiveTrial is null)
         {
             return;
@@ -827,6 +842,7 @@
 
     private async Task BeginAuthenticatorAsync()
     {
+        if (!await RecheckAdministratorAsync()) return;
         isBusy = true;
         ClearStatus();
         try
@@ -846,6 +862,7 @@
 
     private async Task EnableAuthenticatorAsync()
     {
+        if (!await RecheckAdministratorAsync()) return;
         if (totpEnrollment is null || !keyLoginVerifiedAtUtc.HasValue)
         {
             return;
@@ -880,6 +897,7 @@
 
     private async Task DisableAuthenticatorAsync()
     {
+        if (!await RecheckAdministratorAsync()) return;
         isBusy = true;
         ClearStatus();
         try

@@ -23,4 +23,5 @@ public sealed record EdgeGatewayAuthCheckContext(
     Guid? WorkspaceResourceId = null,
     string? WorkspaceEmail = null,
     Guid? PairedMachineRoute = null,
-    string? BrowserRoute = null);
+    string? BrowserRoute = null,
+    string? GuestRoute = null);

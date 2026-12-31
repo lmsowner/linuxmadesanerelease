@@ -13,7 +13,7 @@ using LinuxMadeSane.Core.Models.RdpOptimizer;
 
 namespace LinuxMadeSane.Infrastructure.Services;
 
-public sealed class DnsCryptService(ILinuxCommandRunner runner, ISavedCredentialAccessContext access, IMemoryCache cache,
+public sealed class DnsCryptService(ILinuxCommandRunner runner, IHostAdministrationContext access, IMemoryCache cache,
     NotificationEvents? notices = null) : IDnsCryptService
 {
     // The access context belongs to the current circuit. The systemd service belongs to the host.
@@ -24,7 +24,7 @@ public sealed class DnsCryptService(ILinuxCommandRunner runner, ISavedCredential
 
     private async Task RequireAccessAsync()
     {
-        if (await access.GetAuthenticatedUserIdAsync() is null)
+        if (await access.GetAdministratorIdAsync() is null)
             throw new UnauthorizedAccessException("Administrator access is required for DNSCrypt.");
     }
 

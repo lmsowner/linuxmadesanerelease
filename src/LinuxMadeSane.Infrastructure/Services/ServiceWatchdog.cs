@@ -18,7 +18,8 @@ using Microsoft.Extensions.Logging;
 
 namespace LinuxMadeSane.Infrastructure.Services;
 
-public sealed class ServiceWatchdog(LinuxMadeSaneDbContext db) : IServiceWatchdog
+public sealed class ServiceWatchdog(LinuxMadeSaneDbContext db, IHostAdministrationContext? access = null,
+    ILinuxCommandRunner? commands = null) : IServiceWatchdog
 {
     internal const string Prefix = "service-watchdog:";
     private static string Key(string unit)
@@ -37,12 +38,52 @@ public sealed class ServiceWatchdog(LinuxMadeSaneDbContext db) : IServiceWatchdo
 
     public async Task SaveAsync(ServiceWatchdogPolicy policy, CancellationToken cancellationToken = default)
     {
+        if (access is null || await access.GetAdministratorIdAsync(cancellationToken) is null)
+            throw new UnauthorizedAccessException("Host administrator access is required to change watchdog policy.");
         var recipient = policy.EmailRecipient.Trim();
         if (recipient.Length > 0 && (!MailAddress.TryCreate(recipient, out var address) || address.Address != recipient))
             throw new ArgumentException("Enter one valid notification email address.");
         var status = await GetAsync(policy.UnitName, cancellationToken);
-        await StoreAsync(status with { Policy = policy with { EmailRecipient = recipient },
-            Attempts = 0, LastAttemptUtc = null, Message = policy.Enabled ? "Monitoring enabled; waiting for next check." : "Monitoring disabled." }, cancellationToken);
+        var saved = status with { Policy = policy with { EmailRecipient = recipient },
+            IncidentOpen = false, Attempts = 0, LastAttemptUtc = null,
+            Message = policy.Enabled ? "Monitoring enabled. Waiting for next check." : "Monitoring disabled." };
+        await StoreAsync(saved, cancellationToken);
+        if (!policy.Enabled || policy.UnitName != "caddy.service") return;
+
+        // Saving an enabled Caddy policy is an explicit request to bring it online.
+        // Later intentional stops and other services retain failure-only recovery.
+        var previous = JsonSerializer.Serialize(saved);
+        string message;
+        try
+        {
+            if (commands == null) throw new InvalidOperationException();
+            async Task<string> StateAsync()
+            {
+                var result = await commands.RunAsync(new("systemctl", ["is-active", "caddy.service"], false,
+                    TimeSpan.FromSeconds(10), "Check Caddy state"), false, cancellationToken);
+                return result.StandardOutput.Trim();
+            }
+            var state = await StateAsync();
+            if (state is "inactive" or "failed")
+            {
+                if (await access.GetAdministratorIdAsync(cancellationToken) is null ||
+                    JsonSerializer.Serialize(await GetAsync(policy.UnitName, cancellationToken)) != previous)
+                    throw new InvalidOperationException();
+                var start = await commands.RunAsync(new("systemctl", ["start", "caddy.service"], true,
+                    TimeSpan.FromMinutes(1), "Start Caddy when saving automatic recovery"), false, cancellationToken);
+                if (start.ExitCode != 0 || await StateAsync() != "active") throw new InvalidOperationException();
+                message = "Caddy started. Monitoring enabled.";
+            }
+            else if (state == "active") message = "Caddy is running. Monitoring enabled.";
+            else throw new InvalidOperationException();
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException)
+        {
+            const string failure = "Watchdog saved. Could not confirm that Caddy is running. Check the service status, configuration and logs.";
+            await TryUpdateAsync(saved with { Message = failure }, previous, cancellationToken);
+            throw new InvalidOperationException(failure, ex);
+        }
+        await TryUpdateAsync(saved with { Message = message }, previous, cancellationToken);
     }
 
     // Compare the complete previous record so background progress cannot overwrite a user's

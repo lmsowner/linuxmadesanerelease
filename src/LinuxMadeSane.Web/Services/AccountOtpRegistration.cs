@@ -5,6 +5,7 @@ using LinuxMadeSane.Application.Services;
 using LinuxMadeSane.Core.Abstractions;
 using LinuxMadeSane.Core.Models;
 using LinuxMadeSane.Infrastructure.Persistence;
+using LinuxMadeSane.Core.Security;
 
 namespace LinuxMadeSane.Web.Services;
 
@@ -22,6 +23,7 @@ public sealed class AccountOtpRegistration(IServiceScopeFactory scopes)
 
     internal async Task<PendingReset> BeginResetAsync(Guid userId)
     {
+        PortalOperationGuard.Demand(PortalOperation.AccountChange);
         await using var scope = scopes.CreateAsyncScope();
         var user = await scope.ServiceProvider.GetRequiredService<ISecurityUserStore>().GetAsync(userId);
         return new(user ?? throw new InvalidOperationException("This LMS account no longer exists."));
@@ -29,6 +31,7 @@ public sealed class AccountOtpRegistration(IServiceScopeFactory scopes)
 
     internal async Task<EmailDeliveryResult> ConfirmResetAsync(PendingReset pending, string code, string loginUrl)
     {
+        PortalOperationGuard.Demand(PortalOperation.AccountChange);
         if (pending.Expires <= DateTimeOffset.UtcNow)
             throw new InvalidOperationException("This QR code expired. Close this dialog and select Reset OTP again.");
         VerifyCode(pending.Secret, code);
@@ -55,6 +58,7 @@ public sealed class AccountOtpRegistration(IServiceScopeFactory scopes)
 
     internal async Task VerifyCreatedAccountAsync(Guid userId, string code)
     {
+        PortalOperationGuard.Demand(PortalOperation.AccountChange);
         await using var scope = scopes.CreateAsyncScope();
         var services = scope.ServiceProvider;
         var user = await services.GetRequiredService<ISecurityUserStore>().GetAsync(userId);

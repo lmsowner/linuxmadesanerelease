@@ -1,0 +1,69 @@
+@* Copyright (c) 2026 LMS Developer. All rights reserved.
+   Applicable licence and release scope: see LICENSE.md for details. *@
+@using LinuxMadeSane.Web.Services
+@using static LinuxMadeSane.Web.Services.RemoteLmsTunnelAccessService.ReviewStatus
+@inject RemoteLmsTunnelAccessService Access
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Portal browser approvals · Linux Made Sane</title>
+    <link rel="stylesheet" href="/styles/theme.css" />
+    <link rel="stylesheet" href="/styles/ui.css" />
+    <link rel="stylesheet" href="/app.css" />
+</head>
+<body>
+<main class="page-stack" style="max-width:55rem;margin:2rem auto;padding:1rem">
+    <h1>Portal browser approvals</h1>
+    <p><a href="/">Return to LMS</a> · <a href="@PortalBrowserReview.Page">Refresh requests</a></p>
+    @if (!Access.IsReviewer(Reviewer))
+    {
+        <p>This account cannot review requests. Your local LMS user ID is <code>@Reviewer</code>.</p>
+        <p>On the host, configure the approved user IDs in <code>RemoteAccess:PortalBrowserApproverUserIds</code>
+            and select <code>RequireLocalApproval</code> for <code>RemoteAccess:PortalBrowserMode</code>.
+            Verify direct access before enabling this mode.</p>
+    }
+    else
+    {
+        <p class="callout warning">Approval still grants broad administration of this host. LMS blocks host commands,
+            managed file access, storage execution and changes to LMS accounts and trusted networks. Verify the request
+            with the operator by an independent channel. Portal supplies the email and account details.</p>
+        var reviews = Access.PendingReviews(Reviewer);
+        @if (reviews.Length == 0) { <p>No requests or active approvals. Open this host from Portal and refresh this page.</p> }
+        @foreach (var review in reviews)
+        {
+            <section class="surface-card">
+                <h2>@review.Request.UserEmail · @review.Status</h2>
+                <dl>
+                    <dt>Portal</dt><dd>@review.Origin</dd>
+                    <dt>Organisation</dt><dd>@review.Request.OrganisationId</dd>
+                    <dt>Portal account</dt><dd>@review.Request.SubjectId</dd>
+                    <dt>Registered host</dt><dd>@review.Request.InstanceId</dd>
+                    <dt>Request</dt><dd>@review.Request.SessionId</dd>
+                    <dt>Access ends by</dt><dd>@review.SessionLimit.ToString("u")</dd>
+                </dl>
+                @if (review.Status != Active)
+                {
+                    <p>After approval, the operator must retry the same Portal request by @review.Deadline.ToString("u").</p>
+                }
+                <form method="post" action="@PortalBrowserReview.Page" class="toolbar">
+                    <AntiforgeryToken />
+                    <input type="hidden" name="review" value="@review.Id" />
+                    @if (review.Status == Requested)
+                    {
+                        <button type="submit" name="decision" value="allow">Allow one session</button>
+                    }
+                    <button type="submit" name="decision" value="deny">@(review.Status == Active ? "End session" : "Deny request")</button>
+                </form>
+            </section>
+        }
+    }
+</main>
+</body>
+</html>
+
+@code {
+    [Parameter] public Guid Reviewer { get; set; }
+}

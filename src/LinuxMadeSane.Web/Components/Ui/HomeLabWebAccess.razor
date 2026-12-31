@@ -1,0 +1,166 @@
+@* Copyright (c) 2026 LMS Developer. See LICENSE.md. *@
+@using LinuxMadeSane.Application.Contracts.HomeLab
+@using LinuxMadeSane.Application.Interfaces
+@using LinuxMadeSane.Core.Abstractions
+@using LinuxMadeSane.Core.Models.Caddy
+@using LinuxMadeSane.Core.Models.HomeLab
+@using LinuxMadeSane.Web.Services
+@using System.Net
+@inject IHostAdministrationContext Administration
+@inject ILinuxCommandRunner Runner
+@inject IHomeLabService HomeLab
+@inject IJSRuntime JS
+
+<div class="web-access">
+    <div class="heading">
+        <strong>Listen on TCP port @Listener.Port</strong>
+        <UiCommandButton Label="Refresh" Glyph="UiIconGlyph.Refresh" Variant="UiButtonVariant.Ghost"
+                         Disabled="@(Busy || working || Dirty)" OnClick="RefreshAsync" />
+    </div>
+    @if (state != null)
+    {
+        @if (all && !individual)
+        {
+            <span>All interfaces, including new networks. Individual choices replace this setting.</span>
+            @if (allowed)
+            {
+                <UiCommandButton Label="Choose individual addresses" HideIcon="true" Disabled="@(Busy || working)" OnClick="BeginIndividual" />
+            }
+        }
+        @foreach (var ip in primary) { @Row(ip) }
+        @if (other.Count > 0)
+        {
+            <details>
+                <summary>Other addresses (@other.Count)</summary>
+                @foreach (var ip in other) { @Row(ip) }
+            </details>
+        }
+        <div class="meta-text">Caddy checked at @state.Checked.ToString("HH:mm:ss") UTC. Status shows what’s running now.</div>
+        @if (selected.Contains(Loopback) || all && !individual)
+        {
+            <div class="heading">
+                <span>Forward to <code>@Loopback:@Listener.Port</code></span>
+                <UiCommandButton Label="Copy target" Glyph="UiIconGlyph.Copy" Variant="UiButtonVariant.Ghost" OnClick="CopyAsync" />
+            </div>
+            <div class="meta-text">Use this target for Edge Gateway or an SSH tunnel ending on this server. Direct network links bypass Edge Gateway sign-in.</div>
+        }
+        @if (Dirty)
+        {
+            @if (selected.Count == 0)
+            {
+                <span role="status">Select at least one address. Choose only 127.0.0.1 to stop direct network access.</span>
+            }
+            else if (selected.All(ip => IPAddress.IsLoopback(IPAddress.Parse(ip))))
+            {
+                <span>Only this server can connect directly. Existing LAN and VPN links will stop working.</span>
+            }
+            @if (all) { <span>Saving replaces “All interfaces” with just the checked addresses.</span> }
+            @foreach (var ip in selected.Except(saved))
+            {
+                <span class="meta-text">@state.Guidance(ip)</span>
+            }
+            @if (selected.Any(ip => !IPAddress.IsLoopback(IPAddress.Parse(ip))))
+            {
+                <span class="meta-text">Direct HTTP access does not require Edge Gateway sign-in. Firewall rules stay the same.</span>
+            }
+            <div class="actions">
+                <UiCommandButton Label="Save addresses" Glyph="UiIconGlyph.Save" Disabled="@(Busy || working || selected.Count == 0)" OnClick="SaveAsync" />
+                <UiCommandButton Label="Cancel" HideIcon="true" Disabled="@working" OnClick="Reset" />
+            </div>
+        }
+        @if (message.Length > 0) { <span role="status">@message</span> }
+    }
+</div>
+
+@code {
+    [Parameter, EditorRequired] public HomeLabAppInstallation App { get; set; } = default!;
+    [Parameter] public bool ViaGateway { get; set; }
+    [Parameter] public bool Busy { get; set; }
+    [Parameter] public EventCallback<HomeLabWebListener> Saved { get; set; }
+    private HomeLabWebListener Listener => App.WebListener!;
+    private const string Loopback = "127.0.0.1";
+    private CaddyListeners? state;
+    private IReadOnlyList<string> saved = [];
+    private readonly HashSet<string> selected = [];
+    private readonly List<string> primary = [], other = [];
+    private bool working, allowed, all, individual;
+    private string message = "";
+    private bool Dirty => individual || !all && !selected.SetEquals(saved);
+
+    protected override Task OnInitializedAsync() => RefreshAsync();
+    private async Task RefreshAsync()
+    {
+        working = true;
+        try
+        {
+            var admin = await Administration.GetAdministratorIdAsync() != null;
+            allowed = admin && !App.IsExternallyManaged && App.AppId != HomeLabProxySettings.AppId && Listener.Revision.HasValue;
+            state = await CaddyListeners.ReadAsync(Runner, admin);
+            saved = CaddyBindAddressFormatter.NormalizeMany(Listener.Address);
+            all = saved.Any(CaddyListeners.Any);
+            Reset();
+            primary.Clear();
+            other.Clear();
+            foreach (var ip in saved.Where(ip => !CaddyListeners.Any(ip)).Concat(state.Interfaces.Select(i => i.Address)).Distinct())
+            {
+                var nic = state.Interfaces.FirstOrDefault(i => i.Address == ip);
+                var common = saved.Contains(ip) || ip == Loopback || nic != null &&
+                    !ip.Contains(':') && !nic.InterfaceName.StartsWith("br-") && !nic.InterfaceName.StartsWith("docker") &&
+                    !nic.InterfaceName.StartsWith("veth");
+                (common ? primary : other).Add(ip);
+            }
+        }
+        finally { working = false; }
+    }
+
+    private RenderFragment Row(string ip) => @<div class="address">
+        @{
+            var endpoint = CaddyBindAddressFormatter.FormatEndpointLabel(ip, Listener.Port);
+            var enabled = all || saved.Contains(ip);
+            var status = enabled ? state!.Status(all ? saved[0] : ip, Listener.Port) : "Not configured";
+            var link = !ViaGateway && status == "Listening" && !IPAddress.IsLoopback(IPAddress.Parse(ip))
+                ? HomeLabBrowserUrl.Resolve("http://" + endpoint, App.BrowserEntry) : null;
+        }
+        <UiCheckboxField Compact="true" Label="@(ip == Loopback ? "Loopback" : state!.Network(ip))"
+                         InputAriaLabel="@($"Listen on {ip}")" Value="@((all && !individual) || selected.Contains(ip))"
+                         Disabled="@(!allowed || working || Busy || all && !individual)" ValueChanged="value => Change(ip, value)" />
+        @if (link != null) { <a href="@link" target="_blank" rel="noopener noreferrer">@link</a> }
+        else { <span>@endpoint</span> }
+        <span class="meta-text">@status</span>
+    </div>;
+
+    private void Reset()
+    {
+        selected.Clear();
+        if (!all) selected.UnionWith(saved);
+        individual = false;
+        message = "";
+    }
+
+    private void BeginIndividual() { individual = true; message = ""; }
+    private void Change(string ip, bool value)
+    {
+        if (working || Busy || !allowed || all && !individual) return;
+        if (value) selected.Add(ip); else selected.Remove(ip);
+        message = "";
+    }
+    private async Task CopyAsync()
+    {
+        message = await JS.InvokeAsync<bool>("lmsClipboard.writeText", $"{Loopback}:{Listener.Port}")
+            ? "Forwarding target copied." : "Select the target to copy it manually.";
+    }
+
+    private async Task SaveAsync()
+    {
+        if (!Dirty || Busy || working || !allowed || selected.Count == 0 || App.CaddyRouteId is not Guid id) return;
+        working = true;
+        try
+        {
+            var updated = await HomeLab.SetWebListenersAsync(App.Id, id, Listener,
+                saved.Where(selected.Contains).Concat(selected.Except(saved)).ToArray());
+            await Saved.InvokeAsync(updated);
+        }
+        catch (Exception e) { message = e.Message; }
+        finally { working = false; }
+    }
+}

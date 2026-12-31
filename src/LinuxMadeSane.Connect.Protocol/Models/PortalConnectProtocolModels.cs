@@ -201,7 +201,15 @@ public sealed record PortalAiEngineRelayResponse(
     string Summary);
 
 // Browser session controls travel only over the authenticated instance connector.
-public sealed record PortalBrowserSessionRequest(Guid SessionId, string UserEmail, DateTimeOffset ExpiresAtUtc);
+public sealed record PortalBrowserSessionRequest(Guid SessionId, string UserEmail, DateTimeOffset ExpiresAtUtc)
+{
+    public Guid SubjectId { get; init; }
+    public Guid OrganisationId { get; init; }
+    public Guid InstanceId { get; init; }
+    public string? Purpose { get; init; }
+    public const string InteractivePurpose = "interactive-management";
+    public const string ApprovalRequired = """{"localApprovalRequired":true}""";
+}
 public sealed record PortalBrowserSessionResponse(string UpstreamCookie);
 public sealed record PortalBrowserTunnelRequest(Guid SessionId, string Ticket);
 public sealed record PortalBrowserSessionClose(Guid SessionId);

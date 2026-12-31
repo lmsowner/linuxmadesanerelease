@@ -6,6 +6,7 @@ using LinuxMadeSane.Core.Abstractions;
 using LinuxMadeSane.Core.Models;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using LinuxMadeSane.Core.Security;
 
 namespace LinuxMadeSane.Infrastructure.Services;
 
@@ -31,6 +32,7 @@ public sealed class TerminalAiCommandDaemon(
         IProgress<CommandExecutionUpdate>? progress = null,
         CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.TerminalCommand);
         ArgumentNullException.ThrowIfNull(request);
         cancellationToken.ThrowIfCancellationRequested();
 

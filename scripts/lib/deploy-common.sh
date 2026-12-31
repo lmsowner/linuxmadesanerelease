@@ -559,7 +559,9 @@ lms_prepare_local_ssh_runner() {
   lms_configure_local_runner_ssh_pam "$runner_user"
 
   if lms_is_truthy "$enable_local_sudo"; then
-    lms_write_local_sudoers "$service_user" "$runner_user"
+    lms_write_local_sudoers "$service_user" "$runner_user" || return 1
+  elif [[ -e /etc/sudoers.d/linux-made-sane ]]; then
+    lms_log "Warning: --no-local-sudo leaves existing sudo policy /etc/sudoers.d/linux-made-sane in place. Earlier grants may remain active. Review with sudo -l and retain a recovery login." >&2
   fi
 
   lms_log "Prepared localhost SSH runner $runner_user with key-only authentication"
@@ -586,6 +588,13 @@ lms_configure_local_runner_ssh_pam() {
   sshd_binary="$(command -v sshd || true)"
   if [[ -z "$sshd_binary" ]]; then
     lms_log "Skipping local runner PAM optimization because sshd is unavailable"
+    return
+  fi
+
+  # Older OpenSSH releases lack the optional per-account PAM selector.
+  # Do not write a directive that would invalidate the operator's SSH config.
+  if ! "$sshd_binary" -T | grep -i '^pamservicename ' >/dev/null; then
+    lms_log "OpenSSH lacks PAMServiceName; retaining default PAM sessions for the local runner"
     return
   fi
 
@@ -622,7 +631,7 @@ EOF
   lms_log "Configured fast PAM sessions for local SSH runner $runner_user"
 }
 
-lms_write_local_sudoers() {
+lms_write_local_sudoers() (
   local service_user="$1"
   local runner_user="$2"
   local sudoers_file="/etc/sudoers.d/linux-made-sane"
@@ -632,16 +641,25 @@ lms_write_local_sudoers() {
     return
   }
 
-  cat > "$sudoers_file" <<SUDOERS
+  local candidate user
+  for user in "$service_user" "$runner_user"; do
+    if [[ ! "$user" =~ ^[a-z_][a-z0-9_-]*[$]?$ ]]; then
+      lms_log "Invalid username for local sudo policy" >&2
+      exit 1
+    fi
+  done
+  # A dotted temporary name is ignored by sudo's includedir scan.
+  candidate="$(mktemp "$sudoers_file.XXXXXXXX")" || exit 1
+  trap 'rm -f -- "$candidate"' EXIT
+  cat > "$candidate" <<SUDOERS || exit 1
 $service_user ALL=(ALL) NOPASSWD:ALL
 $runner_user ALL=(ALL) NOPASSWD:ALL
 SUDOERS
-  chmod 440 "$sudoers_file"
-
-  if command -v visudo >/dev/null 2>&1; then
-    visudo -cf "$sudoers_file" >/dev/null
-  fi
-}
+  chown root:root "$candidate" || exit 1
+  chmod 0440 "$candidate" || exit 1
+  visudo -cf "$candidate" >/dev/null || exit 1
+  mv -fT -- "$candidate" "$sudoers_file"
+)
 
 lms_detect_installer_identity() {
   local username="${SUDO_USER:-${USER:-}}"
@@ -1059,246 +1077,17 @@ lms_try_start_desktop_helper_for_installer_user() {
 }
 
 lms_write_update_helper() {
-  local service_user="$1"
-  local base_url="${2:-https://www.linuxmadesane.com}"
-  local helper_path="${3:-/usr/local/sbin/linux-made-sane-update}"
-  local install_root="${4:-/opt/linuxmadesane/ce}"
-  local data_root="${5:-/var/lib/linuxmadesane/ce}"
-  local config_root="${6:-/etc/linuxmadesane/ce}"
-  local service_group="${7:-linuxmadesane}"
-  local service_unit="${8:-linux-made-sane.service}"
-  local service_port="${9:-5080}"
-  local database_connection_string="${10:-Data Source=${data_root}/linuxmadesane.db}"
-  local data_protection_key_directory="${11:-${data_root}/protection-keys}"
-
-  if [[ "${LMS_DEST_ROOT:-}" != "" ]]; then
-    lms_log "Skipping update helper while staging under LMS_DEST_ROOT"
-    return
-  fi
-
-  if [[ "$(id -u)" -ne 0 ]]; then
-    lms_log "Skipping update helper because the installer is not running as root"
-    return
-  fi
-
-  local helper_dir
-  helper_dir="$(dirname "$helper_path")"
-  mkdir -p "$helper_dir"
-
-  cat > "$helper_path" <<HELPER
-#!/usr/bin/env bash
-set -euo pipefail
-
-INSTALL_URL="\${LMS_INSTALL_URL:-$base_url/install.sh}"
-SOURCE="\${LMS_SOURCE:-lms-auto-update}"
-PRESERVES_LMS_STATE_PATHS=true
-SUPPORTS_RELEASE_CHANNELS=true
-CHANNEL="\${LMS_CHANNEL:-${LMS_CHANNEL:-stable}}"
-TARGET_VERSION="\${LMS_VERSION:-}"
-INSTALL_ROOT="\${LMS_INSTALL_ROOT:-$install_root}"
-DATA_ROOT="\${LMS_DATA_ROOT:-$data_root}"
-CONFIG_ROOT="\${LMS_CONFIG_ROOT:-$config_root}"
-DATABASE_CONNECTION_STRING="\${LMS_DATABASE_CONNECTION_STRING:-$database_connection_string}"
-DATA_PROTECTION_KEY_DIRECTORY="\${LMS_DATA_PROTECTION_KEY_DIRECTORY:-$data_protection_key_directory}"
-SERVICE_USER="\${LMS_SERVICE_USER:-$service_user}"
-SERVICE_GROUP="\${LMS_SERVICE_GROUP:-$service_group}"
-SERVICE_UNIT="\${LMS_SERVICE_UNIT:-$service_unit}"
-SERVICE_PORT="\${LMS_SERVICE_PORT:-$service_port}"
-CURRENT_DIR="\${LMS_CURRENT_DIR:-\$INSTALL_ROOT/current}"
-EXPECT_SERVICE_ACTIVE=true
-
-if ! command -v curl >/dev/null 2>&1; then
-  echo "curl is required" >&2
-  exit 127
-fi
-
-BACKGROUND=false
-INSTALL_ARGS=()
-while [[ "\$#" -gt 0 ]]; do
-  argument="\$1"; shift
-  case "\$argument" in
-    --channel) CHANNEL="\$1"; shift ;;
-    --version) TARGET_VERSION="\$1"; shift ;;
-    --background|--detached|--no-wait)
-      BACKGROUND=true
-      ;;
-    --no-start|--uninstall|--purge)
-      EXPECT_SERVICE_ACTIVE=false
-      INSTALL_ARGS+=("\$argument")
-      ;;
-    --start)
-      EXPECT_SERVICE_ACTIVE=true
-      INSTALL_ARGS+=("\$argument")
-      ;;
-    *)
-      INSTALL_ARGS+=("\$argument")
-      ;;
-  esac
-done
-
-case "\$CHANNEL" in stable|development) ;; *) echo "Invalid release channel" >&2; exit 1 ;; esac
-INSTALL_URL="\${INSTALL_URL%%\?*}?channel=\$CHANNEL"
-if [[ -n "\$TARGET_VERSION" ]]; then
-  [[ "\$TARGET_VERSION" =~ ^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]{2}\.[0-9]{2}$ ]] || exit 1
-  INSTALL_URL="\$INSTALL_URL&version=\$TARGET_VERSION"
-fi
-
-if [[ -z "\${LMS_UPDATE_DETACHED:-}" ]] && command -v systemd-run >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
-  UNIT_NAME="linux-made-sane-self-update-\$(date -u +%Y%m%d%H%M%S)"
-  SYSTEMD_RUN_ARGS=(
-    --unit="\$UNIT_NAME"
-    --collect
-    --property=Type=exec
-  )
-  if [[ "\$BACKGROUND" != "true" ]]; then
-    SYSTEMD_RUN_ARGS+=(--wait)
-  fi
-
-  exec systemd-run "\${SYSTEMD_RUN_ARGS[@]}" \
-    env \
-      LMS_UPDATE_DETACHED=1 \
-      LMS_INSTALL_URL="\$INSTALL_URL" \
-      LMS_CHANNEL="\$CHANNEL" \
-      LMS_VERSION="\$TARGET_VERSION" \
-      LMS_SOURCE="\$SOURCE" \
-      LMS_BASE_URL="$base_url" \
-      LMS_INSTALL_ROOT="\$INSTALL_ROOT" \
-      LMS_DATA_ROOT="\$DATA_ROOT" \
-      LMS_CONFIG_ROOT="\$CONFIG_ROOT" \
-      LMS_DATABASE_CONNECTION_STRING="\$DATABASE_CONNECTION_STRING" \
-      LMS_DATA_PROTECTION_KEY_DIRECTORY="\$DATA_PROTECTION_KEY_DIRECTORY" \
-      LMS_SERVICE_USER="\$SERVICE_USER" \
-      LMS_SERVICE_GROUP="\$SERVICE_GROUP" \
-      LMS_SERVICE_UNIT="\$SERVICE_UNIT" \
-      LMS_SERVICE_PORT="\$SERVICE_PORT" \
-      "\$0" "\${INSTALL_ARGS[@]}"
-fi
-
-PREVIOUS_CURRENT_TARGET=""
-SERVICE_WAS_ACTIVE=false
-if [[ -e "\$CURRENT_DIR" || -L "\$CURRENT_DIR" ]]; then
-  PREVIOUS_CURRENT_TARGET="\$(readlink -f "\$CURRENT_DIR" 2>/dev/null || true)"
-fi
-
-if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]] && systemctl is-active --quiet "\$SERVICE_UNIT"; then
-  SERVICE_WAS_ACTIVE=true
-fi
-
-HOME_LAB_DATA_PATH="\$DATA_ROOT/home-lab"
-HOME_LAB_HOLD_PATH="\$(dirname "\$DATA_ROOT")/.lms-home-lab-preserve-\$(basename "\$DATA_ROOT")-\$\$"
-HOME_LAB_DATA_PRESERVED=false
-
-preserve_home_lab_data() {
-  if [[ -d "\$HOME_LAB_DATA_PATH" ]]; then
-    [[ ! -e "\$HOME_LAB_HOLD_PATH" ]] || return 1
-    mv "\$HOME_LAB_DATA_PATH" "\$HOME_LAB_HOLD_PATH"
-    HOME_LAB_DATA_PRESERVED=true
-  fi
-}
-
-restore_home_lab_data() {
-  [[ "\$HOME_LAB_DATA_PRESERVED" == "true" ]] || return 0
-  if [[ -d "\$HOME_LAB_DATA_PATH" ]]; then
-    rmdir "\$HOME_LAB_DATA_PATH" || {
-      echo "Cannot restore Home Lab data because \$HOME_LAB_DATA_PATH is not empty." >&2
-      return 1
-    }
-  fi
-  mv "\$HOME_LAB_HOLD_PATH" "\$HOME_LAB_DATA_PATH"
-  HOME_LAB_DATA_PRESERVED=false
-}
-
-rollback_self_update() {
-  local reason="\$1"
-  echo "Linux Made Sane self-update failed: \$reason" >&2
-  if [[ -n "\$PREVIOUS_CURRENT_TARGET" && -d "\$PREVIOUS_CURRENT_TARGET" ]]; then
-    echo "Rolling back to \$PREVIOUS_CURRENT_TARGET" >&2
-    ln -sfn "\$PREVIOUS_CURRENT_TARGET" "\$CURRENT_DIR" || true
-  fi
-
-  if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]] && { [[ "\$SERVICE_WAS_ACTIVE" == "true" ]] || [[ -n "\$PREVIOUS_CURRENT_TARGET" ]]; }; then
-    systemctl daemon-reload >/dev/null 2>&1 || true
-    systemctl restart "\$SERVICE_UNIT" >/dev/null 2>&1 || true
-  fi
-}
-
-verify_self_update_active() {
-  command -v systemctl >/dev/null 2>&1 || return 0
-  [[ -d /run/systemd/system ]] || return 0
-  for _ in \$(seq 1 30); do
-    if systemctl is-active --quiet "\$SERVICE_UNIT"; then
-      return 0
-    fi
-
-    sleep 1
-  done
-
-  systemctl --no-pager --full status "\$SERVICE_UNIT" >&2 || true
-  return 1
-}
-
-perform_self_update() {
-  if ! preserve_home_lab_data; then
-    rollback_self_update "Home Lab data could not be protected before install"
-    return 1
-  fi
-
-  if ! curl -fsSL "\$INSTALL_URL" | env \
-  LMS_INSTALL_SECOND_STAGE=1 \
-  LMS_CHANNEL="\$CHANNEL" \
-  LMS_VERSION="\$TARGET_VERSION" \
-  LMS_SOURCE="\$SOURCE" \
-  LMS_BASE_URL="$base_url" \
-  LMS_INSTALL_ROOT="\$INSTALL_ROOT" \
-  LMS_DATA_ROOT="\$DATA_ROOT" \
-  LMS_CONFIG_ROOT="\$CONFIG_ROOT" \
-  LMS_DATABASE_CONNECTION_STRING="\$DATABASE_CONNECTION_STRING" \
-  LMS_DATA_PROTECTION_KEY_DIRECTORY="\$DATA_PROTECTION_KEY_DIRECTORY" \
-  LMS_SERVICE_USER="\$SERVICE_USER" \
-  LMS_SERVICE_GROUP="\$SERVICE_GROUP" \
-  LMS_SERVICE_UNIT="\$SERVICE_UNIT" \
-  LMS_SERVICE_PORT="\$SERVICE_PORT" \
-    bash -s -- --install "\${INSTALL_ARGS[@]}"; then
-    restore_home_lab_data || true
-    rollback_self_update "installer returned a non-zero exit code"
-    return 1
-  fi
-
-  if ! restore_home_lab_data; then
-    rollback_self_update "Home Lab data could not be restored after install"
-    return 1
-  fi
-
-  if [[ "\$EXPECT_SERVICE_ACTIVE" == "true" ]] && ! verify_self_update_active; then
-    rollback_self_update "service did not become active after install"
-    return 1
-  fi
-}
-
-# The installer replaces this helper while it runs. Bash parses a function body
-# before executing it, so the restore path remains in memory after replacement.
-perform_self_update
-HELPER
-  chmod 755 "$helper_path"
-  chown root:root "$helper_path" 2>/dev/null || true
-
-  command -v sudo >/dev/null 2>&1 || {
-    lms_log "sudo is not installed; skipping update helper sudo policy"
-    return
-  }
-
-  local sudoers_file="/etc/sudoers.d/linux-made-sane-update"
-  cat > "$sudoers_file" <<SUDOERS
-$service_user ALL=(root) NOPASSWD: $helper_path
-$service_user ALL=(root) NOPASSWD: $helper_path *
-SUDOERS
-  chmod 440 "$sudoers_file"
-
-  if command -v visudo >/dev/null 2>&1; then
-    visudo -cf "$sudoers_file" >/dev/null
-  fi
-
-  lms_log "Prepared LMS update helper $helper_path"
+  local service_user="$1" destination=/usr/local/sbin/lms-ce-update candidate
+  [[ -z "${LMS_DEST_ROOT:-}" && "$EUID" == 0 ]] || return 0
+  [[ "$service_user" =~ ^[a-z_][a-z0-9_-]*$ ]] || lms_die "Invalid service account"
+  install -o root -g root -m 0755 "$(lms_repo_root)/scripts/lms-ce-update" "$destination"
+  command -v visudo >/dev/null 2>&1 || return 0
+  candidate="$(mktemp /etc/sudoers.d/.lms-update.XXXXXXXX)"
+  printf '%s ALL=(root) NOPASSWD: /usr/local/sbin/lms-ce-update stable *, /usr/local/sbin/lms-ce-update preview *\n' \
+    "$service_user" >"$candidate"
+  chmod 0440 "$candidate"
+  visudo -cf "$candidate" >/dev/null || { rm -f "$candidate"; return 1; }
+  mv -fT "$candidate" /etc/sudoers.d/linux-made-sane-update
 }
 
 lms_print_access_urls() {
@@ -1513,7 +1302,7 @@ lms_extract_version_date() {
     return
   fi
 
-  lms_die "version must match vyyyy.MM.dd.HH.mm, got: $version"
+  lms_die "expected CE SemVer or legacy timestamp, got: $version"
 }
 
 lms_extract_version_revision() {
@@ -1528,7 +1317,7 @@ lms_extract_version_revision() {
     return
   fi
 
-  lms_die "version must match vyyyy.MM.dd.HH.mm, got: $version"
+  lms_die "expected CE SemVer or legacy timestamp, got: $version"
 }
 
 lms_resolve_next_version_revision() {
@@ -1571,9 +1360,10 @@ lms_resolve_next_version_revision() {
 
 lms_validate_version() {
   local version="$1"
-  [[ "$version" =~ ^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]{2}\.[0-9]{2}$ ||
+  local semver='^(0|[1-9][0-9]{0,8})(\.(0|[1-9][0-9]{0,8})){2}(-(dev|preview|rc)\.(0|[1-9][0-9]{0,8}))?$'
+  [[ "$version" =~ $semver || "$version" =~ ^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]{2}\.[0-9]{2}$ ||
      "$version" =~ ^[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]+$ ]] ||
-    lms_die "version must match vyyyy.MM.dd.HH.mm, got: $version"
+    lms_die "expected CE SemVer or legacy timestamp, got: $version"
 }
 
 lms_find_latest_artifact() {
@@ -1597,7 +1387,7 @@ lms_unpack_artifact() {
   case "$artifact_path" in
     *.tar.gz|*.tgz)
       mkdir -p "$scratch_dir"
-      tar -xzf "$artifact_path" -C "$scratch_dir"
+      python3 -I "$(lms_repo_root)/scripts/lms-ce-update" extract "$artifact_path" "$scratch_dir" || return 1
       local extracted_entries=("$scratch_dir"/*)
       [[ ${#extracted_entries[@]} -eq 1 ]] || lms_die "expected one top-level entry in $artifact_path"
       printf '%s\n' "${extracted_entries[0]}"
@@ -1644,23 +1434,22 @@ lms_render_desktop_helper_file() {
     "$template_path" > "$destination_path"
 }
 
-lms_read_env_value() {
+lms_read_env_value() (
+  # Match configuration naming without changing the installer's other comparisons.
+  shopt -s nocasematch
   local env_file="$1"
   local key="$2"
-  local line
-
+  local line found=false value=""
   [[ -f "$env_file" ]] || return 1
   while IFS= read -r line || [[ -n "$line" ]]; do
-    case "$line" in
-      "$key="*)
-        printf '%s' "${line#*=}"
-        return 0
-        ;;
-    esac
+    if [[ "$line" =~ ^[[:space:]]*$key[[:space:]]*=(.*)$ ]]; then
+      value="${BASH_REMATCH[1]}"
+      found=true
+    fi
   done < "$env_file"
-
-  return 1
-}
+  [[ "$found" == true ]] || return 1
+  printf '%s' "$value"
+)
 
 lms_write_env_file() {
   local destination_path="$1"

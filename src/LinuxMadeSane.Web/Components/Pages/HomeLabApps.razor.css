@@ -432,7 +432,7 @@
 .home-lab-app-list-header,
 .home-lab-app-row {
     display: grid;
-    grid-template-columns: minmax(16rem, 1.6fr) minmax(14rem, 1fr) 7rem minmax(20rem, auto);
+    grid-template-columns: minmax(12rem, 1.6fr) minmax(11rem, 1fr) 6rem max-content;
     align-items: center;
     gap: .75rem;
     padding: .65rem .8rem;
@@ -569,13 +569,41 @@
     align-items: center;
     display: flex;
     flex-wrap: nowrap;
-    gap: .45rem;
+    gap: .3rem;
     justify-content: flex-end;
+    min-width: 0;
+    max-width: 100%;
+    white-space: nowrap;
 }
 
-.home-lab-action-select {
-    min-height: 2rem;
-    width: 7.6rem;
+.home-lab-row-actions ::deep .ui-command-button,
+.home-lab-row-actions .home-lab-action-select {
+    flex: 0 0 auto;
+    min-height: 1.85rem;
+    height: 1.85rem;
+    padding-block: .18rem;
+    font-size: var(--lms-detail-size, .72rem);
+    white-space: nowrap;
+    overflow-wrap: normal;
+    word-break: normal;
+}
+
+.home-lab-row-actions ::deep .ui-command-button {
+    gap: .25rem;
+    padding-inline: .38rem;
+    min-width: max-content;
+}
+
+.home-lab-row-actions ::deep .ui-button-label {
+    white-space: nowrap;
+    overflow-wrap: normal;
+    word-break: normal;
+    flex: none;
+}
+
+.home-lab-row-actions .home-lab-action-select {
+    width: 6.3rem;
+    padding-left: .45rem;
 }
 
 .home-lab-storage-grid {
@@ -636,6 +664,8 @@
     }
 
     .home-lab-row-actions {
+        overflow-x: auto;
+        padding: .18rem;
         justify-content: flex-start;
     }
 }
@@ -683,7 +713,7 @@
     .home-lab-network-compact,
     .home-lab-row-actions {
         grid-column: 1 / -1;
-        flex-wrap: wrap;
+        flex-wrap: nowrap;
     }
 
     .home-lab-connection-heading,
@@ -829,8 +859,6 @@
 }
 .home-lab-docker-managers { margin-top: 0.72rem; font-size: var(--inventory-text-size); }
 .home-lab-compose-editor { min-height: 28rem; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-.home-lab-manager-handoff-consent { display: flex; align-items: flex-start; gap: .7rem; padding: .8rem; border: 1px solid var(--ui-border, #667085); border-radius: .5rem; }
-.home-lab-manager-handoff-consent input { margin-top: .2rem; }
 
 .home-lab-network-recommendation { color: var(--color-text); font-size: 0.76rem; line-height: 1.4; }
 .home-lab-network-recommendation strong { color: var(--color-accent); font-weight: 600; }
@@ -845,3 +873,26 @@
 
 .home-lab-group-startup ::deep .ui-field-input-region { gap: 0; }
 .home-lab-group-startup ::deep .ui-field-validation:empty { display: none; }
+
+.home-lab-listener {
+    display: grid;
+    grid-template-columns: 5.25rem minmax(0, 1fr) auto;
+    align-items: baseline;
+    gap: .25rem .65rem;
+    max-width: 27rem;
+    margin-block: .45rem;
+    font-size: var(--lms-body-size);
+    overflow-wrap: anywhere;
+}
+
+.home-lab-bindings {
+    list-style: none;
+    padding: 0;
+    margin: .45rem 0 .65rem;
+    overflow-wrap: anywhere;
+}
+
+@media (max-width: 620px) {
+    .home-lab-listener { grid-template-columns: minmax(0, 1fr) auto; }
+    .home-lab-listener > :nth-child(2) { grid-column: 1 / -1; grid-row: 2; }
+}

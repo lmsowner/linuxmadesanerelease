@@ -7,6 +7,8 @@
 @using LinuxMadeSane.Infrastructure.Services
 @using Microsoft.EntityFrameworkCore
 @using static LinuxMadeSane.Web.Services.QuickSecurityCheck
+@using Microsoft.AspNetCore.Hosting.Server.Features
+@inject Microsoft.AspNetCore.Hosting.Server.IServer Server
 @inject IServiceScopeFactory Scopes
 @inject SecurityTrials ProfileTests
 @inject ISshPortForwardService SshForwards
@@ -40,24 +42,28 @@
         <div class="profiles" role="group" aria-label="Preview security recommendations">
             @foreach (var option in Enum.GetValues<SecurityProfile>())
             {
-                <div class="profile @(option == profile ? "chosen" : "")">
-                    <UiCommandButton Label="@option.ToString()" HideIcon="true" aria-pressed="@(option == profile ? "true" : "false")"
-                        Variant="@(option == profile ? UiButtonVariant.Primary : UiButtonVariant.Ghost)" OnClick="@(() => profile = option)" />
-                    <div class="meta-text">@Description(option)</div>
-                </div>
+                <button type="button" class="profile" aria-pressed="@(option == profile ? "true" : "false")"
+                        aria-label="@option.ToString()" aria-describedby="profile-@option" @onclick="@(() => profile = option)">
+                    <strong>@option</strong>
+                    <span class="meta-text" id="profile-@option">@Description(option)</span>
+                </button>
             }
         </div>
-        var actions = SecurityProfiles.Plan(profile, network.PublicAddress || forwardedFromInternet, ssh, firewall, networks, results)
+        var actions = SecurityProfiles.Plan(profile, network.PublicAddress || forwardedFromInternet, ssh, firewall, networks, results, ipv4Only)
             .OrderByDescending(x => x.Urgent).ToArray();
         <div>
             <h3>@profile recommendations</h3>
-            <span class="meta-text">Preview only. Test one change at a time. Keep console access available.</span>
+            <span class="meta-text">Preview only. Test one change at a time and keep console access available.</span>
         </div>
         <div class="actions">
             @foreach (var item in actions)
             {
                 <div class="suggestion">
-                    <div><strong>@item.Title</strong> @if (item.Urgent) { <UiPill Tone="UiPillTone.Warning">Priority</UiPill> }
+                    <div>
+                        <div class="finding-title">
+                            <strong>@item.Title</strong>
+                            @if (item.Urgent) { <span class="priority">Priority</span> }
+                        </div>
                         <div class="meta-text">@item.Detail</div>
                     </div>
                     @if (item.Step != null)
@@ -79,12 +85,13 @@
         </div>
         @if (results.Any(f => f.Result == CheckResult.Unknown))
         {
+            <h3>Unverified checks</h3>
             <div class="actions">
                 @foreach (var issue in results.Where(f => f.Result == CheckResult.Unknown))
                 {
                     <div class="suggestion">
                         <div>
-                            <strong>@issue.Title</strong> <UiPill Tone="UiPillTone.Warning">Unverified</UiPill>
+                            <strong>@issue.Title</strong>
                             <div class="meta-text">@issue.Detail</div>
                         </div>
                         <UiCommandButton Label="Open" Href="@issue.Href" HideIcon="true" />
@@ -94,7 +101,22 @@
         }
         <div class="network">
             <div><strong>LMS interface access</strong>
-                <div class="meta-text">Use address lists, countries or feeds to allow or block clients on individual LMS web addresses. Other services keep their own rules.</div></div>
+                <div class="meta-text">Filter who can reach each LMS web address without changing where LMS listens.</div>
+                @if (networks.Any(r => r.IsEnabled && !r.IsAuthenticationEnabled && SecurityNetwork.IsLinkLocalV6(r.AddressOrCidr)))
+                {
+                    <div class="meta-text">
+                        @if (ipv4Only)
+                        {
+                            <span>LMS listens on IPv4 only. The saved IPv6 link-local rule does not open a port.</span>
+                        }
+                        else
+                        {
+                            <span>IPv6 loopback (::1) stays on this host. Link-local addresses (fe80::/10) can reach other devices on the same link. Require sign-in if you share that network.</span>
+                        }
+                        @(" ")<a href="@Interfaces">Review trusted networks</a>
+                    </div>
+                }
+            </div>
             <UiCommandButton Label="Manage access" Glyph="UiIconGlyph.Connection" Href="/security?nav-settings-1=address-lists" />
         </div>
         <h3>Access and services</h3>
@@ -136,7 +158,7 @@
     private FirewallStatusViewModel? firewall;
     private SshAdminOverview? ssh;
     private IEnumerable<TrustedNetworkEntryViewModel> networks = [];
-    private bool forwardedFromInternet, busy, showPorts;
+    private bool forwardedFromInternet, busy, showPorts, ipv4Only;
     private string message = "Reading local settings…";
     private SecurityFinding[] results = [];
 
@@ -160,6 +182,7 @@
         if (busy) return;
         busy = true;
         network = SecurityNetwork.Detect();
+        ipv4Only = SecurityNetwork.OnlyIpv4Listeners(Server.Features.Get<IServerAddressesFeature>()?.Addresses);
         firewall = null; ssh = null; networks = [];
         var publicFacing = network.PublicAddress || forwardedFromInternet;
         results = [];

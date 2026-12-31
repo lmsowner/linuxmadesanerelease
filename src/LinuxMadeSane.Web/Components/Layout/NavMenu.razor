@@ -253,13 +253,24 @@
             return;
         }
 
-        await JSRuntime.InvokeVoidAsync("lmsLayout.initializeSidebar");
-        RefreshPreference.Changed += RefreshMenuSelectionAsync;
-        navOrderModule = await JSRuntime.InvokeAsync<IJSObjectReference>("import", $"/scripts/nav-order.js?v={ProductVersion}");
-        sidebarMenuModule = await JSRuntime.InvokeAsync<IJSObjectReference>("import", $"/scripts/sidebar-context-menu.js?v={ProductVersion}");
-        navOrderReference = DotNetObjectReference.Create(this);
-        await sidebarMenuModule.InvokeVoidAsync("bind", navShellElement, sidebarMenuElement, navOrderReference);
-        await navOrderModule.InvokeVoidAsync("bindNavOrder", navListElement, navOrderReference);
+        try
+        {
+            await JSRuntime.InvokeVoidAsync("lmsLayout.initializeSidebar");
+            if (disposed) return;
+            RefreshPreference.Changed += RefreshMenuSelectionAsync;
+            navOrderModule = await JSRuntime.InvokeAsync<IJSObjectReference>("import", $"/scripts/nav-order.js?v={ProductVersion}");
+            if (disposed) { await navOrderModule.DisposeAsync(); return; }
+            sidebarMenuModule = await JSRuntime.InvokeAsync<IJSObjectReference>("import", $"/scripts/sidebar-context-menu.js?v={ProductVersion}");
+            if (disposed) { await sidebarMenuModule.DisposeAsync(); return; }
+            navOrderReference = DotNetObjectReference.Create(this);
+            await sidebarMenuModule.InvokeVoidAsync("bind", navShellElement, sidebarMenuElement, navOrderReference);
+            if (disposed) return;
+            await navOrderModule.InvokeVoidAsync("bindNavOrder", navListElement, navOrderReference);
+        }
+        catch (JSDisconnectedException)
+        {
+            // The tab closed before the first interactive render finished.
+        }
     }
 
     private Task RefreshMenuSelectionAsync() => InvokeAsync(StateHasChanged);
@@ -309,8 +320,11 @@
 
     private void CloseMobileMenu() => mobileMenuOpen = false;
 
+    private bool disposed;
+
     public async ValueTask DisposeAsync()
     {
+        disposed = true;
         RefreshPreference.Changed -= RefreshMenuSelectionAsync;
         if (sidebarMenuModule is not null)
         {
@@ -334,7 +348,8 @@
     }
 
     private static readonly string ProductVersion = LinuxMadeSaneBuildVersion.GetCurrent(typeof(Program).Assembly);
-    private static string VersionLabel => ProductVersion.Equals("dev", StringComparison.OrdinalIgnoreCase)
+    private static string VersionLabel => ApplicationUpdateVersionComparer.IsRelease(ProductVersion, CeChannel.Preview)
+        ? $"Preview · {ProductVersion}" : ProductVersion.Equals("dev", StringComparison.OrdinalIgnoreCase)
         ? "dev"
         : $"{ProductVersion}";
 
@@ -351,7 +366,7 @@
         new("/network", "Networking", UiIconName.Security, AdditionalActivePathPrefixes: ["/home-lab/proxy-servers"]),
         new("/system", "System", UiIconName.Overview, AdditionalActivePathPrefixes: ["/services", "/logs", "/ai", "/scheduling", "/commands"]),
         new("/edge-gateway", "Edge Gateway", UiIconName.Integrations),
-        new("/home-lab/apps", "Docker entries", UiIconName.Services, AdditionalActivePathPrefixes: ["/home-lab/assist"]),
+        new("/virtualisation", "Virtualisation", UiIconName.MachineSection, AdditionalActivePathPrefixes: ["/home-lab/apps", "/home-lab/assist", "/home-lab/recipes"]),
         new("/updates", "Updates", UiIconName.Updates),
         new("/desktop-assistant", "Desktop Assistant", UiIconName.RdpOptimizer, AdditionalActivePathPrefixes: ["/rdp-optimizer"]),
         new("/security", "Security", UiIconName.Security),

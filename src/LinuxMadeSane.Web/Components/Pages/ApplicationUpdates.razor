@@ -13,7 +13,7 @@
 @inject IJSRuntime Js
 @inject HostRebootMonitor RebootMonitor
 @inject ServerUpgradeLaunches UpgradeLaunches
-@inject LinuxMadeSane.Core.Abstractions.ISavedCredentialAccessContext UpgradeUser
+@inject LinuxMadeSane.Core.Abstractions.IHostAdministrationContext UpgradeUser
 @inject NavigationManager Navigation
 
 <PageTitle>Updates | Linux Made Sane</PageTitle>
@@ -119,23 +119,49 @@
                         {
                             <div class="updates-action-row updates-channel-actions">
                                 <UiComboboxField TValue="string" Label="CE update channel" Class="updates-channel-field" Compact="true"
-                                                 @bind-Value="selectedReleaseChannel" Disabled="@IsLmsBusy">
-                                    <option value="stable">Stable</option>
-                                    <option value="development">Development</option>
+                                                 @bind-Value="selectedReleaseChannel" @bind-Value:after="ResetConfirmation" Disabled="@IsLmsBusy">
+                                    <option value="stable">Stable · Recommended</option>
+                                    <option value="preview">Preview · Early access</option>
                                 </UiComboboxField>
-                                <UiCommandButton Label="Save update channel" OnClick="SaveReleaseChannelAsync" Disabled="@(IsLmsBusy || selectedReleaseChannel == lmsStatus.Channel)" />
+                                <UiCommandButton Label="Save update channel" OnClick="SaveReleaseChannelAsync" Disabled="@(IsLmsBusy || selectedReleaseChannel == lmsStatus.Channel || (NeedsConfirmation && !previewConfirmed))" />
                             </div>
-                            <p class="meta-text updates-channel-help">Stable receives approved releases; Development receives the latest tested builds. Switching never downgrades the installed version.</p>
+                            @if (selectedReleaseChannel == "stable")
+                            {
+                                <p class="meta-text updates-channel-help">Tested releases recommended for everyday and production use. Matching Community Edition source code is published with every Stable release.</p>
+                            }
+                            else
+                            {
+                                <p class="meta-text updates-channel-help">Try upcoming features and improvements before general release. Preview builds may contain incomplete functionality or defects. Source code for features included in a Stable release is published when that release becomes available.</p>
+                                @if (NeedsConfirmation)
+                                {
+                                    <p class="meta-text">Preview is experimental. Features may change or disappear. Avoid production servers. Source may still be private. Returning to an older Stable version may require restoring a backup. <a href="https://www.linuxmadesane.com/releases/community/preview-terms.txt" target="_blank" rel="noopener noreferrer">Read the Preview terms</a>.</p>
+                                    <UiCheckboxField @bind-Value="previewConfirmed" Label="I accept the Preview terms and want early access on this server." />
+                                }
+                            }
+                            <PreviewFeedback Version="@lmsStatus.CurrentVersion" />
                             @if (!string.IsNullOrWhiteSpace(channelMessage)) { <p class="meta-text" role="status">@channelMessage</p> }
                         }
 
                         <div class="update-metric-grid">
                             <ServiceMetricComponent TagName="div" Label="Running" Value="@lmsStatus.CurrentVersion" />
                             <ServiceMetricComponent TagName="div" Label="Latest" Value="@lmsStatus.LatestVersion" />
-                            <ServiceMetricComponent TagName="div" Label="Edition" Value="@lmsStatus.Edition" />
+                            <ServiceMetricComponent TagName="div" Label="Build" Value="@lmsStatus.BuildType" />
                             <ServiceMetricComponent TagName="div" Label="Runtime" Value="@lmsStatus.Rid" />
                         </div>
 
+                        <div class="meta-text">
+                            <span>Saved channel · @lmsStatus.Channel</span>
+                            <span> · Last successful check · @(lmsStatus.LastCheckedAtUtc?.ToString("u") ?? "Not checked")</span>
+                            @if (lmsStatus.PublishedUtc is { } published)
+                            {
+                                <span> · Published @published.ToString("u") · @lmsStatus.DownloadSize</span>
+                                @if (lmsStatus.SourceUrl is { } source)
+                                {
+                                    <a href="@source" target="_blank" rel="noopener noreferrer">Source code for @lmsStatus.LatestVersion</a>
+                                }
+                                <details><summary>Release notes for @lmsStatus.LatestVersion</summary><p>@lmsStatus.ReleaseNotes</p></details>
+                            }
+                        </div>
                         <div class="updates-action-row updates-lms-actions">
                             <UiCommandButton Label="Check now"
                                              Glyph="UiIconGlyph.Refresh"
@@ -154,7 +180,7 @@
                                 @(lmsStatus.ScheduledChecksEnabled ? $"Scheduled every {lmsStatus.CheckIntervalMinutes} min" : "Scheduled checks off")
                             </span>
                             <span class="status-pill @(lmsStatus.InstallAutomatically ? "warning" : "neutral")">
-                                @(lmsStatus.InstallAutomatically ? "Auto-install on" : "Manual install")
+                                @(!LmsUpdateService.AllowsManagedInstallation ? "Local console only" : lmsStatus.InstallAutomatically ? "Auto-install on" : "Manual install")
                             </span>
                         </div>
                     </section>
@@ -346,7 +372,7 @@
                     </div>
                         </TabPage>
                         <TabPage Value="vulnerabilities" Title="Vulnerabilities">
-                            <VulnerabilitiesPanel AiAvailable="@HasAiRepairProvider" AvailableUpdates="@hostSnapshot.Packages.GroupBy(p=>p.Name).ToDictionary(g=>g.Key,g=>g.First().CandidateVersion)" />
+                            <VulnerabilitiesPanel AiAvailable="@HasAiRepairProvider" Updates="hostSnapshot" ReviewUpgrades="OpenUpgradesTabAsync" ReviewPackages="OpenPackages" />
                         </TabPage>
                         <TabPage Value="cleanup" Title="Cleanup">
                             <UpdateCleanupPanel HostBusy="@IsHostBusy" />
@@ -617,6 +643,9 @@
     private ApplicationUpdateStatus lmsStatus = null!;
     private string selectedReleaseChannel = "stable";
     private string? channelMessage;
+    private bool previewConfirmed;
+    private bool NeedsConfirmation => selectedReleaseChannel == "preview" && lmsStatus.Channel != "preview";
+    private void ResetConfirmation() { previewConfirmed = false; channelMessage = null; }
     private HostSystemUpdateSnapshot hostSnapshot = null!;
     private CancellationTokenSource? pollingCancellationTokenSource;
     private Task pollingTask = Task.CompletedTask;
@@ -647,6 +676,7 @@
         hostSnapshot.Job.State is HostSystemUpdateJobState.Refreshing or HostSystemUpdateJobState.Applying;
 
     private bool CanInstallLms =>
+        LmsUpdateService.AllowsManagedInstallation &&
         !IsLmsBusy &&
         (lmsStatus.IsUpdateAvailable || lmsStatus.State is ApplicationUpdateState.Failed or ApplicationUpdateState.Idle);
 
@@ -674,7 +704,7 @@
         confirmServerUpgrade = false;
         serverUpgradeMessage = ServerUpgradeLaunches.Blocker(HostUpdateService.GetSnapshot());
         if (serverUpgradeMessage is not null) return;
-        var owner = await UpgradeUser.GetAuthenticatedUserIdAsync();
+        var owner = await UpgradeUser.GetAdministratorIdAsync();
         if (owner is null) { serverUpgradeMessage = "Sign in again to open the upgrade console."; return; }
         Navigation.NavigateTo(LocalTerminalHref + "?serverUpgrade=" + UpgradeLaunches.Issue(owner.Value));
     }
@@ -755,6 +785,8 @@
         return Task.CompletedTask;
     }
 
+    private void OpenPackages() => packageView = "packages";
+
     private Task OpenUpgradesTabAsync()
     {
         activeTab = "upgrades";
@@ -770,7 +802,12 @@
     {
         try
         {
-            lmsStatus = await LmsUpdateService.SelectChannelAsync(selectedReleaseChannel);
+            lmsStatus = await LmsUpdateService.SelectChannelAsync(selectedReleaseChannel switch
+            {
+                "preview" => CeChannel.Preview, "stable" => CeChannel.Stable,
+                _ => throw new InvalidOperationException("Select Stable or Preview.")
+            }, previewConfirmed, UpgradeUser);
+            previewConfirmed = false;
             channelMessage = $"{lmsStatus.Channel} updates selected and saved. The installed version has not changed.";
         }
         catch (Exception ex) { channelMessage = ex.Message; selectedReleaseChannel = LmsUpdateService.GetStatus().Channel; }
@@ -798,6 +835,11 @@
             return;
         }
 
+        if (await UpgradeUser.GetAdministratorIdAsync() is null)
+        {
+            channelMessage = "Administrator access is required to install updates.";
+            return;
+        }
         isUpdateDialogOpen = true;
         updateRestartExpected = false;
         updateCountdownSeconds = 0;
@@ -807,7 +849,7 @@
 
         try
         {
-            var result = await LmsUpdateService.InstallLatestAsync(CancellationToken.None);
+            var result = await LmsUpdateService.InstallLatestAsync(CancellationToken.None, UpgradeUser);
             lmsStatus = result;
 
             if (result.State == ApplicationUpdateState.Installing &&

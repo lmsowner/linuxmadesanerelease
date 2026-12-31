@@ -13,7 +13,7 @@ namespace LinuxMadeSane.Infrastructure.Services;
 public sealed record UpdateCleanupPlan(string Running, string? Fallback, long CacheBytes, long KernelBytes, string[] Packages);
 public enum CleanupTarget { Downloads, OldKernels }
 
-public sealed partial class UpdateCleanupService(ISavedCredentialAccessContext access, LinuxHostSystemUpdateService updates,
+public sealed partial class UpdateCleanupService(IHostAdministrationContext access, LinuxHostSystemUpdateService updates,
     ILinuxCommandRunner commands,
     NotificationEvents? notices = null)
 {
@@ -56,7 +56,7 @@ public sealed partial class UpdateCleanupService(ISavedCredentialAccessContext a
 
     private async Task<UpdateCleanupPlan> InspectAsync(CancellationToken ct)
     {
-        if (await access.GetAuthenticatedUserIdAsync(ct) is null)
+        if (await access.GetAdministratorIdAsync(ct) is null)
             throw new UnauthorizedAccessException("Administrator access is required for cleanup.");
         var running = (await RunAsync("uname", ["-r"], "Read the running kernel", ct)).Trim();
         var inventory = await RunAsync("dpkg-query",

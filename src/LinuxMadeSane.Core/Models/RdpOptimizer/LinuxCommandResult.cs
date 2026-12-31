@@ -10,4 +10,8 @@ public sealed record LinuxCommandResult(
     string StandardError,
     DateTimeOffset StartedAt,
     DateTimeOffset CompletedAt,
-    bool WasDryRun);
+    bool WasDryRun)
+{
+    // Streaming callers that parse complete command results must reject a partial capture.
+    public bool StreamingOutputTruncated { get; init; }
+}

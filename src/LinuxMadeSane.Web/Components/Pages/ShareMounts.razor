@@ -132,7 +132,7 @@
 
                                 @if (!string.IsNullOrWhiteSpace(mountStatusMessage))
                                 {
-                                    <p class="callout @mountStatusTone">@mountStatusMessage</p>
+                                    <p class="callout @mountStatusTone" role="status" style="white-space: pre-line; overflow-wrap: anywhere">@mountStatusMessage</p>
                                 }
                                 @if (isNetworkMountStateLoading)
                                 {
@@ -505,7 +505,7 @@
 
                                     @if (!string.IsNullOrWhiteSpace(sshfsStatusMessage))
                                     {
-                                        <p class="callout @sshfsStatusTone">@sshfsStatusMessage</p>
+                                        <p class="callout @sshfsStatusTone" role="status" style="white-space: pre-line; overflow-wrap: anywhere">@sshfsStatusMessage</p>
                                     }
                                     @if (sshfsRecoveryMount is not null && !showAddSshfsMountPanel)
                                     {
@@ -810,7 +810,7 @@
 
                             <label>
                                 <span>Password</span>
-                                <input @ref="connectionPasswordInputElement" @bind="connectionEditor.Password" @bind:event="oninput" @bind:after="BrowseDetailsChanged" type="password" autocomplete="current-password" />
+                                <input placeholder="@(selectedBrowseCredentialId.HasValue ? "Using saved password" : null)" @ref="connectionPasswordInputElement" @bind="connectionEditor.Password" @bind:event="oninput" @bind:after="BrowseDetailsChanged" type="password" autocomplete="current-password" />
                             </label>
 
                             <label><span>Domain / workgroup (optional)</span><input @bind="connectionEditor.Domain" @bind:event="oninput" @bind:after="BrowseDetailsChanged" autocomplete="off" /></label>
@@ -1157,7 +1157,7 @@
     }
 </div>
 
-<SavedCredentialsPanel @ref="browseCredentialEditor" EditorOnly="true" Saved="BrowseCredentialSavedAsync" />
+<SavedCredentialsPanel FixedKind="ConnectionCredentialKind.Smb" @ref="browseCredentialEditor" EditorOnly="true" Saved="BrowseCredentialSavedAsync" />
 
 @code {
     private const string NetworkMountsTabValue = "network-mounts";
@@ -1184,7 +1184,7 @@
     private Task ClearBrowseSavedCredentialAsync() { selectedBrowseCredentialId = null; return Task.CompletedTask; }
     private async Task SaveBrowseSettingsAsync()
     {
-        await SyncConnectionEditorFromDomAsync();
+        if (selectedBrowseCredentialId == null) await SyncConnectionEditorFromDomAsync();
         if (browseCredentialEditor is null) return;
         if (selectedBrowseCredentialId is Guid savedId) { await browseCredentialEditor.OpenEditAsync(savedId); return; }
         if (browseCredentialEditor is not null)
@@ -1200,7 +1200,7 @@
         mountEditor = new();
         connectionEditor.Target = credential.Summary.Server;
         connectionEditor.UserName = credential.Summary.Username;
-        connectionEditor.Password = credential.Password;
+        connectionEditor.Password = string.Empty;
         connectionEditor.Domain = credential.Summary.Domain;
         browseResult = null;
         return Task.CompletedTask;
@@ -1467,17 +1467,13 @@
             {
                 if (summary.ReconnectedNetworkMounts > 0 || summary.FailedNetworkMounts > 0)
                 {
-                    mountStatusMessage = summary.FailedNetworkMounts == 0
-                        ? $"Reconnected {summary.ReconnectedNetworkMounts} saved network mount(s)."
-                        : $"Reconnected {summary.ReconnectedNetworkMounts} saved network mount(s); {summary.FailedNetworkMounts} still need attention.";
+                    mountStatusMessage = MountReconnectFailure.Status(summary.ReconnectedNetworkMounts, summary.NetworkFailures);
                     mountStatusTone = summary.FailedNetworkMounts == 0 ? "success" : "warning";
                 }
 
                 if (summary.ReconnectedSshfsMounts > 0 || summary.FailedSshfsMounts > 0)
                 {
-                    sshfsStatusMessage = summary.FailedSshfsMounts == 0
-                        ? $"Reconnected {summary.ReconnectedSshfsMounts} saved SSHFS mount(s)."
-                        : $"Reconnected {summary.ReconnectedSshfsMounts} saved SSHFS mount(s); {summary.FailedSshfsMounts} still need attention.";
+                    sshfsStatusMessage = MountReconnectFailure.Status(summary.ReconnectedSshfsMounts, summary.SshfsFailures);
                     sshfsStatusTone = summary.FailedSshfsMounts == 0 ? "success" : "warning";
                 }
             });
@@ -1649,7 +1645,7 @@
     private async Task BrowseTargetAsync(bool anonymous)
     {
         showAddSharePanel = true;
-        if (!anonymous) await SyncConnectionEditorFromDomAsync();
+        if (!anonymous) { if (selectedBrowseCredentialId == null) await SyncConnectionEditorFromDomAsync(); }
         else
         {
             selectedBrowseCredentialId = null;
@@ -1671,6 +1667,7 @@
         var requestVersion = ++shareBrowseVersion;
         var request = new RemoteShareConnectionEditor
         {
+            SmbCredentialId = anonymous ? null : selectedBrowseCredentialId,
             Target = connectionEditor.Target,
             UserName = anonymous ? string.Empty : connectionEditor.UserName,
             Password = anonymous ? string.Empty : connectionEditor.Password,
@@ -1754,9 +1751,10 @@
     {
         connectShareStep = 3;
         showAddSharePanel = true;
-        var target = browseResult?.Target ?? connectionEditor.Target;
+        var target = selectedBrowseCredentialId.HasValue ? connectionEditor.Target : browseResult?.Target ?? connectionEditor.Target;
         mountEditor = new RemoteShareMountEditor
         {
+            SmbCredentialId = selectedBrowseCredentialId,
             Target = target,
             RemoteAddress = selectedMachine?.IpAddress ?? string.Empty,
             ShareName = share.Name,

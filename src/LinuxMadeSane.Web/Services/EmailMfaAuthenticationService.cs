@@ -183,7 +183,7 @@ public sealed class EmailMfaAuthenticationService(
         memoryCache.Remove(BuildTokenChallengeKey(challenge.Token));
     }
 
-    private static bool CanSendEmailChallenge(Core.Models.Messaging.MessagingEmailSettings settings) =>
+    internal static bool CanSendEmailChallenge(Core.Models.Messaging.MessagingEmailSettings settings) =>
         settings.IsEnabled &&
         settings.Provider != MessagingEmailProvider.Disabled &&
         settings.LastVerifiedAtUtc.HasValue;

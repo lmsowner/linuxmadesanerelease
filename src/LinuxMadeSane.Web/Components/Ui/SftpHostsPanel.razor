@@ -11,7 +11,14 @@
     <div class="sftp-host-toolbar">
         <div><strong>Saved SFTP hosts</strong><p class="meta-text">Open a file session to browse, upload, download, copy, move, rename and delete files.</p></div>
         <div class="sftp-host-actions">
+            @if (inventoryOnly)
+            {
+                <UiButton Href="/login?returnUrl=%2Fhosts%3Ftab%3Dsftp">Manage as LMS account</UiButton>
+            }
+            else
+            {
             <UiCommandButton Label="Add SFTP host" Glyph="UiIconGlyph.Plus" OnClick="Add" Disabled="@(busy || userId is null)" />
+            }
             <UiCommandButton Label="Refresh" Glyph="UiIconGlyph.Refresh" OnClick="RefreshAsync" Disabled="@(busy || userId is null)" />
         </div>
     </div>
@@ -25,6 +32,13 @@
                 {
                     <tr @key="host.Id">
                         <td><strong>@host.Name</strong></td><td>@host.Server</td><td>@host.Port</td><td>@host.Username</td>
+                        @if (inventoryOnly)
+                        {
+                            <td>@(host.HasPrivateKey ? "Public key" : "Password")</td>
+                            <td>View only</td>
+                        }
+                        else
+                        {
                         <td><UiCommandButton Label="@(host.HasPrivateKey ? "Public key" : "Password")" Glyph="UiIconGlyph.Key" Variant="UiButtonVariant.Ghost" OnClick="@(() => Edit(host))" Disabled="@busy" /></td>
                         <td><div class="sftp-host-actions">
                             <UiCommandButton Label="Open files" Glyph="UiIconGlyph.Files" Href="@($"/file-browser-window?hostId={host.Id}")"
@@ -35,6 +49,7 @@
                         </div>
                         @if (operationId == host.Id && !string.IsNullOrWhiteSpace(message)) { <p class="callout @tone" role="status">@message</p> }
                         </td>
+                        }
                     </tr>
                     @if (pendingDelete?.Id == host.Id)
                     {
@@ -53,6 +68,7 @@
 <SavedCredentialsPanel @ref="credentialEditor" EditorOnly="true" FixedKind="ConnectionCredentialKind.Sftp" Saved="CredentialSavedAsync" />
 
 @code {
+    private bool inventoryOnly;
     private Guid? userId;
     private Guid? operationId;
     private IReadOnlyList<SavedConnectionCredentialSummary> entries = [];
@@ -64,7 +80,16 @@
 
     protected override async Task OnInitializedAsync()
     {
-        try { userId = await Access.GetAuthenticatedUserIdAsync(); await LoadAsync(); }
+        try
+        {
+            userId = await Access.GetAuthenticatedUserIdAsync();
+            if (userId == null)
+            {
+                userId = await Access.GetInventoryActorAsync();
+                inventoryOnly = userId == Guid.Empty;
+            }
+            await LoadAsync();
+        }
         catch { SetMessage("Unable to load the SFTP credential vault.", "error"); }
         finally { loading = false; }
     }

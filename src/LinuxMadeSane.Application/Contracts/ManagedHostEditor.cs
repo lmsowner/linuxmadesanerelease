@@ -3,6 +3,7 @@
 
 using System.ComponentModel.DataAnnotations;
 using LinuxMadeSane.Core.Enums;
+using LinuxMadeSane.Core.Models;
 
 namespace LinuxMadeSane.Application.Contracts;
 
@@ -10,6 +11,22 @@ public sealed class ManagedHostEditor : IValidatableObject
 {
     public HybridKeyExchangePolicy KeyExchangePolicy { get; set; }
     public Guid? Id { get; set; }
+    public Guid? BoundSshLoginId { get; set; }
+
+    internal ManagedHostEditor WithLogin(SavedConnectionCredential login)
+    {
+        var copy = (ManagedHostEditor)MemberwiseClone();
+        copy.BoundSshLoginId = null;
+        copy.Password = login.Password;
+        copy.PrivateKey = login.PrivateKey;
+        copy.PrivateKeyPassphrase = login.Passphrase;
+        copy.PrimaryAuthenticationType = login.Summary.Kind.SshAuthentication(login.Summary.HasPrivateKey);
+        copy.FallbackAuthenticationType = null;
+        copy.ClearStoredPassword = !login.Summary.HasPassword;
+        copy.ClearStoredPrivateKey = !login.Summary.HasPrivateKey;
+        copy.ClearStoredPrivateKeyPassphrase = !login.Summary.HasPassphrase;
+        return copy;
+    }
 
     [Required]
     public string Name { get; set; } = string.Empty;

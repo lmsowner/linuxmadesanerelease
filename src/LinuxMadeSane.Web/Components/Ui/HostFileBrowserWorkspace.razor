@@ -1374,7 +1374,7 @@ else
         var request = new FileActionPasteRequest(
             move ? FileActionKind.Move : FileActionKind.Copy, browser.Host, BuildFileActionExecutionContext(),
             destination.browser.Host, destination.currentPath,
-            selected.Select(item => new FileActionSourceItem(item.FullPath, item.Name, item.ItemType == SftpItemType.Folder, item.SizeBytes)).ToArray(),
+            selected.Select(item => new FileActionSourceItem(item.FullPath, item.Name, item.ItemType == SftpItemType.Folder, item.SizeBytes) { ListedItem = item }).ToArray(),
             destination.BuildFileActionExecutionContext());
         FilePaneTransferPolicy.Validate(request);
         return FileActionQueueService.QueuePaste(workspaceId, request);
@@ -1567,6 +1567,8 @@ else
     private bool isPathSuggestionsLoading;
     private int pathSuggestionsRequestVersion;
     private IReadOnlyList<string> pathSuggestions = [];
+    private (ManagedHost Host, ManagedHostConnectionProfile Profile, Guid? User, string Workspace,
+        string Path, IReadOnlyList<SftpItem> Listing)? deleteContext;
     private IReadOnlyList<FileActionSourceItem> deleteConfirmItems = Array.Empty<FileActionSourceItem>();
     private string deleteConfirmActionDirectoryPath = string.Empty;
     private bool deleteConfirmClearsClipboard;
@@ -1643,7 +1645,6 @@ else
         ? "This folder is unavailable with sudo access."
         : "This folder is unavailable to the current account.";
     private bool CanShowPopout => !EditorOnly && !IsFilePicker && AllowPopout && !DetachedBrowserId.HasValue && !DetachedSearchId.HasValue;
-    private bool ShouldOpenFileSearchInline => DetachedSearchId.HasValue || !AllowPopout;
     private string ResolvedExplorerTitle => string.IsNullOrWhiteSpace(Title) ? "Filesystem explorer" : Title.Trim();
     private string BrowserPageTitle => browser is null
         ? "File Browser | Linux Made Sane"
@@ -1787,14 +1788,16 @@ else
     private IReadOnlyList<string> OwnershipPermissionOwnerOptions => BuildOwnershipPermissionOwnerOptions();
     private IReadOnlyList<string> OwnershipPermissionGroupOptions => BuildOwnershipPermissionGroupOptions();
     private FileBrowserWorkspaceState WorkspaceState => workspaceState ??= FileBrowserWorkspaceRegistry.GetOrCreate(workspaceId);
-    private IReadOnlyDictionary<string, FolderSizeResult> CachedFolderSizes => browser is null
-        ? EmptyFolderSizes
-        : WorkspaceState.GetFolderSizeResults(
-            browser.Host.Id,
-            connectionUsername,
-            UsesSshTransport,
-            sudoModeEnabled,
-            items);
+    private FileBrowserWorkspaceState.PaneSizes? paneSizes;
+    private IReadOnlyDictionary<string, FolderSizeResult> CachedFolderSizes
+    {
+        get
+        {
+            paneSizes = browser is null ? null : WorkspaceState.GetPaneSizes(browser.Host.Id,
+                connectionUsername, UsesSshTransport, sudoModeEnabled, items, paneSizes);
+            return paneSizes?.Results ?? EmptyFolderSizes;
+        }
+    }
     private static readonly IReadOnlyDictionary<string, FolderSizeResult> EmptyFolderSizes =
         new Dictionary<string, FolderSizeResult>(StringComparer.Ordinal);
     private bool OwnershipPermissionsHasMultipleTargets => ownershipPermissionsTargetItems.Count > 1;
@@ -3275,13 +3278,8 @@ else
         QueuePathSuggestionsRefresh(fileSearchRootPath);
         PersistDetachedSearchState();
 
-        if (ShouldOpenFileSearchInline)
-        {
-            showFileSearchDialog = true;
-            return Task.CompletedTask;
-        }
-
-        return OpenFileSearchPopupAsync();
+        showFileSearchDialog = true;
+        return Task.CompletedTask;
     }
 
     private async Task OpenShareFolderFromContextMenuAsync()
@@ -3833,13 +3831,8 @@ else
         QueuePathSuggestionsRefresh(fileSearchRootPath);
         PersistDetachedSearchState();
 
-        if (ShouldOpenFileSearchInline)
-        {
-            showFileSearchDialog = true;
-            return Task.CompletedTask;
-        }
-
-        return OpenFileSearchPopupAsync();
+        showFileSearchDialog = true;
+        return Task.CompletedTask;
     }
 
     private async Task OpenTerminalHereFromContextMenuAsync()
@@ -4169,7 +4162,10 @@ else
             item.LastModifiedUtc, "", LinkTarget: item.LinkTarget)).ToArray();
         if (request.Action is FileSearchBulkAction.CopyClipboard or FileSearchBulkAction.CutClipboard)
         {
-            await SetClipboardForItemsAsync(items, request.Action == FileSearchBulkAction.CopyClipboard ? FileBrowserClipboardOperation.Copy : FileBrowserClipboardOperation.Cut);
+            // Search matches omit ownership and permissions. They cannot supply a full directory snapshot.
+            await SetClipboardForItemsAsync(items,
+                request.Action == FileSearchBulkAction.CopyClipboard ? FileBrowserClipboardOperation.Copy : FileBrowserClipboardOperation.Cut,
+                fromListing: false);
             return;
         }
         var sources = matches.Select(item => new FileActionSourceItem(ResolveBrowserPath(item.FullPath), item.Name,
@@ -4435,7 +4431,8 @@ else
 
     private async Task SetClipboardForItemsAsync(
         IReadOnlyList<SftpItem> actionItems,
-        FileBrowserClipboardOperation operation)
+        FileBrowserClipboardOperation operation,
+        bool fromListing = true)
     {
         if (browser is null || actionItems.Count == 0)
         {
@@ -4451,7 +4448,7 @@ else
                     ResolveBrowserPath(item.FullPath),
                     item.Name,
                     item.ItemType == SftpItemType.Folder,
-                    item.ItemType == SftpItemType.Folder ? null : item.SizeBytes))
+                    item.ItemType == SftpItemType.Folder ? null : item.SizeBytes) { ListedItem = fromListing ? item : null })
                 .ToArray(),
             connectionUsername,
             ConnectionSecretStore.Clone(connectionSecretHandle),
@@ -4479,7 +4476,7 @@ else
                 request.TargetPath,
                 request.DisplayName,
                 request.IsDirectory,
-                request.IsDirectory ? null : request.Item?.SizeBytes)],
+                request.IsDirectory ? null : request.Item?.SizeBytes) { ListedItem = request.Item }],
             connectionUsername,
             ConnectionSecretStore.Clone(connectionSecretHandle),
             preferStoredCredentials,
@@ -4522,7 +4519,7 @@ else
                 browser.Host,
                 destinationDirectoryPath,
                 clipboardEntry.Items
-                    .Select(item => new FileActionSourceItem(item.SourcePath, item.DisplayName, item.IsDirectory, item.SizeBytes))
+                    .Select(item => new FileActionSourceItem(item.SourcePath, item.DisplayName, item.IsDirectory, item.SizeBytes) { ListedItem = item.ListedItem })
                     .ToArray(),
                 BuildFileActionExecutionContext()));
 
@@ -4909,7 +4906,7 @@ else
                 .Select(item => new FileActionSourceItem(
                     ResolveBrowserPath(item.FullPath),
                     item.Name,
-                    item.ItemType == SftpItemType.Folder))
+                    item.ItemType == SftpItemType.Folder) { ListedItem = item })
                 .ToArray());
     }
 
@@ -4922,9 +4919,10 @@ else
 
         DismissContextMenu();
         ClearOperationMessage();
+        var path = ResolveBrowserPath(request.TargetPath);
         await ShowDeleteConfirmAsync(
             request.ActionDirectoryPath,
-            [new FileActionSourceItem(ResolveBrowserPath(request.TargetPath), request.DisplayName, request.IsDirectory)]);
+            [new FileActionSourceItem(path, request.DisplayName, request.IsDirectory) { ListedItem = FindItemByPath(items, path) }]);
     }
 
     private Task ShowDeleteConfirmAsync(string actionDirectoryPath, IReadOnlyList<FileActionSourceItem> itemsToDelete)
@@ -4934,6 +4932,7 @@ else
             return Task.CompletedTask;
         }
 
+        deleteContext = (browser.Host, BuildConnectionProfile(), userId, workspaceId, currentPath, items);
         deleteConfirmActionDirectoryPath = actionDirectoryPath;
         deleteConfirmItems = itemsToDelete;
         deleteConfirmClearsClipboard = Clipboard is not null && itemsToDelete.Any(item =>
@@ -4948,6 +4947,7 @@ else
     private Task CloseDeleteConfirmModalAsync()
     {
         showDeleteConfirmModal = false;
+        deleteContext = null;
         deleteConfirmItems = Array.Empty<FileActionSourceItem>();
         deleteConfirmActionDirectoryPath = string.Empty;
         deleteConfirmClearsClipboard = false;
@@ -4958,6 +4958,15 @@ else
     {
         if (browser is null || deleteConfirmItems.Count == 0)
         {
+            return;
+        }
+
+        if (!canBrowse || isBusy || deleteContext is not { } target ||
+            target.Host != browser.Host || target.Profile != BuildConnectionProfile() || target.User != userId ||
+            target.Workspace != workspaceId || target.Path != currentPath || !ReferenceEquals(target.Listing, items))
+        {
+            await CloseDeleteConfirmModalAsync();
+            SetOperationMessage("The file view changed. Select the items again before deleting.", "warning");
             return;
         }
 
@@ -7223,14 +7232,13 @@ else
                 return;
             }
 
-            var completedJob = FileActionQueueService.GetJobs(workspaceId)
-                .FirstOrDefault(job => job.Id == changeEvent.JobId);
-            if (fileSearchResponse is not null && !isSearchingFiles && completedJob is { Kind: FileActionKind.Delete or FileActionKind.Move } &&
-                searchMutationJobs.Remove(changeEvent.JobId))
+            if (fileSearchResponse is not null && !isSearchingFiles && searchMutationJobs.Remove(changeEvent.JobId))
             {
-                var removed = completedJob.Items.Where(item => item.Status == FileActionItemStatus.Succeeded).Select(item => item.SourcePath).ToArray();
-                fileSearchResponse = fileSearchResponse with { Results = fileSearchResponse.Results.Where(result => !removed.Any(path =>
-                    result.FullPath == path || result.FullPath.StartsWith(path.TrimEnd('/') + "/", StringComparison.Ordinal))).ToArray() };
+                var removed = FileActionQueueService.GetRemovedSourcePaths(workspaceId, changeEvent.JobId);
+                fileSearchResponse = fileSearchResponse with
+                {
+                    Results = fileSearchResponse.Results.Where(result => !WasRemoved(result.FullPath, removed)).ToArray()
+                };
                 await InvokeAsync(StateHasChanged);
             }
             if (!canBrowse || isBusy || isSearchingFiles) return;
@@ -7244,6 +7252,20 @@ else
             await LoadItemsAsync(currentPath, preserveSessionOnFailure: true, updatePathInputOnSuccess: true, showBusyState: false);
             await InvokeAsync(StateHasChanged);
         });
+    }
+
+    internal static bool WasRemoved(string path, HashSet<string> removed)
+    {
+        if (removed.Contains(path) || (path.StartsWith('/') && removed.Contains("/"))) return true;
+        // Check path segments, not every item in the completed batch.
+        var lookup = removed.GetAlternateLookup<ReadOnlySpan<char>>();
+        var remaining = path.AsSpan();
+        while (remaining.LastIndexOf('/') is var separator && separator > 0)
+        {
+            remaining = remaining[..separator];
+            if (lookup.Contains(remaining)) return true;
+        }
+        return false;
     }
 
     private static string EnsureDownloadZipFileName(string value) =>

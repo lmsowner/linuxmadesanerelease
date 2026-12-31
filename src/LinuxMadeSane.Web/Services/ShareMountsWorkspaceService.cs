@@ -9,7 +9,7 @@ using Microsoft.Extensions.DependencyInjection;
 
 namespace LinuxMadeSane.Web.Services;
 
-public sealed class ShareMountsWorkspaceService(IServiceScopeFactory scopeFactory)
+public sealed class ShareMountsWorkspaceService(IServiceScopeFactory scopeFactory, IShareManagementService circuitShares)
 {
     public Task<NetworkShareMountExplorerViewModel> GetNetworkShareMountExplorerAsync(
         NetworkShareDiscoveryScope discoveryScope,
@@ -46,17 +46,23 @@ public sealed class ShareMountsWorkspaceService(IServiceScopeFactory scopeFactor
     public Task<RemoteShareBrowseResult> BrowseRemoteSharesAsync(
         RemoteShareConnectionEditor editor,
         CancellationToken cancellationToken = default) =>
+        // A fresh scope loses the browser session used to authorise saved logins.
+        editor.SmbCredentialId.HasValue ? circuitShares.BrowseRemoteSharesAsync(editor, cancellationToken) :
         RunAsync((service, token) => service.BrowseRemoteSharesAsync(editor, token), cancellationToken);
 
     public Task<RemoteShareMountResult> CreateRemoteShareMountAsync(
         RemoteShareMountEditor editor,
         CancellationToken cancellationToken = default) =>
+        // A fresh scope loses the browser session used to authorise saved logins.
+        editor.SmbCredentialId.HasValue ? circuitShares.CreateRemoteShareMountAsync(editor, cancellationToken) :
         RunAsync((service, token) => service.CreateRemoteShareMountAsync(editor, token), cancellationToken);
 
     public Task<RemoteShareMountResult> UpdateManagedRemoteMountAsync(
         Guid id,
         RemoteShareMountEditor editor,
         CancellationToken cancellationToken = default) =>
+        // A fresh scope loses the browser session used to authorise saved logins.
+        editor.SmbCredentialId.HasValue ? circuitShares.UpdateManagedRemoteMountAsync(id, editor, cancellationToken) :
         RunAsync((service, token) => service.UpdateManagedRemoteMountAsync(id, editor, token), cancellationToken);
 
     public Task DeleteManagedRemoteMountAsync(Guid id, CancellationToken cancellationToken = default) =>

@@ -1,0 +1,31 @@
+@* Copyright (c) 2026 LMS Developer. See LICENSE.md. *@
+@implements IDisposable
+
+<div>
+    <span role="status">
+        <strong>@Label</strong>
+        @if (Checks > 0) { <span class="meta-text"> · @Checks @(Checks == 1 ? "web check complete" : "web checks complete")</span> }
+    </span>
+    <span class="meta-text" role="timer"> · @elapsed.ToString(@"mm\:ss") elapsed</span>
+</div>
+
+@code {
+    [Parameter, EditorRequired] public string Label { get; set; } = "";
+    [Parameter] public int Checks { get; set; }
+
+    // Render just this status line while waiting, even for providers without streaming.
+    private readonly PeriodicTimer timer = new(TimeSpan.FromSeconds(1));
+    private TimeSpan elapsed;
+
+    protected override async Task OnInitializedAsync()
+    {
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        while (await timer.WaitForNextTickAsync())
+        {
+            elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(started);
+            StateHasChanged();
+        }
+    }
+
+    public void Dispose() => timer.Dispose();
+}

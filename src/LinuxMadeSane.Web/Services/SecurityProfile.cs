@@ -20,7 +20,13 @@ public sealed record SecurityNetwork(string Label, string Evidence, bool PublicA
     private static readonly IPNetwork[] Local = new[] { "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
         "100.64.0.0/10", "fc00::/7", "127.0.0.0/8", "::1/128" }.Select(value => IPNetwork.Parse(value)).ToArray();
 
-    public static bool IsInternal(string value)
+    public static bool IsInternal(string value) => Within(value, Local);
+
+    // Advice only. Peer connections and trust decisions must not inherit link-local scope.
+    private static readonly IPNetwork[] LinkLocalV6 = [IPNetwork.Parse("fe80::/10")];
+    internal static bool IsLinkLocalV6(string value) => Within(value, LinkLocalV6);
+
+    private static bool Within(string value, IPNetwork[] ranges)
     {
         var parts = value.Split('/');
         if (parts.Length > 2 || !IPAddress.TryParse(parts[0], out var address)) return false;
@@ -32,8 +38,15 @@ public sealed record SecurityNetwork(string Label, string Evidence, bool PublicA
             address = address.MapToIPv4();
             prefix -= 96;
         }
-        return Local.Any(n => n.BaseAddress.AddressFamily == address.AddressFamily && prefix >= n.PrefixLength && n.Contains(address));
+        return ranges.Any(n => n.BaseAddress.AddressFamily == address.AddressFamily && prefix >= n.PrefixLength && n.Contains(address));
     }
+
+    // Only report IPv4-only when every reported binding is unambiguous.
+    // A wildcard, missing inventory or extra IPv6 endpoint gets conditional advice.
+    internal static bool OnlyIpv4Listeners(ICollection<string>? addresses) =>
+        addresses is { Count: > 0 } && addresses.All(value =>
+            Uri.TryCreate(value, UriKind.Absolute, out var uri) &&
+            uri.Scheme is "http" or "https" && uri.HostNameType == UriHostNameType.IPv4);
 
     public static SecurityNetwork Unknown => new("Internet access unknown", "No clear default route. Check your router or cloud firewall.", false, false);
 
@@ -94,7 +107,8 @@ public static class SecurityProfiles
     }
 
     public static IEnumerable<SecurityRecommendation> Plan(SecurityProfile profile, bool exposed, SshAdminOverview? ssh,
-        FirewallStatusViewModel? firewall, IEnumerable<TrustedNetworkEntryViewModel> networks, IEnumerable<SecurityFinding> results)
+        FirewallStatusViewModel? firewall, IEnumerable<TrustedNetworkEntryViewModel> networks, IEnumerable<SecurityFinding> results,
+        bool ipv4Only = false)
     {
         foreach (var f in results.Where(f => f.Result == CheckResult.Attention && f.Href is Updates or Scans or QuickSecurityCheck.Accounts))
             yield return new(f.Title, f.Detail, f.Href, Urgent: true);
@@ -105,6 +119,14 @@ public static class SecurityProfiles
         foreach (var rule in networks.Where(r => r.IsEnabled && !r.IsAuthenticationEnabled)
             .OrderBy(r => SecurityNetwork.IsInternal(r.AddressOrCidr)))
         {
+            if (SecurityNetwork.IsLinkLocalV6(rule.AddressOrCidr))
+            {
+                if (profile == SecurityProfile.High && !ipv4Only)
+                    yield return new($"Require LMS sign-in · {rule.Label}",
+                        $"High requires sign-in for devices on the same link ({rule.AddressOrCidr}).",
+                        QuickSecurityCheck.Interfaces, SecurityStep.SignIn, rule.Id, RuleAddress: rule.AddressOrCidr);
+                continue;
+            }
             var local = SecurityNetwork.IsInternal(rule.AddressOrCidr);
             if (!local || profile == SecurityProfile.High)
                 yield return new($"Require LMS sign-in · {rule.Label}", $"Protect {rule.AddressOrCidr} with LMS account sign-in.",

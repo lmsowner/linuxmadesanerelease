@@ -17,6 +17,7 @@
 @using LinuxMadeSane.Core.Models.MailRelay
 @using Microsoft.AspNetCore.Components.Authorization
 @using Microsoft.AspNetCore.Components.Forms
+@inject LinuxMadeSane.Core.Abstractions.IHostAdministrationContext HostAdmin
 @inject ISecuritySettingsService SecuritySettingsService
 @inject InitialSetupAccessService SetupAccess
 @inject IInfrastructureDiagnosticsService InfrastructureDiagnostics
@@ -42,6 +43,10 @@
         <UiHeroPanel Title="Security" Compact="true" />
     }
 
+    @if (lostAdministratorAccess)
+    {
+        <p role="alert" class="callout error">Administrator access has changed. Reload this page to continue.</p>
+    }
     @if ((Panel is null or RemoteAccessUsersTabValue) && HasAuthenticatedLmsUser && currentUserPasskeyStateLoaded)
     {
         var hasCurrentAccountPasskey = CurrentAccountHasPasskey;
@@ -78,8 +83,8 @@
                     @if (!hasUsableLogin)
                     {
                         <div class="callout warning">
-                            <strong>No LMS sign-in is set up.</strong>
-                            <p>Where network authentication is switched off, devices on that network can administer LMS without signing in.</p>
+                            <strong>No permanent authenticator or passkey is set up.</strong>
+                            <p>Register an authenticator or passkey before leaving setup. Remote access still requires authorisation.</p>
                             <a href="/setup">Set up MFA and a passkey</a>
                         </div>
                     }
@@ -89,7 +94,7 @@
                         <div>
                             <p class="eyebrow">Interface access</p>
                             <h2>Grouped by NIC</h2>
-                            <p class="meta-text">Each local network interface shows the access rules covering its addresses. A rule can allow direct access, require sign-in, or be disabled.</p>
+                            <p class="meta-text">Enabled rules admit connections. Trusted LAN rules allow direct management without signing in. Remote connections still require authorisation.</p>
                         </div>
                     </div>
 
@@ -167,7 +172,7 @@
                                                              Disabled="@IsAnySecurityTrialActive" />
                                             @if (entry.IsEnabled)
                                             {
-                                                <UiCommandButton Label="@(entry.IsAuthenticationEnabled ? "Auth off" : "Auth on")"
+                                                <UiCommandButton Label="@(entry.IsAuthenticationEnabled ? "Enable trust" : "Disable trust")"
                                                                  Glyph="@(entry.IsAuthenticationEnabled ? UiIconGlyph.Disconnect : UiIconGlyph.Connect)"
                                                                  Variant="UiButtonVariant.Action"
                                                                  OnClick="@(() => ToggleAuthenticationAccessAsync(entry))"
@@ -189,7 +194,7 @@
                         <summary>
                             <span>
                                 <strong>@(networkEditor.Id.HasValue ? "Edit access rule" : "Add access rule")</strong>
-                                <span class="meta-text">CIDR rules control direct access, email + OTP, or no access for matching networks.</span>
+                                <span class="meta-text">Trusted LAN rules can allow direct administration without a login. Remote access still requires authorisation.</span>
                             </span>
                             <span class="status-pill neutral">@(page.TrustedNetworks.Count) rules</span>
                         </summary>
@@ -206,7 +211,7 @@
 
                             <div class="field-row">
                                 <UiCheckboxField @bind-Value="networkEditor.IsEnabled" Label="Rule enabled" />
-                                <UiCheckboxField @bind-Value="networkEditor.IsAuthenticationEnabled" Label="Authentication enabled" Helper="Require email plus OTP before allowing access." />
+                                <UiCheckboxField @bind-Value="networkEditor.IsAuthenticationEnabled" Label="Require network authentication" Helper="Clear to allow direct access without sign-in on a trusted LAN." />
                             </div>
 
                             <UiSelectField TValue="NetworkAccessDeniedResponseMode"
@@ -320,17 +325,17 @@
                                                                              OnClick="@(() => ToggleDeniedResponseModeAsync(entry))"
                                                                              Disabled="@IsAnySecurityTrialActive" />
                                                         }
-                                                        @if (!entry.IsBuiltIn && entry.IsEnabled)
+                                                        @if (!entry.IsBuiltIn)
                                                         {
                                                             <UiCommandButton Label="Edit"
                                                                              Glyph="UiIconGlyph.Edit"
                                                                              Variant="UiButtonVariant.Action"
                                                                              OnClick="@(() => BeginNetworkEdit(entry))"
-                                                                             Disabled="@(!entry.IsEnabled || IsAnySecurityTrialActive)" />
+                                                                             Disabled="@IsAnySecurityTrialActive" />
                                                         }
                                                         @if (entry.IsEnabled)
                                                         {
-                                                            <UiCommandButton Label="@(entry.IsAuthenticationEnabled ? "Auth off" : "Auth on")"
+                                                            <UiCommandButton Label="@(entry.IsAuthenticationEnabled ? "Enable trust" : "Disable trust")"
                                                                              Glyph="@(entry.IsAuthenticationEnabled ? UiIconGlyph.Disconnect : UiIconGlyph.Connect)"
                                                                              Variant="UiButtonVariant.Action"
                                                                              OnClick="@(() => ToggleAuthenticationAccessAsync(entry))"
@@ -341,13 +346,13 @@
                                                                          Variant="UiButtonVariant.Action"
                                                                          OnClick="@(() => ToggleTrustedNetworkAsync(entry))"
                                                                          Disabled="@IsAnySecurityTrialActive" />
-                                                        @if (!entry.IsBuiltIn && entry.IsEnabled)
+                                                        @if (!entry.IsBuiltIn)
                                                         {
                                                             <UiCommandButton Label="Delete"
                                                                              Glyph="UiIconGlyph.Delete"
                                                                              Variant="UiButtonVariant.Danger"
                                                                              OnClick="@(() => DeleteTrustedNetworkAsync(entry))"
-                                                                             Disabled="@(!entry.IsEnabled || IsAnySecurityTrialActive)" />
+                                                                             Disabled="@IsAnySecurityTrialActive" />
                                                         }
                                                     </div>
                                                 </div>
@@ -1089,9 +1094,10 @@
                                     }
                                     else
                                     {
+                                        <FirewallRuleApps Rules="firewallStatus.Rules" Context="applicationNames">
                                         <div class="firewall-rule-list">
-                                            <input type="search" class="ui-control-input ufw-rule-search" aria-label="Filter firewall rules" placeholder="Filter by port, IP, interface or comment" @bind="firewallRuleSearch" @bind:event="oninput" />
-                                            @{ var visibleRules = firewallStatus.Rules.Where(MatchesFirewallSearch).ToList(); }
+                                            <input type="search" class="ui-control-input ufw-rule-search" aria-label="Filter firewall rules" placeholder="Filter by app, port, IP, interface or comment" @bind="firewallRuleSearch" @bind:event="oninput" />
+                                            @{ var visibleRules = firewallStatus.Rules.Where(r => MatchesFirewallSearch(r, applicationNames.GetValueOrDefault(r))).ToList(); }
                                             @if (visibleRules.Count == 0)
                                             {
                                                 <p class="meta-text" role="status">No rules match this filter.</p>
@@ -1109,6 +1115,10 @@
                                                         else
                                                         {
                                                             <strong>@rule.Destination</strong>
+                                                        }
+                                                        @if (applicationNames.TryGetValue(rule, out var apps))
+                                                        {
+                                                            <span class="meta-text">Matching ports · @apps</span>
                                                         }
                                                         @if (!string.IsNullOrWhiteSpace(rule.Comment))
                                                         {
@@ -1158,6 +1168,7 @@
                                                 </div>
                                             }
                                         </div>
+                                        </FirewallRuleApps>
                                     }
                                 </section>
 
@@ -1424,9 +1435,9 @@ Test-ApplicationAccessPolicy -Identity serviceaccount@example.com -AppId &lt;cli
     private bool isLoadingFirewall;
     private bool isChangingFirewall;
     private string firewallRuleSearch = string.Empty;
-    private bool MatchesFirewallSearch(FirewallRuleViewModel rule) =>
+    private bool MatchesFirewallSearch(FirewallRuleViewModel rule, string? apps) =>
         string.IsNullOrWhiteSpace(firewallRuleSearch) ||
-        $"{rule.Destination} {rule.Action} {rule.Source} {rule.Comment}".Contains(firewallRuleSearch.Trim(), StringComparison.OrdinalIgnoreCase);
+        $"{rule.Destination} {rule.Action} {rule.Source} {rule.Comment} {apps}".Contains(firewallRuleSearch.Trim(), StringComparison.OrdinalIgnoreCase);
 
     private bool firewallAutoRollbackEnabled = true;
     private bool hasCheckedFirewallBrowserIp;
@@ -1446,7 +1457,8 @@ Test-ApplicationAccessPolicy -Identity serviceaccount@example.com -AppId &lt;cli
     private int? editingFirewallRuleNumber;
     private Guid? editingDisabledFirewallRuleId;
     private ClaimsPrincipal? currentPrincipal;
-    private bool circuitAccessAlreadyAuthorized;
+    private bool lostAdministratorAccess;
+    private bool consoleRecovery;
     private string messagingTestRecipient = string.Empty;
     private readonly Dictionary<Guid, int> sessionLifetimeEditors = new();
     private readonly Dictionary<Guid, string> linuxUsernameEditors = new();
@@ -1490,13 +1502,19 @@ Test-ApplicationAccessPolicy -Identity serviceaccount@example.com -AppId &lt;cli
 
     private bool HasAuthenticatedLmsUser =>
         currentPrincipal?.Identity?.IsAuthenticated == true &&
-        Guid.TryParse(currentPrincipal.FindFirstValue(ClaimTypes.NameIdentifier), out _);
+        Guid.TryParse(currentPrincipal.FindFirstValue(ClaimTypes.NameIdentifier), out var account) && account != Guid.Empty;
 
-    private bool HasAdministratorAccess =>
-        HasAuthenticatedLmsUser || currentAccess.IsTrusted || circuitAccessAlreadyAuthorized;
+    private bool HasAdministratorAccess { get; set; }
+
+    private async Task<bool> RecheckAdministratorAsync()
+    {
+        HasAdministratorAccess = await HostAdmin.GetAdministratorIdAsync() is not null;
+        lostAdministratorAccess = !HasAdministratorAccess;
+        return HasAdministratorAccess;
+    }
 
     private bool IsLocalAdministratorSession =>
-        !HasAuthenticatedLmsUser && (currentAccess.IsTrusted || circuitAccessAlreadyAuthorized);
+        !HasAuthenticatedLmsUser && consoleRecovery;
 
     private string CurrentAccountEmail =>
         currentPrincipal?.FindFirstValue(ClaimTypes.Email) ??
@@ -1547,6 +1565,8 @@ Test-ApplicationAccessPolicy -Identity serviceaccount@example.com -AppId &lt;cli
             : await AuthenticationStateTask;
         var httpContext = ResolveHttpContext();
         currentPrincipal = authenticationState?.User ?? httpContext?.User;
+        HasAdministratorAccess = await HostAdmin.GetAdministratorIdAsync() is not null;
+        consoleRecovery = ManagementAccess.ConsoleRecovery(httpContext);
     }
 
     private async Task LoadInitialSettingsAsync()
@@ -1627,20 +1647,12 @@ Test-ApplicationAccessPolicy -Identity serviceaccount@example.com -AppId &lt;cli
             cachedAccess is TrustedNetworkAccessResult authorizedAccess)
         {
             currentAccess = authorizedAccess;
-            circuitAccessAlreadyAuthorized = authorizedAccess.IsAllowed || authorizedAccess.IsTrusted;
         }
         else if (httpContext is not null)
         {
             currentAccess = await TrustedNetworkAccessService.EvaluateAsync(
                 httpContext.Connection.RemoteIpAddress,
                 httpContext.Request.Host.Host);
-            circuitAccessAlreadyAuthorized = currentAccess.IsAllowed || currentAccess.IsTrusted;
-        }
-        else
-        {
-            // Interactive Server circuits often lose HttpContext after the page/circuit was already
-            // admitted by middleware. Do not reclassify that as "not an administrator".
-            circuitAccessAlreadyAuthorized = true;
         }
     }
 
@@ -1770,6 +1782,7 @@ Test-ApplicationAccessPolicy -Identity serviceaccount@example.com -AppId &lt;cli
 
     private async Task InstallFirewallAsync()
     {
+        if (!await RecheckAdministratorAsync()) return;
         if (!HasAdministratorAccess || isChangingFirewall || IsAnySecurityTrialActive)
         {
             return;
@@ -1959,6 +1972,7 @@ Test-ApplicationAccessPolicy -Identity serviceaccount@example.com -AppId &lt;cli
 
     private async Task StartFirewallChangeAsync(Func<Task<FirewallTrialViewModel>> startAction)
     {
+        if (!await RecheckAdministratorAsync()) return;
         if (!HasAdministratorAccess || isChangingFirewall || IsAnySecurityTrialActive)
         {
             return;
@@ -2005,6 +2019,7 @@ Test-ApplicationAccessPolicy -Identity serviceaccount@example.com -AppId &lt;cli
 
     private async Task KeepFirewallTrialAsync()
     {
+        if (!await RecheckAdministratorAsync()) return;
         if (ActiveFirewallTrial is not { } trial)
         {
             return;
@@ -2031,6 +2046,7 @@ Test-ApplicationAccessPolicy -Identity serviceaccount@example.com -AppId &lt;cli
 
     private async Task RevertFirewallTrialAsync()
     {
+        if (!await RecheckAdministratorAsync()) return;
         if (ActiveFirewallTrial is not { } trial)
         {
             return;
@@ -2210,6 +2226,7 @@ Test-ApplicationAccessPolicy -Identity serviceaccount@example.com -AppId &lt;cli
 
     private async Task SaveMessagingAsync()
     {
+        if (!await RecheckAdministratorAsync()) return;
         isSavingMessaging = true;
         messagingMessage = null;
         messagingMessageIsError = false;
@@ -2240,6 +2257,7 @@ Test-ApplicationAccessPolicy -Identity serviceaccount@example.com -AppId &lt;cli
 
     private async Task SendMessagingTestAsync()
     {
+        if (!await RecheckAdministratorAsync()) return;
         isSendingMessagingTest = true;
         messagingMessage = null;
         messagingMessageIsError = false;
@@ -2266,6 +2284,7 @@ Test-ApplicationAccessPolicy -Identity serviceaccount@example.com -AppId &lt;cli
 
     private async Task SaveNetworkAsync()
     {
+        if (!await RecheckAdministratorAsync()) return;
         if (TryBuildRiskTrial(
                 networkEditor.Id,
                 networkEditor.Label,
@@ -2334,6 +2353,7 @@ Test-ApplicationAccessPolicy -Identity serviceaccount@example.com -AppId &lt;cli
 
     private async Task ToggleDeniedResponseModeAsync(TrustedNetworkEntryViewModel entry)
     {
+        if (!await RecheckAdministratorAsync()) return;
         try
         {
             var nextMode = UsesEmptyNotFoundResponse(entry)
@@ -2355,6 +2375,7 @@ Test-ApplicationAccessPolicy -Identity serviceaccount@example.com -AppId &lt;cli
 
     private async Task ToggleTrustedNetworkAsync(TrustedNetworkEntryViewModel entry)
     {
+        if (!await RecheckAdministratorAsync()) return;
         var targetEnabled = !entry.IsEnabled;
         if (TryBuildRiskTrial(
                 entry.Id,
@@ -2395,6 +2416,7 @@ Test-ApplicationAccessPolicy -Identity serviceaccount@example.com -AppId &lt;cli
 
     private async Task ToggleAuthenticationAccessAsync(TrustedNetworkEntryViewModel entry)
     {
+        if (!await RecheckAdministratorAsync()) return;
         var targetAuthenticationEnabled = !entry.IsAuthenticationEnabled;
         if (TryBuildRiskTrial(
                 entry.Id,
@@ -2422,7 +2444,7 @@ Test-ApplicationAccessPolicy -Identity serviceaccount@example.com -AppId &lt;cli
         try
         {
             await SecuritySettingsService.SetTrustedNetworkAuthenticationEnabledAsync(entry.Id, !entry.IsAuthenticationEnabled);
-            networkMessage = entry.IsAuthenticationEnabled ? "Authenticated access disabled." : "Authenticated access enabled.";
+            networkMessage = entry.IsAuthenticationEnabled ? "Trust enabled for direct LAN access." : "Sign-in required.";
             networkMessageIsError = false;
             await LoadAsync();
         }
@@ -2435,8 +2457,14 @@ Test-ApplicationAccessPolicy -Identity serviceaccount@example.com -AppId &lt;cli
 
     private async Task DeleteTrustedNetworkAsync(TrustedNetworkEntryViewModel entry)
     {
+        if (!await RecheckAdministratorAsync()) return;
         try
         {
+            if (entry.IsBuiltIn || IsAnySecurityTrialActive || !HasAdministratorAccess) return;
+            if (!entry.IsEnabled && !await JS.InvokeAsync<bool>("confirm",
+                $"Delete the disabled rule for {entry.AddressOrCidr}? A broader rule may allow these clients to connect."))
+                return;
+
             await SecuritySettingsService.DeleteTrustedNetworkAsync(entry.Id);
             networkMessage = "Access rule deleted.";
             networkMessageIsError = false;
@@ -2682,8 +2710,8 @@ Test-ApplicationAccessPolicy -Identity serviceaccount@example.com -AppId &lt;cli
         }
 
         return entry.IsAuthenticationEnabled
-            ? "Email plus OTP is required before access is allowed."
-            : "Straight through on this interface with no sign-in prompt.";
+            ? "Sign-in is required on this interface."
+            : "Direct LAN access is allowed without sign-in.";
     }
 
     private static string GetTrustedNetworkAccessPillClass(TrustedNetworkEntryViewModel entry)
@@ -2697,7 +2725,7 @@ Test-ApplicationAccessPolicy -Identity serviceaccount@example.com -AppId &lt;cli
     }
 
     private static string GetTrustedNetworkAuthPillText(TrustedNetworkEntryViewModel entry) =>
-        entry.IsAuthenticationEnabled ? "Auth on" : "Auth off";
+        entry.IsAuthenticationEnabled ? "Sign-in" : "Trusted";
 
     private static bool UsesEmptyNotFoundResponse(TrustedNetworkEntryViewModel entry) =>
         entry.DeniedResponseMode == NetworkAccessDeniedResponseMode.EmptyNotFound;
@@ -2791,7 +2819,7 @@ Test-ApplicationAccessPolicy -Identity serviceaccount@example.com -AppId &lt;cli
 
         if (consoleRecoveryAffected)
         {
-            detailParts.Add("Direct localhost recovery is unavailable during the test.");
+            detailParts.Add("Localhost trust is restricted during the test. Keep console recovery available.");
         }
 
         detail = string.Join(' ', detailParts);
@@ -2881,7 +2909,7 @@ Test-ApplicationAccessPolicy -Identity serviceaccount@example.com -AppId &lt;cli
     private static string DescribePlannedAccess(PlannedAccessOutcome outcome) =>
         outcome switch
         {
-            PlannedAccessOutcome.FullAccess => "Full access",
+            PlannedAccessOutcome.FullAccess => "Trusted LAN access",
             PlannedAccessOutcome.LoginRequired => "Login required",
             _ => "No access"
         };
@@ -2969,6 +2997,7 @@ Test-ApplicationAccessPolicy -Identity serviceaccount@example.com -AppId &lt;cli
 
     private async Task KeepNetworkTrialAsync()
     {
+        if (!await RecheckAdministratorAsync()) return;
         if (activeNetworkTrialId is not { } trialId ||
             pendingNetworkTrialCommit is not { } commitAction ||
             NetworkAccessTrialService.GetActive()?.Id != trialId)
@@ -3000,6 +3029,7 @@ Test-ApplicationAccessPolicy -Identity serviceaccount@example.com -AppId &lt;cli
 
     private async Task RevertNetworkTrialAsync()
     {
+        if (!await RecheckAdministratorAsync()) return;
         if (activeNetworkTrialId is { } trialId)
         {
             NetworkAccessTrialService.End(trialId);
@@ -3035,6 +3065,7 @@ Test-ApplicationAccessPolicy -Identity serviceaccount@example.com -AppId &lt;cli
 
     private async Task CreateUserAsync()
     {
+        if (!await RecheckAdministratorAsync()) return;
         userFeedback = new(null, "Registering account…", "info");
         isSavingUser = true;
 
@@ -3061,6 +3092,7 @@ Test-ApplicationAccessPolicy -Identity serviceaccount@example.com -AppId &lt;cli
 
     private async Task ToggleUserAsync(SecurityUserViewModel user)
     {
+        if (!await RecheckAdministratorAsync()) return;
         userFeedback = new(user.Id, "Updating account…", "info");
         try
         {
@@ -3090,6 +3122,7 @@ Test-ApplicationAccessPolicy -Identity serviceaccount@example.com -AppId &lt;cli
 
     private async Task DeleteUserAsync(SecurityUserViewModel user)
     {
+        if (!await RecheckAdministratorAsync()) return;
         userFeedback = new(user.Id, "Deleting account…", "info");
         try
         {
@@ -3168,6 +3201,7 @@ Test-ApplicationAccessPolicy -Identity serviceaccount@example.com -AppId &lt;cli
 
     private async Task SaveUserSettingsAsync(SecurityUserViewModel user)
     {
+        if (!await RecheckAdministratorAsync()) return;
         userFeedback = new(user.Id, "Saving account settings…", "info");
         var linuxUsername = GetLinuxUsernameEditor(user).Trim();
         if (string.IsNullOrWhiteSpace(linuxUsername))

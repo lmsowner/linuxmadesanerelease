@@ -803,6 +803,7 @@ public sealed class SqliteDatabaseInitializer(
             """;
 
         await dbContext.Database.ExecuteSqlRawAsync(routesSql, cancellationToken);
+        await EnsureColumnExistsAsync("edge_gateway_routes", "VirtualMachineId", "TEXT NULL", cancellationToken);
         await EnsureColumnExistsAsync("edge_gateway_routes", "UsePublicHostHeader", "INTEGER NOT NULL DEFAULT 1", cancellationToken);
         await EnsureColumnExistsAsync("edge_gateway_routes", "StripPathPrefix", "INTEGER NOT NULL DEFAULT 1", cancellationToken);
         await EnsureColumnExistsAsync("edge_gateway_routes", "ForwardPathPrefix", "INTEGER NOT NULL DEFAULT 0", cancellationToken);
@@ -1643,6 +1644,8 @@ public sealed class SqliteDatabaseInitializer(
             """;
 
         await dbContext.Database.ExecuteSqlRawAsync(chatCheckpointsIndexSql, cancellationToken);
+
+        await dbContext.Database.ExecuteSqlRawAsync(SqliteAiChatRunRecovery.CreateIndexSql, cancellationToken);
 
         const string chatRunsThreadUpdatedIndexSql = """
             CREATE INDEX IF NOT EXISTS IX_ai_chat_runs_ThreadId_UpdatedAtUtc

@@ -289,6 +289,25 @@ public sealed class LocalFileBrowsingService(
         return Task.FromResult(normalizedPath);
     }
 
+    public Task DeleteListedItemAsync(string workingDirectory, SftpItem expected, CancellationToken cancellationToken = default)
+    {
+        var path = ValidateListedItem(workingDirectory, expected, cancellationToken);
+        EnsureMutablePath(path);
+        return DeleteAsync(workingDirectory, path, expected.ItemType == SftpItemType.Folder, cancellationToken);
+    }
+
+    internal static string ValidateListedItem(string workingDirectory, SftpItem expected, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var path = LocalFileBrowsingSupport.NormalizePath(workingDirectory, expected.FullPath);
+        // One fresh stat per target. Do not rescan a large parent directory per selection.
+        FileSystemInfo current = Directory.Exists(path) ? new DirectoryInfo(path) : new FileInfo(path);
+        if (expected.SizeUnavailable || !current.Exists || LocalFileBrowsingSupport.MapItem(current) != expected)
+            throw new InvalidOperationException("The local item changed. Refresh the folder and select it again.");
+
+        return path;
+    }
+
     public Task DeleteAsync(
         string workingDirectory,
         string path,

@@ -9,7 +9,9 @@ namespace LinuxMadeSane.Web.Services;
 public static class FirewallClientIpResolver
 {
     public static bool ShouldCheckCloudflare(string requestHost) =>
-        !IsLoopbackHost(requestHost) && !IPAddress.TryParse(requestHost.Trim('[', ']'), out _);
+        requestHost.TrimEnd('.').Contains('.') &&
+        !requestHost.TrimEnd('.').EndsWith(".local", StringComparison.OrdinalIgnoreCase) &&
+        !IPAddress.TryParse(requestHost.TrimEnd('.').Trim('[', ']'), out _);
 
     public static string? Resolve(string? connectionAddress, string requestHost, string? browserAddress)
     {

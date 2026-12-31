@@ -6,6 +6,7 @@ namespace LinuxMadeSane.Infrastructure.Persistence.Entities;
 public sealed class EdgeGatewayRouteEntity
 {
     public Guid Id { get; set; }
+    public Guid? VirtualMachineId { get; set; }
     public bool Enabled { get; set; }
     public string DisplayName { get; set; } = string.Empty;
     public string Hostname { get; set; } = string.Empty;

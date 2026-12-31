@@ -5,10 +5,15 @@
 @using LinuxMadeSane.Application.Contracts.HomeLab
 @inject LocalContainerService Containers
 
+@if (pendingImage is { } update)
+{
+    <ContainerImageUpdate Name="@update.Container.Name" Image="@update.Container.Image" Busy="@Busy"
+                          Confirm="UpdateImageAsync" Cancel="@(() => { if (!Busy) pendingImage = null; })" />
+}
 <section class="surface-card stack-list" aria-label="Local containers">
     <p class="helper-text">LMS provides basic controls for containers on this host. Full Docker management is outside its scope. For day-to-day administration, use a dedicated Docker manager such as Portainer or Dockge.</p>
     <div class="toolbar-row container-toolbar">
-        <label>Find containers <input @bind="search" @bind:event="oninput" placeholder="Name, image, state or IP" /></label>
+        <label>Find containers <input @bind="search" @bind:event="oninput" disabled="@(!RendererInfo.IsInteractive)" placeholder="Name, image, state or IP" /></label>
         <UiIconButton Label="Refresh containers" Glyph="UiIconGlyph.Refresh" Disabled="@Busy" OnClick="RefreshAsync" />
         <UiButton Size="UiButtonSize.Medium" Variant="UiButtonVariant.PrimaryMuted" Title="Install container"
                   Disabled="@(Busy || status != DockerAvailability.Ready)" OnClick="OpenInstall">
@@ -114,6 +119,10 @@
                             {
                                 @if (!item.ManualStartup || item.Running || item.State == "restarting")
                                 { <UiCommandButton Label="Disable" Glyph="UiIconGlyph.Interrupt" Disabled="@Busy" OnClick="@(() => DisableAsync(row))" /> }
+                                @if (row.CanUpdateImage && (!row.ManagedAppId.HasValue || OnUpdateHomeLab.HasDelegate))
+                                {
+                                    <UiCommandButton Label="Update image" Glyph="UiIconGlyph.Refresh" Disabled="@Busy" OnClick="@(() => ReviewImageAsync(row))" />
+                                }
                                 <UiCommandButton Label="Edit configuration" Glyph="UiIconGlyph.Edit" Disabled="@Busy" OnClick="@(() => OpenConfiguration(row))" />
                                 <UiCommandButton Label="Delete" Glyph="UiIconGlyph.Delete" Disabled="@Busy" OnClick="@(() => AskDelete(row))" />
                                 @if (row.Owner == "Home Lab" || row.CanEdit)
@@ -272,7 +281,7 @@
             Disabled="@(Busy || installing && (importError != null || string.IsNullOrWhiteSpace(image) || string.IsNullOrWhiteSpace(name)) || editing?.Container.Running == true && !confirmed)" OnClick="SaveAsync" /><UiCommandButton Size="UiButtonSize.Medium" Label="Cancel" Glyph="UiIconGlyph.Clear" Disabled="@Busy" OnClick="ResetDetails" />@Feedback</div>;
     [Parameter] public RenderFragment<string>? HomeLabEditor { get; set; }
     [Parameter] public bool ParentBusy { get; set; }
-    private bool Busy => busy || ParentBusy;
+    private bool Busy => !RendererInfo.IsInteractive || busy || ParentBusy;
     private bool showingPorts, showHomeLab, showConfiguration;
     private void ResetDetails()
     {
@@ -311,6 +320,39 @@
     private readonly List<Port> ports = [];
     private readonly List<Variable> environment = [];
     [Parameter] public IReadOnlyList<HomeLabRecipeListenInterface> Interfaces { get; set; } = [];
+    [Parameter] public EventCallback<Guid> OnUpdateHomeLab { get; set; }
+    private ContainerRow? pendingImage;
+
+    private Task ReviewImageAsync(ContainerRow row)
+    {
+        if (row.ManagedAppId is Guid appId)
+        {
+            ResetDetails();
+            return OnUpdateHomeLab.InvokeAsync(appId);
+        }
+        SelectRow(row);
+        pendingImage = row;
+        return Task.CompletedTask;
+    }
+
+    public Task RefreshImagesAsync()
+    {
+        ResetDetails();
+        return LoadAsync();
+    }
+
+    private Task UpdateImageAsync() => Work("Updating image…", async () =>
+    {
+        if (pendingImage is not { } row) return;
+        try
+        {
+            var changed = await Containers.UpdateImageAsync(row.Container.Id);
+            await RefreshImagesAsync();
+            message = changed ? $"{row.Container.Name} updated." : $"{row.Container.Name} is up to date.";
+        }
+        finally { pendingImage = null; }
+    });
+
     [Parameter] public EventCallback<string> OnEditHomeLab { get; set; }
     private bool editDetails;
     private List<ContainerRow> rows = [];
@@ -343,7 +385,10 @@
     private IEnumerable<ContainerRow> Filtered => rows.Where(r => string.Join(' ', r.Container.Name, r.Container.Image, StateLabel(r.Container.State), r.Container.State, r.Owner).Contains(search, StringComparison.OrdinalIgnoreCase) ||
         r.Container.Addresses.Any(a => a.Address.Contains(search, StringComparison.OrdinalIgnoreCase)));
     private RenderFragment Feedback => @<span role="status" class="@(error ? "callout warning" : "meta-text")">@message</span>;
-    protected override Task OnInitializedAsync() => RefreshAsync();
+    // Avoid duplicate privileged Docker reads during prerender. Only show
+    // actionable rows once the interactive circuit owns their handlers.
+    protected override Task OnInitializedAsync() =>
+        RendererInfo.IsInteractive ? RefreshAsync() : Task.CompletedTask;
     private async Task LoadAsync() => (status, rows) = await Containers.ListAsync();
     public async Task RefreshHomeLabEditorAsync(string name)
     {

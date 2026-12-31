@@ -1,0 +1,177 @@
+@* Copyright (c) 2026 LMS Developer. See LICENSE.md. *@
+@using LinuxMadeSane.Web.Services.Virtualisation
+@using LinuxMadeSane.Application.Interfaces
+@inject GuestConnections Connections
+@inject NavigationManager Navigation
+@implements IDisposable
+
+<div class="stack-tight">
+    <div class="toolbar-row">
+        <UiCommandButton Label="Check connections" Glyph="UiIconGlyph.Connection" Disabled="busy" OnClick="LoadAsync" />
+        <UiCommandButton Label="Managed servers" Glyph="UiIconGlyph.NetworkMount" Href="/hosts" />
+    </div>
+    @if (error != null)
+    {
+        <p class="callout error" role="alert">@error</p>
+    }
+    @if (busy) { <p class="meta-text" role="status">Checking access…</p> }
+    @if (routes.Length > 0)
+    {
+        <p>Edge Gateway · @string.Join(", ", routes). Review these routes before changing the network or deleting this machine.</p>
+        <UiCommandButton Label="Manage services" Glyph="UiIconGlyph.Website" Href="/edge-gateway" />
+    }
+    @if (editor != null)
+    {
+        <ManagedHostEditorDialog IsOpen="true" Editor="editor" IsBusy="busy" OnClose="@(() => editor = null)"
+                                 TestGuestLogin="TestLoginAsync" OnSave="SaveAsync" />
+    }
+    else if (addresses is { Length: 0 })
+    {
+        <p class="meta-text">No private address was confirmed by libvirt. Check the console or use Hosts for a bridged or static address. Network access stays unchanged.</p>
+    }
+    else if (addresses != null)
+    {
+        <UiSelectField TValue="string" Label="Guest address from DHCP" @bind-Value="address" @bind-Value:after="AddressChangedAsync" Compact="true" Disabled="busy">
+            @foreach (var ip in addresses) { <option value="@ip">@ip</option> }
+        </UiSelectField>
+        <p class="meta-text">Confirm this address in the console. Reserve it before publishing so the service stays with this machine.</p>
+        <div class="toolbar-row">
+            <UiCommandButton Label="Publish service" Glyph="UiIconGlyph.Website" Disabled="busy" OnClick="PublishAsync" />
+            <span class="meta-text">Opens a draft in Edge Gateway. Nothing is published yet.</span>
+        </div>
+        @if (login == null)
+        {
+            <p>Read the public host key directly from this machine through the guest agent, then confirm it below.</p>
+            <UiCommandButton Label="Read key from guest" Glyph="UiIconGlyph.Key" Disabled="busy" OnClick="ReadKey" />
+            <details><summary>Without a guest agent</summary>
+                <p>In the guest console, run <code>cat /etc/ssh/ssh_host_ed25519_key.pub</code> and paste the public key below.</p>
+            </details>
+            <UiNumberField TValue="int" Label="SSH port" @bind-Value="port" Compact="true" Disabled="busy" />
+            <UiTextField Label="Public host key" @bind-Value="key" Placeholder="ssh-ed25519 …" Compact="true" Disabled="busy" maxlength="1024" />
+            <div class="toolbar-row">
+                <UiCommandButton Label="Trust this host key" Glyph="UiIconGlyph.Key" Disabled="@(busy || string.IsNullOrWhiteSpace(key))" OnClick="ConfirmAsync" />
+                <span class="meta-text">Saves the key for @address on port @port. LMS refuses a different saved key.</span>
+            </div>
+        }
+        else
+        {
+            @if (login.Hosts.Length == 0)
+            {
+                <p class="meta-text">SSH identity saved. Add the machine to managed servers to open its terminal and files.</p>
+            }
+            @foreach (var host in login.Hosts)
+            {
+                <p><strong>@host.Name</strong> · @host.Address · port @host.Port</p>
+                <div class="toolbar-row">
+                    @if (host.Terminal)
+                    {
+                        <UiCommandButton Label="Open terminal" Glyph="UiIconGlyph.Terminal" Href="@($"/local-workspace/terminal?hostId={host.Id}")"
+                                         Target="_blank" Rel="noopener noreferrer"
+                                         OnClientClick="if(window.lmsTerminalWindow?.openPopup(this.href,this.target))return false;" />
+                    }
+                    <UiCommandButton Label="Browse files" Glyph="UiIconGlyph.Files" Href="@($"/file-browser-window?hostId={host.Id}")"
+                                     Target="_blank" Rel="noopener noreferrer"
+                                     OnClientClick="if(window.lmsTerminalWindow?.openPopup(this.href,this.target))return false;" />
+                    <UiCommandButton Label="Manage server" Glyph="UiIconGlyph.Edit" Href="@($"/hosts/{host.Id}")" />
+                    @if (host.Desktop) { <DesktopViewButton HostId="host.Id" /> }
+                </div>
+            }
+            <div class="toolbar-row">
+                <UiCommandButton Label="Add to managed servers" Glyph="UiIconGlyph.Plus" Disabled="busy" OnClick="AddHost" />
+                <UiCommandButton Label="Change SSH port" Glyph="UiIconGlyph.Edit" Disabled="busy" OnClick="ClearKey" />
+            </div>
+        }
+    }
+</div>
+
+@code {
+    [Parameter, EditorRequired] public GuestInfo Guest { get; set; } = default!;
+    private string[] routes = [];
+    private string[]? addresses;
+    private GuestLogin? login;
+    private string address = "";
+    private int port = 22;
+    private string? key, error;
+    private bool busy;
+    private ManagedHostEditor? editor;
+    private readonly CancellationTokenSource lifetime = new();
+
+    private async Task RunAsync(Func<CancellationToken, Task> action)
+    {
+        if (busy) return;
+        busy = true;
+        error = null;
+        try { await action(lifetime.Token); }
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+        catch (Renci.SshNet.Common.SshConnectionException)
+        {
+            error = "This SSH key does not match the saved identity. Verify the address and key in the guest console. The saved key was left unchanged.";
+        }
+        catch (InvalidOperationException ex) { error = ex.Message; }
+        catch { error = "Could not confirm access. Check your permissions, the machine’s address and its saved SSH identity."; }
+        finally { busy = false; }
+    }
+
+    private void ClearKey() { key = null; login = null; editor = null; }
+    private Task LoadAsync() => RunAsync(async token =>
+    {
+        ClearKey();
+        addresses = null;
+        routes = await Connections.LinkedRouteNamesAsync(Guest.Id, token);
+        addresses = Guest.State == "running" ? await Connections.LeasesAsync(Guest.Id, token) : [];
+        address = addresses.FirstOrDefault() ?? "";
+        await FindLoginAsync(token);
+    });
+
+    private Task AddressChangedAsync() => RunAsync(FindLoginAsync);
+
+    private async Task FindLoginAsync(CancellationToken token)
+    {
+        ClearKey();
+        port = 22;
+        if (string.IsNullOrEmpty(address)) return;
+        try
+        {
+            login = await Connections.FindLoginAsync(Guest.Id, address, token);
+            if (login != null) port = login.Port;
+        }
+        catch (InvalidOperationException)
+        {
+            error = "Could not confirm the saved connection. Check the guest agent or verify the key in the guest console.";
+        }
+    }
+
+    private Task ReadKey() => RunAsync(async token =>
+    {
+        key = null;
+        try { key = await Connections.ReadKeyAsync(Guest.Id, address, token); }
+        catch (InvalidOperationException) { error = "The guest agent could not read the public key. Wait for setup to finish or use the guest console."; }
+    });
+
+    private Task ConfirmAsync() => RunAsync(async token =>
+    {
+        login = await Connections.ConfirmKeyAsync(Guest.Id, address, port, key ?? "", token);
+        key = null;
+    });
+
+    private Task PublishAsync() => RunAsync(async token =>
+        Navigation.NavigateTo(await Connections.DraftAsync(Guest, address, token), forceLoad: true));
+
+    private void AddHost() => editor = new ManagedHostEditor
+    {
+        Name = Guest.Name, Hostname = address, Port = port, PrimaryAuthenticationType = AuthenticationType.PrivateKey,
+        Description = $"LMS virtual machine {Guest.Id:D}"
+    };
+
+    private Task<LinuxMadeSane.Core.Models.HostConnectionTestResult> TestLoginAsync() =>
+        Connections.TestLoginAsync(login!, editor!, lifetime.Token);
+
+    private Task SaveAsync() => RunAsync(async token =>
+    {
+        var saved = await Connections.AddHostAsync(login!, editor!, token);
+        editor = null;
+        login = login! with { Hosts = [saved, .. login.Hosts] };
+    });
+
+    public void Dispose() { lifetime.Cancel(); lifetime.Dispose(); }
+}

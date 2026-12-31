@@ -50,7 +50,7 @@ public sealed class ApplicationUpdateHostedService(
                     var status = await updateService.CheckForUpdatesAsync(stoppingToken);
                     if (options.InstallAutomatically && status.IsUpdateAvailable)
                     {
-                        await updateService.InstallLatestAsync(stoppingToken);
+                        await updateService.InstallLatestAsync(stoppingToken, scheduled: status);
                     }
                 }
             }

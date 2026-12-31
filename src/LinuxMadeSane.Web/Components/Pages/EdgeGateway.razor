@@ -14,6 +14,7 @@
 @using LinuxMadeSane.Core.Models.Cloudflare
 @using LinuxMadeSane.Core.Models.EdgeGateway
 @using LinuxMadeSane.Web.NativeWorkspace
+@using LinuxMadeSane.Web.Services.Virtualisation
 @using Microsoft.Extensions.DependencyInjection
 @inject IConfiguration Configuration
 @inject IEdgeGatewayStore AccessRouteStore
@@ -44,6 +45,30 @@
         </section>
     }
 
+    @if (guestDraft != null && dashboard != null)
+    {
+        <section class="surface-subcard edge-message">
+            <strong>Publish service · @guestDraft.Name · @guestDraft.Address</strong>
+            @if (CloudflareDomains.Any(d => d.CanAddApps))
+            {
+                <div class="toolbar-row">
+                    <UiSelectField TValue="string" Label="Domain" Compact="true" @bind-Value="draftDomain">
+                        <option value="">Choose a domain</option>
+                        @foreach (var domain in CloudflareDomains.Where(d => d.CanAddApps))
+                        {
+                            <option value="@domain.DomainName">@domain.DomainName</option>
+                        }
+                    </UiSelectField>
+                    <UiCommandButton Label="Review service" Glyph="UiIconGlyph.Website" Disabled="@(!CanCreateAppForDomain(draftDomain))" OnClick="PrepareGuestRouteAsync" />
+                </div>
+                <p class="meta-text">Use an unused public hostname. The service starts disabled and requires LMS sign-in. This draft expires after five minutes.</p>
+            }
+            else
+            {
+                <p class="meta-text">Set up a domain relay before publishing a service.</p>
+            }
+        </section>
+    }
     @if (workspaceDraft != null && dashboard != null)
     {
         <section class="surface-subcard edge-message">
@@ -967,7 +992,14 @@
                                     }
                                     @if (routeMappingReview is { HasConflict: true } review)
                                     {
-                                        <EdgeGatewayMappingConflict Review="@review" Target="@BuildPreviewTarget()" @bind-Confirmed="confirmEditorMappingOverwrite" Busy="@isSavingRoute" />
+                                        @if (EditingGuest)
+                                        {
+                                            <small class="edge-subdomain-conflict" role="alert">Choose an unused hostname to keep existing services working.</small>
+                                        }
+                                        else
+                                        {
+                                            <EdgeGatewayMappingConflict Review="@review" Target="@BuildPreviewTarget()" @bind-Confirmed="confirmEditorMappingOverwrite" Busy="@isSavingRoute" />
+                                        }
                                     }
                                 </div>
                             </ChildContent>
@@ -981,6 +1013,7 @@
                         <UiSelectField TValue="EdgeGatewayAuthMode" @bind-Value="routeEditor.AuthMode" @bind-Value:after="ApplyWorkspaceVerification" Label="Access policy" Compact="true">
                             @foreach (var mode in AuthModeOptions)
                             {
+                                if (routeEditor.VirtualMachineId.HasValue && mode != EdgeGatewayAuthMode.RequireMfa) continue;
                                 @if (routeEditor.AuthMode == mode || (mode != EdgeGatewayAuthMode.Workspace || WorkspaceConfigured) &&
                                      (mode != EdgeGatewayAuthMode.ApplicationWorkspace || LinuxMadeSane.Web.NativeWorkspace.Endpoints.Origin(Configuration) != null))
                                 {
@@ -1063,7 +1096,7 @@
                         </div>
                         <div class="edge-editor-field">
                             <UiFieldInfo Title="Target host" Text="The internal hostname or LAN IP of the app. Use its local address, not the public hostname." />
-                        <UiTextField @bind-Value="routeEditor.TargetHost" Label="Target host" Placeholder="192.0.2.20" Compact="true" />
+                        <UiTextField @bind-Value="routeEditor.TargetHost" Label="Target host" Placeholder="192.0.2.20" Compact="true" Disabled="@(routeEditor.VirtualMachineId.HasValue)" />
                         </div>
                         <div class="edge-editor-field">
                             <UiFieldInfo Title="Port" Text="The port the internal app listens on." />
@@ -1080,7 +1113,7 @@
                                              Glyph="UiIconGlyph.Search"
                                              Variant="UiButtonVariant.Ghost"
                                              Class="edge-service-find-button"
-                                             Disabled="@isCheckingRouteTarget"
+                                             Disabled="@(isCheckingRouteTarget || routeEditor.VirtualMachineId.HasValue)"
                                              OnClick="@(() => httpPicker!.OpenAsync())" />
                         </div>
                     </div>
@@ -1115,6 +1148,12 @@
 
                     <div class="edge-form-flags">
                         <UiCheckboxField @bind-Value="routeEditor.Enabled" Label="Enabled" Compact="true" />
+                        @if (EditingGuest)
+                        {
+                            <UiCheckboxField @bind-Value="GuestRouteConfirmed" Disabled="@(!routeEditor.Enabled || isSavingRoute)"
+                                Label="@($"Publish {guestDraft!.Name} at {ResolvePreviewExternalUrl()}")"
+                                Helper="@($"Edge Gateway will reach {BuildRouteTargetProbeUrl(routeEditor.TargetHost, routeEditor.TargetPort, routeEditor.TargetScheme)}. Keep this address reserved. LMS sign-in is required.")" />
+                        }
                     </div>
 
                     <details class="edge-advanced-settings">
@@ -1176,7 +1215,7 @@
                         <div class="edge-editor-field">
                             <UiFieldInfo Title="Skip upstream TLS verification" Text="For HTTPS backends with self-signed, local, or mismatched certificates." />
                             <UiCheckboxField @bind-Value="routeEditor.SkipUpstreamTlsVerification"
-                                             Disabled="@(routeEditor.AuthMode == EdgeGatewayAuthMode.ApplicationWorkspace)"
+                                             Disabled="@(EditingGuest || routeEditor.AuthMode == EdgeGatewayAuthMode.ApplicationWorkspace)"
                                              Label="Skip upstream TLS verification"
 
                                              Compact="true"
@@ -1193,7 +1232,7 @@
             </EditForm>
         </ChildContent>
         <Footer>
-            <UiCommandButton Label="@(isSavingRoute ? "Saving and applying..." : routeMappingReview?.HasConflict == true ? "Overwrite mapping and save" : "Save service")" Glyph="UiIconGlyph.Save" Variant="UiButtonVariant.Primary" Type="submit" form="@routeEditorFormId" Disabled="@(isSavingRoute || routeMappingChecking || routeMappingReview?.HasConflict == true && !confirmEditorMappingOverwrite)" />
+            <UiCommandButton Label="@(isSavingRoute ? "Saving and applying..." : EditingGuest ? "Check and publish service" : routeMappingReview?.HasConflict == true ? "Overwrite mapping and save" : "Save service")" Glyph="UiIconGlyph.Save" Variant="UiButtonVariant.Primary" Type="submit" form="@routeEditorFormId" Disabled="@(isSavingRoute || routeMappingChecking || EditingGuest && !GuestRouteConfirmed || routeMappingReview?.HasConflict == true && !confirmEditorMappingOverwrite)" />
             <UiCommandButton Label="Cancel" Glyph="UiIconGlyph.Clear" Variant="UiButtonVariant.Ghost" Disabled="@isSavingRoute" OnClick="CloseRouteModal" />
         </Footer>
     </UiModal>
@@ -1604,6 +1643,7 @@
             var snapshot = await LoadSavedDashboardSnapshotAsync();
             ApplyDashboardSnapshot(snapshot, isLiveSnapshot: false);
             workspaceDraft = ReadWorkspaceDraft();
+            await ReadGuestDraftAsync();
             if (workspaceDraft == null && new Uri(Navigation.Uri).Fragment.StartsWith(WebAppDirectory.DraftFragment, StringComparison.Ordinal))
                 userMessage = "This route draft is unavailable. Check the mode again in Workspace.";
         }
@@ -2256,12 +2296,18 @@
         await RefreshRouteMappingReviewAsync();
     }
 
-    private async Task UseCloudflareDomain(string domainName, WebPublication? app = null)
+    private async Task UseCloudflareDomain(string domainName, WebPublication? app = null, GuestServiceDraft? guest = null)
     {
         routeEditor = await EdgeGatewayService.GetEditorAsync(null);
         ResetRouteSuggestions();
         routeEditor.DomainName = domainName;
-        if (app == null) routeEditor.Hostname = "app";
+        if (guest != null)
+        {
+            guest.Prepare(routeEditor);
+            guestEditor = routeEditor;
+            confirmedGuestRoute = null;
+        }
+        else if (app == null) routeEditor.Hostname = "app";
         else
         {
             routeEditor.DisplayName = app.Name;
@@ -2469,6 +2515,11 @@
 
         try
         {
+            if (EditingGuest)
+            {
+                await PublishGuestRouteAsync();
+                return;
+            }
             if (routeEditor.Enabled && dashboard?.Cloudflare.HasSavedToken == true)
             {
                 var fresh = await EdgeGatewayService.InspectRouteMappingAsync(routeEditor);

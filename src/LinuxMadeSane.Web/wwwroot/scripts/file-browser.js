@@ -76,7 +76,12 @@ window.lmsFileBrowser = (() => {
             if (!g || event.pointerId !== g.pointerId) return;
             if (g.moved) {
                 suppressClick = true;
-                dotNetReference.invokeMethodAsync("OnMarqueeSelectionChangedAsync", g.path, [...g.selected]).catch(() => {});
+                if (g.surface.dataset?.windowed === "true" && (g.toggle || g.add)) {
+                    dotNetReference.invokeMethodAsync("OnMarqueeWindowChangedAsync", g.path,
+                        g.entries.map(row => row.dataset.filePath), [...g.selected]).catch(() => {});
+                } else {
+                    dotNetReference.invokeMethodAsync("OnMarqueeSelectionChangedAsync", g.path, [...g.selected]).catch(() => {});
+                }
                 setTimeout(() => { suppressClick = false; }, 0);
             }
             cleanup();

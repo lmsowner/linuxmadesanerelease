@@ -7,6 +7,7 @@ using System.Security.Claims;
 using System.Net.Http.Json;
 using System.Net.Sockets;
 using System.Text.Json;
+using LinuxMadeSane.Core.Versioning;
 using LinuxMadeSane.Core.Abstractions;
 using LinuxMadeSane.Core.Models;
 using LinuxMadeSane.Infrastructure.Services;
@@ -158,12 +159,39 @@ public sealed class RemoteLmsSshTunnelService(
         }, token);
     }
 
-    public async Task<ApplicationUpdateStatus?> UpdateAsync(Guid hostId, CancellationToken token = default)
+    // The check consumes its own grant. It cannot be reused for installation.
+    public async Task<LmsHostUpdateAvailability> CheckRemoteUpdaterAsync(Guid hostId, CancellationToken token)
+    {
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(token);
+        limit.CancelAfter(TimeSpan.FromSeconds(45));
+        var connection = await WithTunnelAsync(hostId,
+            (tunnel, _) => Task.FromResult(tunnel.ToConnection("/", false)), limit.Token);
+        using var client = httpClientFactory.CreateClient();
+        var origin = new Uri(connection.BaseUrl);
+        var body = await client.GetStringAsync(new Uri(origin, "/healthz"), limit.Token);
+        using var document = JsonDocument.Parse(body);
+        var health = document.RootElement;
+        var version = LmsHostUpdateAvailabilityService.TryReadHealthVersion(body);
+        var channel = health.TryGetProperty("releaseChannel", out var value) && value.ValueKind == JsonValueKind.String
+            ? value.GetString() : null;
+        var original = IsExistingUpdater(health, version, channel);
+        if (version.Length == 0 || channel == null ||
+            !health.TryGetProperty("supportsManagedUpdates", out var supported) || supported.ValueKind != JsonValueKind.True ||
+            !original && (channel is not ("stable" or "preview") ||
+                !health.TryGetProperty("signedCeUpdates", out var flag) || flag.ValueKind != JsonValueKind.True))
+            throw new InvalidOperationException("Check this server’s release settings.");
+        var result = await CheckExistingUpdaterAsync(client, origin, version, channel, limit.Token, original);
+        return new(hostId, result.IsUpdateAvailable ? LmsHostUpdateAvailabilityState.UpdateAvailable : LmsHostUpdateAvailabilityState.Current,
+            version, result.LatestVersion, result.IsUpdateAvailable ? $"Available on this host: {result.LatestVersion}" : $"Installed: {version}")
+            { UsesExistingUpdater = original, ReleaseChannel = channel };
+    }
+
+    public async Task<ApplicationUpdateStatus?> UpdateAsync(Guid hostId, CancellationToken token = default, bool allowExistingUpdater = false)
     {
         var connection = await WithTunnelAsync(hostId,
             (tunnel, _) => Task.FromResult(tunnel.ToConnection("/", false)), token);
         using var client = httpClientFactory.CreateClient();
-        return await UpdateThroughTunnelAsync(client, new Uri(connection.BaseUrl), token);
+        return await UpdateThroughTunnelAsync(client, new Uri(connection.BaseUrl), token, allowExistingUpdater);
     }
 
     public async Task<T> ShareDesktopAsync<T>(Guid hostId, string action, string? sessionId = null, DesktopShareLease? lease = null, CancellationToken token = default)
@@ -340,13 +368,74 @@ public sealed class RemoteLmsSshTunnelService(
         return registered;
     }
 
-    internal static async Task<ApplicationUpdateStatus?> UpdateThroughTunnelAsync(HttpClient client, Uri origin, CancellationToken token = default)
+    internal static bool IsExistingUpdater(JsonElement health, string installed, string? channel) =>
+        health.ValueKind == JsonValueKind.Object && !health.TryGetProperty("signedCeUpdates", out _) &&
+        health.TryGetProperty("supportsManagedUpdates", out var managed) && managed.ValueKind == JsonValueKind.True &&
+        channel is "stable" or "development" && ApplicationUpdateVersionComparer.BuildType(installed) == "Legacy";
+
+    internal sealed record ExistingUpdateCheck(string CurrentVersion, string LatestVersion, string Channel,
+        bool IsUpdateAvailable, bool CheckSucceeded);
+
+    internal static async Task<ExistingUpdateCheck> CheckExistingUpdaterAsync(HttpClient client, Uri origin,
+        string installed, string channel, CancellationToken token, bool original = true)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(35));
+        var grant = await IssueTunnelGrantAsync(client, origin.ToString(), "/", deadline.Token);
+        using var response = await client.PostAsJsonAsync(new Uri(origin, "/internal/lms-tunnel/update/check"),
+            new RemoteLmsUpdateRequest(grant.Token), deadline.Token);
+        response.EnsureSuccessStatusCode();
+        var check = await response.Content.ReadFromJsonAsync<ExistingUpdateCheck>(cancellationToken: deadline.Token);
+        if (check is not { CheckSucceeded: true } || check.CurrentVersion != installed || check.Channel != channel || string.IsNullOrWhiteSpace(check.LatestVersion))
+            throw new InvalidOperationException("The host could not verify its own channel. Open Updates on that host for details.");
+        if (!original)
+        {
+            if (check.IsUpdateAvailable && (!ApplicationUpdateVersionComparer.IsRelease(check.LatestVersion,
+                channel == "preview" ? CeChannel.Preview : CeChannel.Stable) ||
+                !ApplicationUpdateVersionComparer.IsNewer(check.LatestVersion, installed)))
+                throw new InvalidOperationException("The remote server reported an incompatible release.");
+            return check;
+        }
+        if (check.IsUpdateAvailable && (ApplicationUpdateVersionComparer.BuildType(check.LatestVersion) != "Legacy" ||
+            !ApplicationUpdateVersionComparer.IsNewer(check.LatestVersion, installed)))
+            throw new InvalidOperationException("The host did not offer a newer date build for its existing channel.");
+        if (!check.IsUpdateAvailable && (ApplicationUpdateVersionComparer.BuildType(check.LatestVersion) != "Legacy" ||
+             ApplicationUpdateVersionComparer.IsNewer(check.LatestVersion, installed)))
+            throw new InvalidOperationException("The host found a newer release but no eligible package. Check its edition and processor.");
+        return check;
+    }
+
+    internal static async Task<ApplicationUpdateStatus?> UpdateThroughTunnelAsync(HttpClient client, Uri origin, CancellationToken token = default, bool allowExistingUpdater = false)
     {
             using var health = await client.GetAsync(new Uri(origin, "/healthz"), token);
             health.EnsureSuccessStatusCode();
             using var document = JsonDocument.Parse(await health.Content.ReadAsStringAsync(token));
             if (!document.RootElement.TryGetProperty("supportsManagedUpdates", out var supported) || supported.ValueKind != JsonValueKind.True)
-                return null; // Older LMS: caller uses the existing SSH installer.
+                throw new InvalidOperationException("Install the signed CE updater from the host console first.");
+            var installed = LmsHostUpdateAvailabilityService.TryReadHealthVersion(document.RootElement.GetRawText());
+            var channel = document.RootElement.TryGetProperty("releaseChannel", out var track) && track.ValueKind == JsonValueKind.String
+                ? track.GetString() : null;
+            string? expectedVersion = null;
+            if (document.RootElement.TryGetProperty("signedCeUpdates", out var signed))
+            {
+                if (signed.ValueKind != JsonValueKind.True || channel is not ("stable" or "preview") || installed.Length == 0)
+                    throw new InvalidOperationException("Cannot verify this host’s signed update settings. Check its release channel.");
+                if (document.RootElement.TryGetProperty("allowsManagedInstallation", out var allowed) && allowed.ValueKind != JsonValueKind.True)
+                    throw new InvalidOperationException("Remote installation is disabled on this host.");
+            }
+            else
+            {
+                // Only an explicit Hosts action on a pre-transition CE server can use its
+                // original managed protocol. Never retry a failed signed update here.
+                if (!allowExistingUpdater || !IsExistingUpdater(document.RootElement, installed, channel))
+                    throw new InvalidOperationException("The host did not report a recognised LMS update protocol. Refresh Hosts and check the installed version.");
+                var check = await CheckExistingUpdaterAsync(client, origin, installed, channel!, token);
+                if (!check.IsUpdateAvailable)
+                    return new ApplicationUpdateStatus(ApplicationUpdateState.UpToDate, "No newer LMS release on this host’s channel.",
+                        $"The host checked its own {channel} channel.", installed, check.LatestVersion, false,
+                        "community", "", "", "", false, false, 0, 100, DateTimeOffset.UtcNow, null, null, []) { Channel = channel! };
+                expectedVersion = check.LatestVersion;
+            }
             var grant = await IssueTunnelGrantAsync(client, origin.ToString(), "/", token);
             using var response = await client.PostAsJsonAsync(new Uri(origin, "/internal/lms-tunnel/update"), new RemoteLmsUpdateRequest(grant.Token), token);
             response.EnsureSuccessStatusCode();
@@ -354,6 +443,9 @@ public sealed class RemoteLmsSshTunnelService(
                 ?? throw new InvalidOperationException("The remote LMS returned no update result.");
             if (status.State == ApplicationUpdateState.Failed)
                 throw new InvalidOperationException($"Remote LMS update failed: {status.Summary} {status.Detail}");
+            if (expectedVersion != null && (status.CurrentVersion != installed || status.Channel != channel ||
+                status.LatestVersion != expectedVersion || status.Edition != "community"))
+                throw new InvalidOperationException("The host returned a different release after accepting the request. Check its running version before retrying.");
             if (status.State == ApplicationUpdateState.UpToDate) return status;
             if (status.State is not ApplicationUpdateState.Installing and not ApplicationUpdateState.Completed)
                 throw new InvalidOperationException($"The remote LMS did not start an update: {status.Summary} {status.Detail}");
@@ -371,7 +463,8 @@ public sealed class RemoteLmsSshTunnelService(
                     result.EnsureSuccessStatusCode();
                     using var data = JsonDocument.Parse(await result.Content.ReadAsStringAsync(attempt.Token));
                     var version = data.RootElement.GetProperty("version").GetString() ?? "";
-                    if (version == status.LatestVersion || version.StartsWith(status.LatestVersion + "-", StringComparison.Ordinal))
+                    if (version == status.LatestVersion && LmsHostUpdateAvailabilityService.TryReadHealthVersion(data.RootElement.GetRawText()) == version &&
+                        (expectedVersion == null || data.RootElement.GetProperty("releaseChannel").GetString() == channel))
                         return status with { State = ApplicationUpdateState.Completed, CurrentVersion = version, Summary = "Update completed; remote LMS health verified." };
                 }
                 catch (Exception ex) when (!token.IsCancellationRequested && ex is HttpRequestException or OperationCanceledException or JsonException) { }

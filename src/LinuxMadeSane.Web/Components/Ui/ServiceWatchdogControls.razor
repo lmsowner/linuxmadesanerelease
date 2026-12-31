@@ -13,15 +13,15 @@
     @if (status is not null)
     {
         <div class="watchdog-fields">
-            <UiCheckboxField @bind-Value="enabled" Label="Automatically restart on failure" Compact="true" Disabled="@busy" />
-            <UiTextField @bind-Value="recipient" Label="Notification email (optional)" Type="email" Compact="true" Disabled="@busy"
+            <UiCheckboxField @bind-Value="enabled" Label="@(UnitName == "caddy.service" ? "Start Caddy on save and restart on failure" : "Automatically restart on failure")" Compact="true" Disabled="@(!CanAdminister || busy)" />
+            <UiTextField @bind-Value="recipient" Label="Notification email (optional)" Type="email" Compact="true" Disabled="@(!CanAdminister || busy)"
                 Placeholder="name@example.com" Helper="Requires server email. Alerts cover failure, exhausted retries and recovery." />
         </div>
     }
     <div class="watchdog-actions">
         @if (status is not null)
         {
-            <CompactUIButton Label="@(saving ? "Saving…" : "Save watchdog")" Title="Save policy and reset the retry budget" Glyph="UiIconGlyph.Save" Disabled="@busy" OnClick="SaveAsync" />
+            <CompactUIButton Label="@(saving ? "Saving…" : "Save watchdog")" Title="Save policy and reset the retry budget" Glyph="UiIconGlyph.Save" Disabled="@(!CanAdminister || busy)" OnClick="SaveAsync" />
         }
         <CompactUIButton Label="@(busy && !saving ? "Refreshing…" : "Refresh status")" Glyph="UiIconGlyph.Refresh" Disabled="@busy" OnClick="RefreshAsync" />
         @if (!string.IsNullOrWhiteSpace(message)) { <span class="watchdog-feedback @(isError ? "error" : "")" role="status">@message</span> }
@@ -37,7 +37,9 @@
 </section>
 
 @code {
+    [Parameter, EditorRequired] public bool CanAdminister { get; set; }
     [Parameter, EditorRequired] public string UnitName { get; set; } = "";
+    [Parameter] public EventCallback Saved { get; set; }
     private ServiceWatchdogStatus? status;
     private bool enabled, busy, saving, isError;
     private string recipient = "", message = "";
@@ -64,10 +66,19 @@
     }
     private async Task SaveAsync()
     {
-        if (busy) return;
+        if (busy || !CanAdminister) return;
         busy = saving = true; isError = false; message = "Saving watchdog policy…";
         await InvokeAsync(StateHasChanged);
-        try { await Watchdog.SaveAsync(new(UnitName, enabled, recipient)); await LoadStatusAsync(); message = "Watchdog policy saved. Retry budget reset."; }
+        try
+        {
+            try { await Watchdog.SaveAsync(new(UnitName, enabled, recipient)); }
+            finally
+            {
+                await LoadStatusAsync();
+                await Saved.InvokeAsync();
+            }
+            message = "Watchdog policy saved. Retry budget reset.";
+        }
         catch (Exception ex) { isError = true; message = ex.Message; }
         finally { busy = saving = false; }
     }

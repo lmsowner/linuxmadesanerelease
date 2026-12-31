@@ -71,6 +71,7 @@ public sealed class CaddyIntegrationService(
             : new CaddyProxyRouteEditor
             {
                 Id = route.Id,
+                ExpectedUpdatedAtUtc = route.UpdatedAtUtc,
                 Name = route.Name,
                 Kind = route.Kind,
                 Hostname = route.Hostname,
@@ -102,7 +103,12 @@ public sealed class CaddyIntegrationService(
             throw new InvalidOperationException(blockingWarning);
         }
 
-        await dataService.SaveRouteAsync(route, cancellationToken);
+        await dataService.SaveRouteAsync(route with
+        {
+            ExpectedUpdatedAtUtc = editor.ExpectedUpdatedAtUtc ?? existing?.UpdatedAtUtc
+        }, cancellationToken);
+        editor.Id = routeId;
+        editor.ExpectedUpdatedAtUtc = route.UpdatedAtUtc;
         return routeId;
     }
 
@@ -138,7 +144,7 @@ public sealed class CaddyIntegrationService(
             BuildTargetLabel(route),
             BuildSnippet(route),
             BuildWarnings(route),
-            route.UpdatedAtUtc);
+            route.UpdatedAtUtc) { SourceIp = route.SourceIp, SourcePort = route.SourcePort };
 
     private static string BuildSnippet(CaddyProxyRouteDefinition route)
     {
@@ -223,7 +229,7 @@ public sealed class CaddyIntegrationService(
         DateTimeOffset createdAtUtc,
         DateTimeOffset updatedAtUtc)
     {
-        var sourceIp = CaddyBindAddressFormatter.NormalizeCsv(editor.SourceIp);
+        var sourceIp = NormalizeSourceSelection(editor.SourceIp);
         var sourcePort = NormalizePort(editor.SourcePort, "source port");
         var destinationIp = NormalizeDestinationHost(editor.DestinationIp);
         var destinationPort = NormalizePort(editor.DestinationPort, "destination port");
@@ -245,6 +251,16 @@ public sealed class CaddyIntegrationService(
             destinationPort,
             editor.DestinationScheme,
             editor.RewriteSecureCookiesForHttp);
+    }
+
+    internal static string NormalizeSourceSelection(string source)
+    {
+        // NormalizeMany intentionally collapses a wildcard for rendering legacy records.
+        // Never let an ambiguous editor selection silently widen a new binding.
+        var entries = (source ?? "").Split([',', ';', ' ', '\t', '\n', '\r'], StringSplitOptions.RemoveEmptyEntries);
+        if (entries.Length > 1 && entries.Any(CaddyBindAddressFormatter.IsAnyAddressList))
+            throw new InvalidOperationException("Choose either all interfaces or specific addresses. Mixing them would expose this port on every network.");
+        return CaddyBindAddressFormatter.NormalizeCsv(source ?? "");
     }
 
     private string? BuildBlockingWarning(CaddyProxyRouteDefinition route)

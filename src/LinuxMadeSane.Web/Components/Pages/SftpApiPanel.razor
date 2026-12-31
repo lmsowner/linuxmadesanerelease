@@ -7,7 +7,7 @@
 @using LinuxMadeSane.Infrastructure.Persistence
 @using LinuxMadeSane.Infrastructure.Persistence.Entities
 @using Microsoft.EntityFrameworkCore
-@inject ISavedCredentialAccessContext Access
+@inject IHostAdministrationContext Access
 @inject IServer Server
 @inject IServiceScopeFactory Scopes
 @inject IJSRuntime JS
@@ -23,7 +23,7 @@
         </select></label>
         <label><span class="ui-field-label">Allowed source IPs or CIDRs</span> <input class="ui-control-input" @bind="source" @bind:event="oninput" placeholder="192.0.2.42, 198.51.100.0/24" /></label>
     </div>
-    <div><UiCommandButton Label="@(editing.HasValue ? "Save access" : "Create credential")" Glyph="UiIconGlyph.Key" Disabled="@busy" OnClick="SaveAccess" />
+    <div><UiCommandButton Label="@(editing.HasValue ? "Save access" : "Create credential")" Glyph="UiIconGlyph.Key" Disabled="@(busy || !canAdminister)" OnClick="SaveAccess" />
         @if (editing.HasValue) { <UiCommandButton Label="Cancel" Glyph="UiIconGlyph.Clear" OnClick="ClearEditor" /> }
     </div>
     @if (message.Length != 0) { <p role="status">@message</p> }
@@ -58,16 +58,16 @@
                             <td>@row.SourceNetwork</td>
                             <td><span class="status-pill @(row.TokenHash.Length == 0 ? "warning" : "success")">@(row.TokenHash.Length == 0 ? "Revoked" : "Active")</span></td>
                             <td><div class="row-action-cluster">
-                                <UiCommandButton Label="Edit access" Glyph="UiIconGlyph.Edit" Disabled="@busy" OnClick="@(() => Edit(row))" />
-                                <UiCommandButton Label="@(row.TokenHash.Length == 0 ? "Issue token" : "Rotate token")" Glyph="UiIconGlyph.Key" Disabled="@busy" OnClick="@(() => Confirm(row, false))" />
+                                <UiCommandButton Label="Edit access" Glyph="UiIconGlyph.Edit" Disabled="@(busy || !canAdminister)" OnClick="@(() => Edit(row))" />
+                                <UiCommandButton Label="@(row.TokenHash.Length == 0 ? "Issue token" : "Rotate token")" Glyph="UiIconGlyph.Key" Disabled="@(busy || !canAdminister)" OnClick="@(() => Confirm(row, false))" />
                                 @if (row.TokenHash.Length != 0)
-                                { <UiCommandButton Label="Revoke" Glyph="UiIconGlyph.Lock" Disabled="@busy" OnClick="@(() => Confirm(row, true))" /> }
+                                { <UiCommandButton Label="Revoke" Glyph="UiIconGlyph.Lock" Disabled="@(busy || !canAdminister)" OnClick="@(() => Confirm(row, true))" /> }
                             </div></td>
                         </tr>
                         @if (pending == row.Id)
                         {
                             <tr><td colspan="6"><div class="row-action-cluster"><span>The previous token will stop working immediately.</span>
-                                <UiCommandButton Label="Confirm" Glyph="UiIconGlyph.Save" Disabled="@busy" OnClick="Apply" />
+                                <UiCommandButton Label="Confirm" Glyph="UiIconGlyph.Save" Disabled="@(busy || !canAdminister)" OnClick="Apply" />
                                 <UiCommandButton Label="Cancel" Glyph="UiIconGlyph.Clear" OnClick="@(() => pending = null)" />
                             </div></td></tr>
                         }
@@ -220,7 +220,7 @@
     private Guid? pending, editing;
     private SftpApiReference.Entry? expanded;
     private string? selectedLanguage = "curl";
-    private bool revoke, busy;
+    private bool revoke, busy, canAdminister;
 
     protected override Task OnInitializedAsync() => Run(_ => Task.CompletedTask);
 
@@ -295,7 +295,8 @@
         issued = null;
         try
         {
-            if (await Access.GetAuthenticatedUserIdAsync() == null) { message = "Host administrator access is required."; return; }
+            canAdminister = await Access.GetAdministratorIdAsync() is not null;
+            if (!canAdminister) { clients.Clear(); pending = null; message = "Host administrator access is required."; return; }
             await using var scope = Scopes.CreateAsyncScope();
             var db = scope.ServiceProvider.GetRequiredService<LinuxMadeSaneDbContext>();
             await work(db);

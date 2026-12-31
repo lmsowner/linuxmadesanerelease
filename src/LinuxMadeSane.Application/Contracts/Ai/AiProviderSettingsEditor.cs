@@ -58,7 +58,7 @@ public sealed class AiProviderSettingsEditor : IValidatableObject
                 [nameof(DisplayName)]);
         }
 
-        if (string.IsNullOrWhiteSpace(DefaultModelId))
+        if (ProviderType != AiProviderType.LinuxMadeSaneAiService && string.IsNullOrWhiteSpace(DefaultModelId))
         {
             yield return new ValidationResult(
                 "Default model is required.",

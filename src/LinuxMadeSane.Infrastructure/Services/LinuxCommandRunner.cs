@@ -36,12 +36,12 @@ public sealed class LinuxCommandRunner(ILogger<LinuxCommandRunner> logger) : ILi
         CancellationToken cancellationToken)
     {
         var commandText = RenderCommand(request);
-        var operationLabel = ResolveOperationLabel(request, commandText);
+        var operationLabel = request.RequiresSudo ? "privileged" : "standard";
         var startedAt = DateTimeOffset.UtcNow;
         ProcessStartInfo? startInfo = null;
         Process? process = null;
 
-        LogCommandRequested(request, operationLabel, commandText);
+        logger.LogDebug("Linux command requested: {Operation}", operationLabel);
 
         if (dryRun)
         {
@@ -67,9 +67,27 @@ public sealed class LinuxCommandRunner(ILogger<LinuxCommandRunner> logger) : ILi
             process = new Process { StartInfo = startInfo };
             process.Start();
 
+            using var output = process.StandardOutput;
+            using var error = process.StandardError;
+            async Task<CapturedOutput> ReadPipeAsync(StreamReader reader, bool isError)
+            {
+                try
+                {
+                    if (onOutput is not null)
+                        return await StreamingCommandOutput.ReadAsync(reader, isError, onOutput, timeoutCts.Token);
+                    return await ReadOutputAsync(reader, request.OutputTailCharacters, timeoutCts.Token);
+                }
+                catch
+                {
+                    // A failed callback stops draining its pipe. Do not wait on a blocked writer.
+                    TryKillProcessTree(process);
+                    throw;
+                }
+            }
+
             var inputTask = WriteStandardInputAsync(process, request.StandardInputBytes, timeoutCts.Token);
-            var stdoutTask = ReadOutputAsync(process.StandardOutput, false, onOutput, request.OutputTailCharacters, timeoutCts.Token);
-            var stderrTask = ReadOutputAsync(process.StandardError, true, onOutput, request.OutputTailCharacters, timeoutCts.Token);
+            var stdoutTask = ReadPipeAsync(output, false);
+            var stderrTask = ReadPipeAsync(error, true);
 
             await process.WaitForExitAsync(timeoutCts.Token);
 
@@ -77,16 +95,22 @@ public sealed class LinuxCommandRunner(ILogger<LinuxCommandRunner> logger) : ILi
             var stdout = stdoutTask.Result;
             var stderr = stderrTask.Result;
 
-            LogCommandCompleted(request, operationLabel, commandText, process.ExitCode);
+            if (onOutput == null && request.OutputTailCharacters is not > 0 && (stdout.Truncated || stderr.Truncated))
+            {
+                return new LinuxCommandResult(commandText, -1, string.Empty, CompleteCommandOutput.Failure,
+                    startedAt, DateTimeOffset.UtcNow, false) { StreamingOutputTruncated = true };
+            }
+
+            logger.LogDebug("Linux command completed: {Operation} => {ExitCode}", operationLabel, process.ExitCode);
 
             return new LinuxCommandResult(
                 commandText,
                 process.ExitCode,
-                stdout,
-                stderr,
+                stdout.Text,
+                stderr.Text,
                 startedAt,
                 DateTimeOffset.UtcNow,
-                false);
+                false) { StreamingOutputTruncated = stdout.Truncated || stderr.Truncated };
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
@@ -113,7 +137,8 @@ public sealed class LinuxCommandRunner(ILogger<LinuxCommandRunner> logger) : ILi
             var executableName = startInfo?.FileName ?? request.FileName;
             var message = $"Command '{executableName}' was not found on this LMS host.";
 
-            LogMissingExecutable(request, operationLabel, commandText, message);
+            logger.Log(request.IsOptionalExternalTool ? LogLevel.Debug : LogLevel.Warning,
+                "Linux command executable was not found: {Operation}", operationLabel);
 
             return new LinuxCommandResult(
                 commandText,
@@ -127,7 +152,7 @@ public sealed class LinuxCommandRunner(ILogger<LinuxCommandRunner> logger) : ILi
         catch (Exception exception)
         {
             TryKillProcessTree(process);
-            logger.LogError(exception, "Linux command failed before completion: {Operation}", operationLabel);
+            logger.LogError("Linux command failed before completion: {Operation} ({ErrorType})", operationLabel, exception.GetType().Name);
 
             return new LinuxCommandResult(
                 commandText,
@@ -144,16 +169,15 @@ public sealed class LinuxCommandRunner(ILogger<LinuxCommandRunner> logger) : ILi
         }
     }
 
-    private static async Task<string> ReadOutputAsync(
+    private static async Task<CapturedOutput> ReadOutputAsync(
         StreamReader reader,
-        bool isError,
-        Action<LinuxCommandOutput>? onOutput,
         int? tailCharacters,
         CancellationToken cancellationToken)
     {
         var output = new StringBuilder();
-        if (onOutput is null && tailCharacters is > 0)
+        if (tailCharacters is > 0)
         {
+            tailCharacters = Math.Min(tailCharacters.Value, 1024 * 1024);
             var buffer = new char[4096];
             var truncated = false;
             int size;
@@ -165,18 +189,13 @@ public sealed class LinuxCommandRunner(ILogger<LinuxCommandRunner> logger) : ILi
                 truncated = true;
             }
             var tail = output.ToString();
-            if (!truncated) return tail;
+            if (!truncated) return new(tail, false);
             var newline = tail.IndexOf('\n');
-            return newline >= 0 ? "[Earlier output omitted]\n" + tail[(newline + 1)..] : "[Oversized log line omitted]";
+            return new(newline >= 0 ? "[Earlier output omitted]\n" + tail[(newline + 1)..] : "[Oversized log line omitted]", true);
         }
 
-        while (await reader.ReadLineAsync(cancellationToken) is { } line)
-        {
-            output.AppendLine(line);
-            onOutput?.Invoke(new LinuxCommandOutput(line, isError, DateTimeOffset.UtcNow));
-        }
-
-        return output.ToString();
+        var complete = await CompleteCommandOutput.CopyAsync(reader, output, true, null, cancellationToken);
+        return new(output.ToString(), !complete);
     }
 
     private static void TryKillProcessTree(Process? process)
@@ -201,38 +220,6 @@ public sealed class LinuxCommandRunner(ILogger<LinuxCommandRunner> logger) : ILi
     private static bool IsExecutableMissing(Win32Exception exception) =>
         exception.NativeErrorCode == 2 ||
         exception.Message.Contains("No such file", StringComparison.OrdinalIgnoreCase);
-
-    private void LogCommandRequested(LinuxCommandRequest request, string operationLabel, string commandText)
-    {
-        logger.LogDebug("Linux command requested: {Operation}", operationLabel);
-    }
-
-    private void LogCommandCompleted(LinuxCommandRequest request, string operationLabel, string commandText, int exitCode)
-    {
-        logger.LogDebug("Linux command completed: {Operation} => {ExitCode}", operationLabel, exitCode);
-    }
-
-    private void LogMissingExecutable(LinuxCommandRequest request, string operationLabel, string commandText, string message)
-    {
-        if (request.IsOptionalExternalTool)
-        {
-            logger.LogDebug(
-                "Linux command executable was not found: {Operation}. {FailureMessage}",
-                operationLabel,
-                message);
-            return;
-        }
-
-        logger.LogWarning(
-            "Linux command executable was not found: {Operation}. {FailureMessage}",
-            operationLabel,
-            message);
-    }
-
-    private static string ResolveOperationLabel(LinuxCommandRequest request, string commandText) =>
-        string.IsNullOrWhiteSpace(request.Description)
-            ? commandText
-            : request.Description.Trim();
 
     private static ProcessStartInfo BuildStartInfo(LinuxCommandRequest request)
     {

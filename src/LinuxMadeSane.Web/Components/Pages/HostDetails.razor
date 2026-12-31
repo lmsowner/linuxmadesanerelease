@@ -8,10 +8,11 @@
 @using LinuxMadeSane.Core.Abstractions
 @using LinuxMadeSane.Core.Models
 @inject IManagedHostService HostService
-@inject ISavedCredentialAccessContext SetupUser
+@inject IHostAdministrationContext SetupUser
 @inject LmsHostSetupLaunches SetupLaunches
 @inject LmsHostBenchmarkService BenchmarkService
 @inject IServiceScopeFactory ServiceScopeFactory
+@inject RemoteLmsSshTunnelService RemoteUpdates
 @inject TerminalWorkspaceRegistry TerminalWorkspaceRegistry
 @inject LmsHostUpdateAvailabilityService LmsUpdateAvailabilityService
 @inject LmsManagementStore ManagementStore
@@ -546,12 +547,12 @@ else
             : "Install Linux Made Sane on this SSH host";
 
     private string LmsInstallPanelDescription => isLmsRegisterMode
-        ? "Checks the saved SSH connection and registers an existing LMS installation. If LMS is not installed, runs the Community Edition installer with the default settings and registers the host when installation succeeds."
+        ? "Checks the saved SSH connection and registers an existing LMS installation. For new installations, first place a verified Stable source export in /opt/linuxmadesane/ce-bootstrap and install the trusted release keys."
         : isLmsUninstallMode
         ? "Runs the public Community Edition installer over the saved SSH connection with uninstall mode. The remote account must be root or have non-interactive sudo."
         : isLmsUpdateMode
-            ? "Runs the public Community Edition installer over the saved SSH connection, updates the existing remote LMS install, and restarts the service. The remote account must be root or have non-interactive sudo."
-            : "Runs the public Community Edition installer over the saved SSH connection, updates an existing install when one is present, and marks the host as an LMS host after a successful run. The remote account must be root or have non-interactive sudo.";
+            ? "The remote LMS verifies its selected release and restarts after installation."
+            : "Use the verified Stable installer in /opt/linuxmadesane/ce-bootstrap on the remote host.";
 
     private string LmsInstallPanelWarning => isLmsRegisterMode
         ? "Uses the saved SSH login. A new installation starts LMS and prepares its local SSH runner and sudo access."
@@ -610,7 +611,7 @@ else
         if (details is not null && !isInstallingLms && !string.IsNullOrEmpty(SetupLaunch) && handledSetupLaunch != SetupLaunch)
         {
             handledSetupLaunch = SetupLaunch;
-            var owner = await SetupUser.GetAuthenticatedUserIdAsync();
+            var owner = await SetupUser.GetAdministratorIdAsync();
             if (owner.HasValue && SetupLaunches.Consume(SetupLaunch, owner.Value, HostId)) await StartLmsSetupAsync();
         }
 
@@ -724,17 +725,17 @@ else
         isBackgroundLmsUpdate = false;
     }
 
-    private Task StartLmsUpdateAsync()
+    private async Task StartLmsUpdateAsync()
     {
-        if (details is null || isInstallingLms)
+        if (details is null || isInstallingLms || await SetupUser.GetAdministratorIdAsync() is null)
         {
-            return Task.CompletedTask;
+            return;
         }
 
         if (IsCurrentLmsEndpoint(details.Host))
         {
             NavigationManager.NavigateTo("/updates");
-            return Task.CompletedTask;
+            return;
         }
 
         isInstallingLms = true;
@@ -749,36 +750,23 @@ else
         lmsBackgroundUpdateTone = "info";
 
         _ = RunLmsUpdateInBackgroundAsync(details.Host.Id, details.Host.Name);
-        return Task.CompletedTask;
+        return;
     }
 
     private async Task RunLmsUpdateInBackgroundAsync(Guid hostId, string hostName)
     {
-        var progress = new Progress<ManagedHostLmsInstallProgressUpdate>(update =>
-        {
-            _ = ApplyBackgroundLmsUpdateProgressAsync(hostName, update);
-        });
-
         try
         {
-            await using var scope = ServiceScopeFactory.CreateAsyncScope();
-            var hostService = scope.ServiceProvider.GetRequiredService<IManagedHostService>();
-            var result = await hostService.InstallLmsAsync(
-                hostId,
-                BuildLmsUpdateOptions(),
-                progress,
-                CancellationToken.None);
+            var result = await RemoteUpdates.UpdateAsync(hostId)
+                ?? throw new InvalidOperationException("Migrate this host to signed CE updates first.");
 
             await InvokeIfAliveAsync(async () =>
             {
-                lmsBackgroundUpdateStatus = result.Success
-                    ? $"Update finished for {hostName}."
-                    : $"Update failed for {hostName}: {FirstNonBlank(result.Detail, result.Summary, "remote installer failed")}";
-                lmsBackgroundUpdateTone = result.Success ? "success" : "error";
+                lmsBackgroundUpdateStatus = result.Summary;
+                lmsBackgroundUpdateTone = "success";
                 isInstallingLms = false;
                 isBackgroundLmsUpdate = false;
-
-                if (result.Success && details?.Host.Id == hostId)
+                if (details?.Host.Id == hostId)
                 {
                     await LoadDetailsAsync();
                 }
@@ -795,24 +783,6 @@ else
             });
         }
     }
-
-    private Task ApplyBackgroundLmsUpdateProgressAsync(string hostName, ManagedHostLmsInstallProgressUpdate update) =>
-        InvokeIfAliveAsync(() =>
-        {
-            lmsBackgroundUpdateStatus = update.State switch
-            {
-                ManagedHostLmsInstallProgressState.Starting => $"Update started for {hostName}.",
-                ManagedHostLmsInstallProgressState.Completed => $"Update finished for {hostName}.",
-                ManagedHostLmsInstallProgressState.Failed => $"Update failed for {hostName}: {FirstNonBlank(update.Message, "remote installer failed")}",
-                _ => $"Applying update on {hostName}."
-            };
-            lmsBackgroundUpdateTone = update.State switch
-            {
-                ManagedHostLmsInstallProgressState.Completed => "success",
-                ManagedHostLmsInstallProgressState.Failed => "error",
-                _ => "info"
-            };
-        });
 
     private async Task InvokeIfAliveAsync(Action action)
     {
@@ -850,20 +820,12 @@ else
         }
     }
 
-    private static ManagedHostLmsInstallOptions BuildLmsUpdateOptions() =>
-        new()
-        {
-            StartService = true,
-            ConfigureLocalSshRunner = true,
-            EnableLocalSudo = true,
-            UpdateExistingInstall = true,
-            MarkAsLmsHostOnSuccess = true
-        };
-
     private async Task RunLmsHostOperationAsync()
     {
-        if (details is null || isInstallingLms)
+        if (details is null || isInstallingLms || await SetupUser.GetAdministratorIdAsync() is null) return;
+        if (isLmsUpdateMode)
         {
+            await StartLmsUpdateAsync();
             return;
         }
 

@@ -9,7 +9,7 @@
 <div class="share-mapping-form">
     <SavedCredentialPicker @ref="credentialPicker" @key="Editor" ShowAddButton="true" AddRequested="AddMountCredentialsAsync" InitialSelectionId="InitialCredentialId" SmbOnly="true" SavedOnly="@Editor.PersistOnServer" Selected="ApplySavedCredentialAsync" Cleared="ClearSavedCredentialAsync" Disabled="@IsBusy" />
     <p class="meta-text">Temporary connections can use the credentials entered above. Permanent shares require saved credentials so LMS can reconnect after reboot.</p>
-    @if (Editor.PersistOnServer && selectedCredentialId is null)
+    @if (Editor.PersistOnServer && selectedCredentialId is null && !KeepManagedLogin)
     { <p class="callout info" role="status">Choose saved credentials above before creating a permanent share.</p> }
     @if (!ReviewAtEnd) { @MappingSummary }
 
@@ -203,7 +203,7 @@
              Subtitle="Select the local folder that should become the network mount point."
              Class="share-mapping-folder-browser-modal"
              OnClose="CloseTargetFolderBrowser">
-        <HostFileBrowserWorkspace @key="folderPickerHostId"
+        <HostFileBrowserWorkspace PreserveOnParentRender="true" @key="folderPickerHostId"
                                   HostId="@folderPickerHostId"
                                   RootPath="/"
                                   InitialPath="@TargetFolderBrowserInitialPath"
@@ -215,7 +215,7 @@
 }
 
 @if (credentialEditorRequested || credentialEditor is not null)
-{ <SavedCredentialsPanel @ref="credentialEditor" EditorOnly="true" Saved="MountCredentialSavedAsync" /> }
+{ <SavedCredentialsPanel FixedKind="ConnectionCredentialKind.Smb" @ref="credentialEditor" EditorOnly="true" Saved="MountCredentialSavedAsync" /> }
 
 @code {
     [Parameter] public RenderFragment? RemoteFolderDetails { get; set; }
@@ -274,7 +274,7 @@
 
     private Task ClearSavedCredentialAsync()
     {
-        selectedCredentialId = null;
+        selectedCredentialId = Editor.SmbCredentialId = null;
         Editor.UserName = ""; Editor.Password = ""; Editor.Domain = "";
         Editor.KeepSavedPassword = false;
         ResetRemoteShareBrowseState();
@@ -284,12 +284,12 @@
     private Task ApplySavedCredentialAsync(SavedConnectionCredential credential)
     {
         var saved = credential.Summary;
-        selectedCredentialId = saved.Id;
+        selectedCredentialId = Editor.SmbCredentialId = saved.Id;
         var sameServer = Editor.Target.Trim().Equals(saved.Server, StringComparison.OrdinalIgnoreCase);
         if (!sameServer) Editor.ShareName = "";
         Editor.Target = saved.Server;
         Editor.UserName = saved.Username;
-        Editor.Password = credential.Password;
+        Editor.Password = string.Empty;
         Editor.Domain = saved.Domain;
         Editor.KeepSavedPassword = false;
         ResetRemoteShareBrowseState(clearRemotePath: !sameServer);
@@ -374,9 +374,10 @@
         _ => "Recommended: /mnt/lms/<machine>/<share>."
     };
 
+    private bool KeepManagedLogin => Editor.ManagedMountId.HasValue && Editor.KeepSavedPassword && Editor.HasSavedPassword;
     private bool CanSubmit =>
         CanCreateMounts &&
-        (!Editor.PersistOnServer || selectedCredentialId.HasValue) &&
+        (!Editor.PersistOnServer || selectedCredentialId.HasValue || KeepManagedLogin) &&
         !IsBusy &&
         !string.IsNullOrWhiteSpace(Editor.Target) &&
         !string.IsNullOrWhiteSpace(Editor.ShareName) &&
@@ -494,6 +495,7 @@
             {
                 Target = Editor.Target.Trim(),
                 UserName = Editor.UserName.Trim(),
+                SmbCredentialId = Editor.SmbCredentialId,
                 Password = Editor.Password,
                 Domain = Editor.Domain.Trim()
             });
@@ -569,7 +571,7 @@
                     Editor.RemotePath.Trim(),
                     Editor.UserName.Trim(),
                     Editor.Password,
-                    Editor.Domain.Trim()));
+                    Editor.Domain.Trim()) { SmbCredentialId = Editor.SmbCredentialId });
             remoteShareBrowseError = null;
         }
         catch

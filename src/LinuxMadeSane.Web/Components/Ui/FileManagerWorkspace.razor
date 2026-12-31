@@ -8,6 +8,7 @@
 @implements IAsyncDisposable
 @inject IServiceScopeFactory Scopes
 @inject ISavedCredentialAccessContext Access
+@inject IHostAdministrationContext Administration
 @inject TerminalWorkspaceAccessor WorkspaceAccessor
 @inject FileActionQueueService Actions
 @inject IJSRuntime JS
@@ -193,7 +194,6 @@
     protected override async Task OnInitializedAsync()
     {
         sharedWorkspace = WorkspaceId ?? WorkspaceAccessor.GetWorkspaceId();
-        owner = await Access.GetAuthenticatedUserIdAsync(lifetime.Token);
         await RefreshLocationsAsync();
         Actions.Changed += QueueChanged;
     }
@@ -212,12 +212,13 @@
     {
         try
         {
-            var currentOwner = await Access.GetAuthenticatedUserIdAsync(lifetime.Token);
+            var vaultOwner = await Access.GetAuthenticatedUserIdAsync(lifetime.Token);
+            var currentOwner = vaultOwner ?? await Administration.GetAdministratorIdAsync(lifetime.Token);
             if (currentOwner is null) { owner = null; favourites = []; hosts.Clear(); return; }
             await using var scope = Scopes.CreateAsyncScope();
             var inventory = scope.ServiceProvider.GetRequiredService<IManagedHostStore>();
             var names = (await inventory.ListAsync(lifetime.Token)).ToDictionary(h => h.Id, h => h.Name);
-            var saved = await scope.ServiceProvider.GetRequiredService<IFileBrowserShortcutService>().ListAllAsync(currentOwner.Value, lifetime.Token);
+            IReadOnlyList<FileBrowserShortcut> saved = vaultOwner is null ? [] : await scope.ServiceProvider.GetRequiredService<IFileBrowserShortcutService>().ListAllAsync(currentOwner.Value, lifetime.Token);
             foreach (var id in saved.Select(f => f.ManagedHostId).Distinct().Where(id => !names.ContainsKey(id)))
                 if (await inventory.GetAsync(id, lifetime.Token) is { } host) names[id] = host.Name;
             owner = currentOwner; hosts = names; favourites = saved;
@@ -304,7 +305,7 @@
     }
     private void UpdateTransferStatus()
     {
-        var job = Actions.GetJobs(sharedWorkspace).FirstOrDefault(j => j.Id == transferId);
+        var job = Actions.GetJobSummary(sharedWorkspace, transferId);
         transferStatus = job?.Status;
         if (job is not null)
             status = cancellationRequestedFor == job.Id && IsTransferActive

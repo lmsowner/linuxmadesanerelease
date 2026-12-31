@@ -1,6 +1,7 @@
 // Copyright (c) 2026 LMS Developer. All rights reserved.
 // Applicable licence and release scope: see LICENSE.md for details.
 using LinuxMadeSane.Web.Workspace;
+using LinuxMadeSane.Application.Services;
 using System.Net;
 using System.Net.WebSockets;
 using System.Text;
@@ -34,8 +35,9 @@ public static class RemoteDesktopEndpointExtensions
     internal static Guid RequestUserId(HttpContext context)
     {
         if(context.User.Identity?.IsAuthenticated == true) return RemoteDesktopAuthorizer.UserId(context.User);
-        if(context.Items["LmsTrustedNetworkAccess"] is TrustedNetworkAccessResult {IsTrusted:true}) return Guid.Empty;
-        throw new UnauthorizedAccessException("LMS trusted access or an authenticated session is required.");
+        if (ManagementAccess.ExplicitSession(context) ||
+            ManagementAccess.TrustedLan(context) && !ManagementAccess.Delegated(context)) return Guid.Empty;
+        throw new UnauthorizedAccessException("Sign in to LMS or open an authorised remote session.");
     }
     private static async ValueTask<object?> AuthorizeRequestAsync(EndpointFilterInvocationContext invocation,EndpointFilterDelegate next)
     {
@@ -315,6 +317,8 @@ public static class RemoteDesktopEndpointExtensions
         path ??= ""; SetPrivateHeaders(context, guacamole: true);
         if(context.Request.Method=="CONNECT" && !context.WebSockets.IsWebSocketRequest) {context.Response.StatusCode=400;return;}
         if (context.Request.Headers["Sec-Fetch-Site"] == "cross-site") { context.Response.StatusCode=403; return; }
+        var policy = context.RequestServices.GetRequiredService<TrustedNetworkAccessTrialService>();
+        var revision = policy.PolicyRevision;
         var session = sessions.GetOwned(sessionId,RequestUserId(context),CookieBinding(context));
         if (session is null || !await authorizer.ValidAsync(session,context.RequestAborted)) { context.Response.StatusCode=401; return; }
         session.Touch();
@@ -353,7 +357,10 @@ public static class RemoteDesktopEndpointExtensions
                 var websocketUri = new UriBuilder(uri) { Scheme = "ws" }.Uri;
                 await upstream.ConnectAsync(websocketUri,linked.Token);
                 using var browser = await context.WebSockets.AcceptWebSocketAsync("guacamole");
-                var outgoing = RelayAsync(browser,upstream,linked.Token); var incoming=RelayAsync(upstream,browser,linked.Token);
+                var guard = session.UserId == Guid.Empty ? new DesktopStreamPolicy(policy, revision,
+                    context.RequestServices.GetRequiredService<IServiceScopeFactory>(), session) : null;
+                var outgoing = RelayAsync(browser,upstream,linked.Token,guard);
+                var incoming = RelayAsync(upstream,browser,linked.Token,guard);
                 await Task.WhenAny(outgoing,incoming); linked.Cancel(); browser.Abort(); upstream.Abort();
                 await Task.WhenAll(outgoing,incoming).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
                 sessions.Revoke(session); return;
@@ -399,13 +406,14 @@ public static class RemoteDesktopEndpointExtensions
     }
     internal static bool AllowedHttpTunnelOperation(string operation) => operation == "connect" ||
         System.Text.RegularExpressions.Regex.IsMatch(operation,"^(read|write):[a-fA-F0-9-]{36}(:[0-9]+)?$");
-    private static async Task RelayAsync(WebSocket source, WebSocket destination, CancellationToken token)
+    private static async Task RelayAsync(WebSocket source, WebSocket destination, CancellationToken token, DesktopStreamPolicy? guard)
     {
         var buffer=new byte[65536];
         while (!token.IsCancellationRequested)
         {
             var result=await source.ReceiveAsync(buffer,token);
             if (result.MessageType==WebSocketMessageType.Close) return;
+            if (guard is not null && !await guard.AllowedAsync(token)) return;
             await destination.SendAsync(buffer.AsMemory(0,result.Count),result.MessageType,result.EndOfMessage,token);
         }
     }

@@ -34,6 +34,8 @@ public sealed record ContainerRow(DockerContainerObservation Container, string O
     IReadOnlySet<(int Port, string Protocol)>? NetworkConfigurable = null, bool NeedsHomeLabRecovery = false)
 {
     public bool CanOperateComposeContainer { get; init; }
+    public Guid? ManagedAppId { get; init; }
+    public bool CanUpdateImage { get; init; }
 }
 public sealed record ContainerSettingsDraft(string Image, IReadOnlyList<string> EnvironmentKeys, string Volume, string MountPath);
 public sealed record ContainerSettingsEdit(string Image, Dictionary<string,string?> Environment, string Volume, string MountPath);
@@ -45,7 +47,7 @@ public sealed record ContainerConfigMount(string Destination, string HostPath, b
 public enum ContainerAction { Start, Stop, Restart, Logs, Delete }
 
 public sealed partial class LocalContainerService(ILinuxCommandRunner runner, IDockerInventoryReader inventory,
-    IHomeLabService homeLab, LinuxMadeSaneDbContext db, ISavedCredentialAccessContext access,
+    IHomeLabService homeLab, LinuxMadeSaneDbContext db, IHostAdministrationContext access,
     ISecretStore secrets, ILogger<LocalContainerService> audit)
 {
     private const string ConfigLabel = "com.linuxmadesane.container.config";
@@ -64,7 +66,7 @@ public sealed partial class LocalContainerService(ILinuxCommandRunner runner, ID
 
     private async Task AdminAsync(string operation, string target)
     {
-        var user = await access.GetAuthenticatedUserIdAsync() ?? throw new UnauthorizedAccessException("LMS host administrator access is required.");
+        var user = await access.GetAdministratorIdAsync() ?? throw new UnauthorizedAccessException("LMS host administrator access is required.");
         audit.LogInformation("Local Docker {Operation} for {Target} requested by {User}", operation, target, user);
     }
 
@@ -124,6 +126,9 @@ public sealed partial class LocalContainerService(ILinuxCommandRunner runner, ID
             rows.Add(new(item, recover ? "Interrupted port edit · recover in Docker" : owner, control, control && editable && !SharesNamespace(snapshot,item.Id,item.Name), networkConfigurable,
                 install == null && item.HomeLabLabel && RequiresSavedNetwork(item.HomeLabAppId))
             {
+                ManagedAppId = control && !external ? install?.Id : null,
+                CanUpdateImage = control && !external && (install != null ||
+                    item.SimpleConfig != null && editable && !SharesNamespace(snapshot, item.Id, item.Name)),
                 CanOperateComposeContainer = item.ComposeProject != null && !recover && install == null && !item.HomeLabLabel
             });
         }
@@ -480,10 +485,16 @@ public sealed partial class LocalContainerService(ILinuxCommandRunner runner, ID
         return new(config.Image, config.Environment.Keys.Order().ToArray(), config.Volume, config.MountPath);
     }
 
-    public async Task EditPortsAsync(string id, IReadOnlyList<DockerPortBinding> ports, bool confirmed, ContainerSettingsEdit? settings = null)
+    public Task EditPortsAsync(string id, IReadOnlyList<DockerPortBinding> ports, bool confirmed, ContainerSettingsEdit? settings = null) =>
+        ReplaceAsync(id, ports, confirmed, settings, false);
+
+    public Task<bool> UpdateImageAsync(string id) =>
+        ReplaceAsync(id, [], true, null, true);
+
+    private async Task<bool> ReplaceAsync(string id, IReadOnlyList<DockerPortBinding> ports, bool confirmed, ContainerSettingsEdit? settings, bool updateImage)
     {
-        await AdminAsync(settings == null ? "edit ports" : "edit container", id);
-        ValidatePorts(ports);
+        await AdminAsync(updateImage ? "update image" : settings == null ? "edit ports" : "edit container", id);
+        if (!updateImage) ValidatePorts(ports);
         var name = (await InspectAsync(id))["Name"]!.ToString().TrimStart('/');
         var gate = Gate(name);
         await gate.WaitAsync();
@@ -501,13 +512,29 @@ public sealed partial class LocalContainerService(ILinuxCommandRunner runner, ID
                 throw new InvalidOperationException("Could not verify an independent network namespace. Use the existing network workflow.");
             if (installation is Guid app)
             {
-                if (settings != null) throw new InvalidOperationException("Use the Home Lab settings editor.");
+                if (updateImage || settings != null) throw new InvalidOperationException("Use the Home Lab settings editor.");
                 await homeLab.UpdatePublishedPortsAsync(app, id, ports);
-                return;
+                return true;
             }
             var (reference, config) = await ReadConfigAsync(node, name);
             var original = config;
             var imageId = node["Image"]!.ToString();
+            if (updateImage)
+            {
+                var observed = snapshot.Containers.SingleOrDefault(c => c.Id == id);
+                if (observed is null || observed.SimpleConfig == null || observed.NetworkMode is not ("bridge" or "default"))
+                    throw new InvalidOperationException("Refresh the container list and review the owner and network.");
+                ports = config.Ports;
+                ValidatePorts(ports);
+                ValidateImageAndVolume(config);
+                if (config.Image.Contains('@')) throw new InvalidOperationException("Choose a tagged image in Edit container first.");
+                await RequireAsync(["pull", config.Image]);
+                var replacement = await RequireAsync(["image", "inspect", "--format", "{{.Id}}", config.Image]);
+                if (!Regex.IsMatch(replacement, @"^sha256:[0-9a-f]{64}$"))
+                    throw new InvalidOperationException("Could not verify the downloaded image.");
+                if (imageId == replacement) return false;
+                imageId = replacement;
+            }
             if (settings != null)
             {
                 var values = new Dictionary<string,string>();
@@ -590,6 +617,7 @@ public sealed partial class LocalContainerService(ILinuxCommandRunner runner, ID
             }
             await RequireAsync(["rm", id]);
             if (nextReference != reference) await secrets.DeleteSecretAsync(reference);
+            return true;
         }
         finally { gate.Release(); }
     }

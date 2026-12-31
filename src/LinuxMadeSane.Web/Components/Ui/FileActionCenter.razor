@@ -26,6 +26,8 @@ else if (jobs.Count > 0)
 
     private string workspaceId = string.Empty;
     private IReadOnlyList<FileActionJobSnapshot> jobs = [];
+    private readonly Dictionary<Guid, int> pages = [];
+    private bool disposed;
     private bool isExpanded = true;
     private bool hasObservedPopupJobs;
     private CancellationTokenSource? popupAutoCloseCts;
@@ -38,15 +40,16 @@ else if (jobs.Count > 0)
     protected override void OnInitialized()
     {
         workspaceId = ResolveWorkspaceId();
-        jobs = FileActionQueueService.GetJobs(workspaceId);
+        FileActionQueueService.Changed += HandleFileActionChanged;
+        jobs = FileActionQueueService.GetJobPages(workspaceId, pages);
         hasObservedPopupJobs = PopupMode && jobs.Count > 0;
         isExpanded = PopupMode || jobs.Count > 0;
-        FileActionQueueService.Changed += HandleFileActionChanged;
         SchedulePopupAutoCloseIfIdle();
     }
 
     public void Dispose()
     {
+        disposed = true;
         FileActionQueueService.Changed -= HandleFileActionChanged;
         popupAutoCloseCts?.Cancel();
         popupAutoCloseCts?.Dispose();
@@ -107,7 +110,7 @@ else if (jobs.Count > 0)
                     <div class="compact-list file-action-job-list">
                         @foreach (var job in jobs)
                         {
-                            <details class="surface-subcard file-action-job" open="@ShouldOpenJob(job)">
+                            <details @key="job.Id" class="surface-subcard file-action-job" open="@ShouldOpenJob(job)">
                                 <summary class="file-action-job-summary">
                                     <div class="file-action-job-heading">
                                         <div class="file-action-job-title-row">
@@ -154,7 +157,20 @@ else if (jobs.Count > 0)
                                         </p>
                                     }
 
-                                    <div class="file-action-job-item-list">
+                                    @if (job.TotalItemCount > FileActionQueueService.ItemPageSize)
+                                    {
+                                        int lastPage = (job.TotalItemCount - 1) / FileActionQueueService.ItemPageSize;
+                                        <div class="row-action-cluster">
+                                            <CompactUIButton Label="Previous page" Glyph="UiIconGlyph.SidebarCollapse"
+                                                             Disabled="@(job.PageIndex == 0)"
+                                                             OnClick="@(() => ChangePage(job.Id, job.PageIndex - 1))" />
+                                            <span class="meta-text" aria-live="polite">Page @(job.PageIndex + 1) of @(lastPage + 1)</span>
+                                            <CompactUIButton Label="Next page" Glyph="UiIconGlyph.SidebarExpand"
+                                                             Disabled="@(job.PageIndex == lastPage)"
+                                                             OnClick="@(() => ChangePage(job.Id, job.PageIndex + 1))" />
+                                        </div>
+                                    }
+                                    <div class="file-action-job-item-list" @key="job.PageIndex">
                                         @foreach (var item in job.Items)
                                         {
                                             <div class="file-action-job-item">
@@ -182,11 +198,11 @@ else if (jobs.Count > 0)
                                             <UiCommandButton Label="Retry"
                                                              Glyph="UiIconGlyph.Refresh"
                                                              Variant="UiButtonVariant.Action"
-                                                             OnClick="@(() => RetryJobAsync(job.Id))" />
+                                                             OnClick="@(() => RetryJobAsync(job))" />
                                             <UiCommandButton Label="Ignore and continue"
                                                              Glyph="UiIconGlyph.Run"
                                                              Variant="UiButtonVariant.Action"
-                                                             OnClick="@(() => IgnoreAndContinueAsync(job.Id))" />
+                                                             OnClick="@(() => IgnoreAndContinueAsync(job))" />
                                             <UiCommandButton Label="Cancel"
                                                              Glyph="UiIconGlyph.Clear"
                                                              Variant="UiButtonVariant.Danger"
@@ -260,16 +276,16 @@ else if (jobs.Count > 0)
     private static string BuildPopupOpenScript(int width = 860, int height = 620) =>
         $"window.lmsTerminalWindow.openPopup(this.href, this.target, {width}, {height}); return false;";
 
-    private Task RetryJobAsync(Guid jobId) =>
-        FileActionQueueService.RetryAsync(workspaceId, jobId);
+    private Task RetryJobAsync(FileActionJobSnapshot job) =>
+        FileActionQueueService.RetryAsync(workspaceId, job.Id, job.DecisionVersion);
 
     private string ResolveWorkspaceId() =>
         string.IsNullOrWhiteSpace(WorkspaceId)
             ? TerminalWorkspaceAccessor.GetWorkspaceId()
             : WorkspaceId.Trim();
 
-    private Task IgnoreAndContinueAsync(Guid jobId) =>
-        FileActionQueueService.IgnoreAndContinueAsync(workspaceId, jobId);
+    private Task IgnoreAndContinueAsync(FileActionJobSnapshot job) =>
+        FileActionQueueService.IgnoreAndContinueAsync(workspaceId, job.Id, job.DecisionVersion);
 
     private Task CancelJobAsync(Guid jobId) =>
         FileActionQueueService.CancelAsync(workspaceId, jobId);
@@ -309,6 +325,12 @@ else if (jobs.Count > 0)
     private Task ClearCompletedAsync() =>
         FileActionQueueService.ClearCompletedAsync(workspaceId);
 
+    private void ChangePage(Guid jobId, int page)
+    {
+        pages[jobId] = page;
+        jobs = FileActionQueueService.GetJobPages(workspaceId, pages);
+    }
+
     private void HandleFileActionChanged(FileActionQueueChangedEvent changeEvent)
     {
         if (!string.Equals(changeEvent.WorkspaceId, workspaceId, StringComparison.Ordinal))
@@ -318,7 +340,20 @@ else if (jobs.Count > 0)
 
         _ = InvokeAsync(() =>
         {
-            jobs = FileActionQueueService.GetJobs(workspaceId);
+            if (disposed) return;
+            if (changeEvent.Status == FileActionJobStatus.NeedsAttention)
+            {
+                var paused = FileActionQueueService.GetJobSummary(workspaceId, changeEvent.JobId);
+                if (paused is { RequiresAttention: true })
+                    pages[changeEvent.JobId] = paused.CompletedItemCount / FileActionQueueService.ItemPageSize;
+            }
+            jobs = FileActionQueueService.GetJobPages(workspaceId, pages);
+            if (changeEvent.Status == FileActionJobStatus.Dismissed)
+            {
+                var retained = jobs.Select(job => job.Id).ToHashSet();
+                foreach (var key in pages.Keys.Where(id => !retained.Contains(id)).ToArray())
+                    pages.Remove(key);
+            }
             if (PopupMode && jobs.Count > 0)
             {
                 hasObservedPopupJobs = true;

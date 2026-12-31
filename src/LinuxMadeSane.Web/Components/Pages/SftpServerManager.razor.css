@@ -117,9 +117,7 @@
 }
 
 .sftp-user-list {
-    container: sftp-users / inline-size;
     display: grid;
-    grid-template-columns: minmax(0, 1fr);
     gap: 0.55rem;
 }
 
@@ -221,7 +219,6 @@
 
 .sftp-user-cell {
     display: grid;
-    overflow-wrap: anywhere;
     gap: 0.18rem;
     min-width: 0;
 }
@@ -412,23 +409,13 @@
     .sftp-form-grid {
         grid-template-columns: repeat(2, minmax(0, 1fr));
     }
-}
 
-@container sftp-users (max-width: 64rem) {
     .sftp-user-grid {
-        grid-template-columns: repeat(3, minmax(0, 1fr));
-        gap: 0.6rem;
+        grid-template-columns: minmax(9rem, 1fr) minmax(8rem, 0.8fr) minmax(9rem, 1fr) minmax(5rem, 0.55fr) minmax(6rem, 0.55fr) auto;
     }
 
-    .sftp-user-actions {
-        grid-column: 1 / -1;
-        justify-content: flex-start;
-    }
-}
-
-@container sftp-users (max-width: 34rem) {
-    .sftp-user-grid {
-        grid-template-columns: minmax(0, 1fr);
+    .sftp-user-cell-path {
+        grid-column: 1 / -2;
     }
 }
 
@@ -439,6 +426,14 @@
     .sftp-user-detail-grid,
     .sftp-form-grid {
         grid-template-columns: minmax(0, 1fr);
+    }
+
+    .sftp-user-grid {
+        grid-template-columns: minmax(0, 1fr);
+    }
+
+    .sftp-user-actions {
+        justify-content: flex-start;
     }
 
     .sftp-modal :deep(.ui-modal-footer) {

@@ -133,6 +133,21 @@ public interface ISftpFileBrowsingService
         bool preferStoredCredentials,
         CancellationToken cancellationToken = default);
 
+    Task ValidateTransferAsync(ManagedHost host, SftpItem? expected, string username, string? password,
+        string? privateKey, string? privateKeyPassphrase, bool preferStoredCredentials, CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException("This provider cannot verify a listed transfer.");
+
+    Task<string> TransferListedItemAsync(ManagedHost host, SftpItem expected, string destinationPath,
+        bool move, string username, string? password, string? privateKey, string? privateKeyPassphrase,
+        bool preferStoredCredentials, CancellationToken cancellationToken = default,
+        IProgress<FileTransferProgress>? progress = null) =>
+        throw new NotSupportedException("This provider cannot verify a listed transfer.");
+
+    Task DeleteListedItemAsync(ManagedHost host, SftpItem expected, string username, string? password,
+        string? privateKey, string? privateKeyPassphrase, bool preferStoredCredentials,
+        CancellationToken cancellationToken = default) =>
+        Task.FromException(new NotSupportedException("This provider cannot verify the selected item before deletion."));
+
     Task DeleteAsync(
         ManagedHost host,
         string path,

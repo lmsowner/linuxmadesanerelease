@@ -8,7 +8,7 @@ namespace LinuxMadeSane.Application.Vulnerabilities;
 
 public sealed record TrivyStatus(bool Installed,string Version,DateTimeOffset? DatabaseUpdatedAtUtc);
 // The same engine and sanitised metadata format are used locally and by private Portal workers.
-public sealed class TrivyEngine(ILinuxCommandRunner runner)
+public sealed class TrivyEngine(ILinuxCommandRunner runner, Func<string, bool>? fileExists = null)
 {
     // Pinned Trivy's supported template writer receives its Results list. Keep its
     // detected Target/Class/Type, but omit CVSS/reference blobs LMS never uses.
@@ -43,7 +43,7 @@ public sealed class TrivyEngine(ILinuxCommandRunner runner)
                 usage.Executables.Count>0?"Running: "+string.Join(", ",usage.Executables):"Loaded by a running process: "+string.Join(", ",usage.Libraries);
             if(usage?.DeletedFiles==true)context+=" A process still holds a removed/replaced file; its loaded version is unverified.";
             var action=candidate is not null ? covered.Count>0?"Install vendor update":"Package update; CVE fix not established":"Advisory evidence only";
-            rows.Add(new(group.Key,installed,candidate?.CandidateVersion??"",action,group.Select(f=>f.Id).Distinct().Count(),covered.Count,context) { AdvisorySamples=group.OrderBy(f=>VulnerabilityGrouping.Rank(f.Severity)).ThenBy(f=>f.Id,StringComparer.Ordinal).Take(1).ToArray(),
+            rows.Add(new(group.Key,installed,candidate?.CandidateVersion??"",action,group.Select(f=>f.Id).Distinct().Count(),covered.Count,context) { CoveredAdvisories=covered.Count < group.Count() ? covered.ToArray() : [], AdvisorySamples=group.OrderBy(f=>VulnerabilityGrouping.Rank(f.Severity)).ThenBy(f=>f.Id,StringComparer.Ordinal).Take(1).ToArray(),
                 NetworkAdvisories=group.Where(VulnerabilityExposure.HasNetworkVector).Select(f=>f.Id).Distinct().Count(),
                 NetworkAdvisorySamples=group.Where(VulnerabilityExposure.HasNetworkVector).OrderBy(f=>VulnerabilityGrouping.Rank(f.Severity)).ThenBy(f=>f.Id,StringComparer.Ordinal).Take(2).ToArray() });
         }
@@ -57,7 +57,7 @@ public sealed class TrivyEngine(ILinuxCommandRunner runner)
     {
         TrivyInventory.Validate(live);
         if(report.Actions?.InventoryFingerprint!=TrivyInventory.Fingerprint(live) || live.Usage is null)return report;
-        var findings=report.Findings.Select(f=>VulnerabilityPrerequisites.Assess(f,live.Usage)).ToArray();
+        var findings=report.Findings.Select(f=>f.PrerequisiteAbsent.Length == 0 ? f : f with { PrerequisiteAbsent = "" }).ToArray();
         return report with {Findings=findings,Actions=await BuildActionsAsync(live,findings,token)};
     }
 
@@ -66,7 +66,7 @@ public sealed class TrivyEngine(ILinuxCommandRunner runner)
     private readonly SemaphoreSlim gate=new(1);
     public async Task<string?> ExecutableAsync(CancellationToken token)
     {
-        if(File.Exists(ManagedExecutable))return ManagedExecutable;
+        if((fileExists ?? File.Exists)(ManagedExecutable))return ManagedExecutable;
         var found=await runner.RunAsync(new("/bin/sh",["-c","command -v trivy"],false,TimeSpan.FromSeconds(5),"Detect Trivy"){IsOptionalExternalTool=true},false,token);
         var path=found.StandardOutput.Trim();return found.ExitCode==0&&Path.IsPathFullyQualified(path)&&!path.Contains('\n')?path:null;
     }
@@ -112,7 +112,6 @@ public sealed class TrivyEngine(ILinuxCommandRunner runner)
             IReadOnlyList<VulnerabilityFinding> findings;
             await using(var input=new FileStream(output,FileMode.Open,FileAccess.Read,FileShare.Read,65536,FileOptions.Asynchronous|FileOptions.SequentialScan))
                 findings=await TrivyFindings.ParseAsync(input,inventory,token);
-            findings=findings.Select(f=>VulnerabilityPrerequisites.Assess(f,inventory.Usage)).ToArray();
             var status=await StatusAsync(cache,token);
             var report=new VulnerabilityReport(id,mode,DateTimeOffset.UtcNow,inventory.CapturedAtUtc,status.DatabaseUpdatedAtUtc,status.Version,findings) { Actions = await BuildActionsAsync(inventory, findings, token) };
             // Large bounded reports can legitimately exceed 64 MiB (notably

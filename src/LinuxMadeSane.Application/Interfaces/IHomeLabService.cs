@@ -39,6 +39,8 @@ public interface IHomeLabService
         throw new NotSupportedException("VPN configuration editing is unavailable.");
     Task<HomeLabOperationResult> ReconfigureVpnGatewayAsync(Guid installationId, IReadOnlyDictionary<string, string> configuration, IReadOnlyDictionary<string, string> secretConfiguration, CancellationToken cancellationToken = default);
     Task<HomeLabOperationResult> SetNetworkRouteAsync(Guid installationId, bool useVpnGateway, Guid? gatewayInstallationId = null, CancellationToken cancellationToken = default);
+    Task<HomeLabWebListener> SetWebListenersAsync(Guid installationId, Guid routeId, HomeLabWebListener original,
+        IReadOnlyList<string> addresses, CancellationToken token = default) => throw new NotSupportedException();
     Task<HomeLabOperationResult> SetListenAddressAsync(Guid installationId, string listenAddress, CancellationToken cancellationToken = default);
     Task<HomeLabOperationResult> UpdateContainerSettingsAsync(Guid installationId, HomeLabContainerSettingsUpdate settings, CancellationToken cancellationToken = default);
     Task UpdatePublishedPortsAsync(Guid installationId, string containerId, IReadOnlyList<DockerPortBinding> bindings, CancellationToken cancellationToken = default) => throw new NotSupportedException();

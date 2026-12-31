@@ -27,6 +27,11 @@
     const changeLogin = panel.querySelector("[data-change-login]");
     const pairRelay = panel.querySelector("[data-pair-relay]");
     let useLogin = false;
+    let justPaired = false;
+    function primary(button, enabled) {
+        button.classList.toggle("glass-button-primary", enabled);
+        button.classList.toggle("glass-button-ghost", !enabled);
+    }
     function clearLogin() {
         useLogin = false;
         for (const field of [username, password, key, passphrase]) field.value = "";
@@ -49,7 +54,7 @@
             loadAccounts.click();
         }
     });
-    function loginFields(options, message) {
+    function loginFields(options, message, failed) {
         if (options) {
             const previous = profiles.value;
             profiles.replaceChildren();
@@ -58,14 +63,27 @@
             if ([...profiles.options].some(o => o.value === previous) && useLogin) profiles.value = previous;
             fields.querySelector("[data-saved-field]").hidden = !options.length;
         }
-        stage("SSH login for pairing", message, "login");
+        stage(failed ? "Direct pairing needs another login" : "Choose an SSH login",
+            message + " Open relay connects for this session without saving a pairing.", "login");
+        loadAccounts.querySelector(".ui-button-label").textContent = failed ? "Retry pairing" : "Continue pairing";
         updateLoginFields();
-        (profiles.options.length > 1 ? profiles : username).focus();
+        if (failed) pairRelay.focus();
+        else (profiles.options.length > 1 ? profiles : username).focus();
     }
     const signIn = panel.querySelector("[data-signin]");
     const check = panel.querySelector("[data-check]");
     const back = panel.querySelector("[data-back]");
     let lastChoice, pending;
+    // The LAN and published addresses have separate cookies. Remember only the
+    // preferred sign-in route. Never persist the account, grant or SSH login.
+    const signInLink = signIn.querySelector("a");
+    const routeKey = "lms.pair.route." + location.pathname;
+    const published = signInLink && new URL(signInLink.href);
+    const canResume = published?.protocol === "https:" && published.origin !== location.origin &&
+        published.pathname === location.pathname && published.searchParams.get("pair") === "1";
+    if (canResume) signInLink.addEventListener("click", () => {
+        try { localStorage.setItem(routeKey, published.origin); } catch { }
+    });
     let resumePairing = new URLSearchParams(location.search).get("pair") === "1";
     const title = document.querySelector("#connect-title");
     const heading = title.textContent;
@@ -121,6 +139,20 @@
             "Sign in again on the source LMS and retry. If this continues, check the registered identity and direct sign-in policy in Connection settings.", host, choice);
         if (choice === "noRelay") return showActions("Relay unavailable",
             "This host has no saved SSH connection. Retry Connect to use the registered LMS address.", host, "error");
+        if (justPaired && (choice === "pair" || choice === "review")) {
+            justPaired = false;
+            return showActions("Account saved, but direct sign-in failed",
+                "Retry the connection or open a relay for this session. You don’t need to pair again.", host, "retry");
+        }
+        if (!resumePairing && choice === "pair" && canResume) {
+            try {
+                if (localStorage.getItem(routeKey) === published.origin) {
+                    const next = new URL(published);
+                    next.searchParams.delete("pair");
+                    return location.replace(next.href);
+                }
+            } catch { }
+        }
         if (resumePairing && (choice === "pair" || choice === "review")) {
             resumePairing = false;
             domain.textContent = host || "";
@@ -146,6 +178,7 @@
         fields.hidden = loadAccounts.hidden = step !== "login";
         changeLogin.hidden = step !== "accounts" && step !== "retry";
         pairRelay.hidden = step === "working";
+        primary(pairRelay, !["accounts", "signin", "working"].includes(step));
         signIn.hidden = step !== "signin";
         check.hidden = !["retry","machine"].includes(step);
         back.hidden = false;
@@ -184,6 +217,7 @@
             if (pending !== controller) return;
             switch (data.step) {
                 case "saved":
+                    justPaired = true;
                     clearLogin();
                     panel.hidden = true;
                     busy = false;
@@ -196,16 +230,16 @@
                         "This host is already set up for direct access. Ask its administrator to check the approved connection, or go back to use the relay.", "machine");
                 case "login":
                 case "loginError":
-                    return loginFields(data.options, data.message);
+                    return loginFields(data.options, data.message, data.step === "loginError" || data.failed);
                 case "accounts":
                     if (!data.accounts.length) return stage("No accounts available",
                         "Ask the host administrator to enable your LMS account, then check again.", "retry");
                     account.replaceChildren(new Option("Choose an account", ""));
                     for (const item of data.accounts) account.add(new Option(item.email, item.id));
-                    account.value = data.selected || "";
+                    account.value = data.selected || (data.accounts.length === 1 ? data.accounts[0].id : "");
                     if (!account.value) account.selectedIndex = 0;
                     save.disabled = !account.value;
-                    stage("Choose your account", "Choose the account you’ll use whenever you open this host from here.", "accounts");
+                    stage("Confirm your account", "Pair and connect saves this account for future direct connections from this LMS.", "accounts");
                     return account.focus();
                 default: throw new Error();
             }
@@ -242,17 +276,14 @@
         busy = false;
         destination.hidden = domain.hidden = false;
         domain.textContent = target.host;
-        title.textContent = reason === "source" ? "Verify your account once" : "Open with local sign-in";
+        title.textContent = "Open with local sign-in";
         status.textContent = ({
-            source: "This network lets you use LMS without signing in. Use your passkey or authenticator here to continue with your account, or open the destination using its own sign-in.",
             account: "Your LMS account doesn’t match the saved SSH login or the destination declined your account link. Check Browser sign-in under Connection settings.",
             version: "The destination didn’t offer local sign-in over SSH. Check that both LMS instances are up to date and direct sign-in is enabled.",
             permission: "The destination couldn’t confirm access. Its enabled LMS account must manage this Linux login and the SSH user needs administrator access to LMS.",
             connection: "The local web page is available, but the SSH sign-in check didn’t finish. Check the saved SSH connection or retry."
         })[reason] || "The destination requires its own sign-in.";
         spinner.hidden = true;
-        localActions.querySelector("[data-local-signin]").hidden = reason !== "source";
-        localActions.querySelector("[data-local-retry]").hidden = reason === "source";
         localActions.querySelector("[data-local-retry]").onclick = () => launch();
         localActions.querySelector("[data-local-open]").onclick = () =>
             location.replace(window.lmsTheme?.withHostAppearance?.(target.href) ?? target.href);
@@ -283,10 +314,13 @@
             if (!response.ok) return fail("LMS could not verify or open the connection. Check the saved host connection settings.");
             const {url, directHandoff, sshLaunch, choice, host, localSignIn: reason} = await response.json();
             if (choice) return choose(choice, host);
+            justPaired = false;
             if (!url) throw new Error();
             const target = new URL(url, location.origin);
             if (!["https:", "http:"].includes(target.protocol)) throw new Error();
-            if (reason && localActions) return localSignIn(reason, target);
+            if (reason === "source" && (target.protocol !== "https:" || directHandoff || sshLaunch))
+                return fail("Reopen Hosts and retry the connection.");
+            if (reason && reason !== "source" && localActions) return localSignIn(reason, target);
             status.textContent = "Opening the remote LMS.";
             if (sshLaunch || directHandoff) window.lmsTerminalWindow.submitBrowserHandoff(target.href, directHandoff, sshLaunch);
             else location.replace(window.lmsTheme?.withHostAppearance?.(target.href) ?? target.href);

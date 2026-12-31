@@ -35,4 +35,5 @@ public sealed record EdgeGatewayRoute(
     string LastTestMessage,
     string UpstreamSourceAddress = "",
     bool StripPathPrefix = true,
-    bool ForwardPathPrefix = false);
+    bool ForwardPathPrefix = false,
+    Guid? VirtualMachineId = null);

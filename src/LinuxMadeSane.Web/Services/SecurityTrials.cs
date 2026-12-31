@@ -11,6 +11,7 @@ using LinuxMadeSane.Core.Abstractions;
 using LinuxMadeSane.Core.Models;
 using LinuxMadeSane.Infrastructure.Services;
 using Microsoft.AspNetCore.Components.Server.Circuits;
+using LinuxMadeSane.Core.Security;
 
 namespace LinuxMadeSane.Web.Services;
 
@@ -49,6 +50,7 @@ public sealed record SecurityClient(string Address, Guid? Account, long SignedIn
 public sealed record SecurityTrial(Guid Id, SecurityStep Step, string Title, SecurityClient Owner, DateTimeOffset Applied,
     DateTimeOffset Deadline, string? SshUser, TrustedNetworkEntry? Rule)
 {
+    internal IPAddress? SshPeer { get; init; }
     public bool SameClient(SecurityClient client) => client.Address.Length > 0 && client.Address == Owner.Address &&
         (Owner.Account == null || Owner.Account == client.Account);
 
@@ -71,25 +73,57 @@ public sealed class SecurityTrials(IServiceScopeFactory scopes, LocalSshAdminSer
     private volatile SecurityTrial? pending;
     public SecurityTrial? Active => pending is { } t && DateTimeOffset.UtcNow < t.Deadline ? t : null;
 
-    public async Task<SecurityTrial> StartAsync(SecurityRecommendation item, SecurityClient client, string user,
-        DateTimeOffset since, FirewallListeningPortViewModel[] listeners, string source, Guid[] peers, CancellationToken token)
+    // Lives only on the initiating server circuit. Neither timestamps nor proof come from the browser.
+    public sealed class ConsoleCheck
     {
+        internal ConsoleCheck(SecurityRecommendation item, SecurityClient client, string user)
+            => (Item, Client, User) = (item, client, user);
+
+        internal SecurityRecommendation Item { get; }
+        internal SecurityClient Client { get; }
+        internal string User { get; }
+        internal DateTimeOffset Issued { get; } = DateTimeOffset.UtcNow;
+        internal Guid Code { get; } = Guid.NewGuid();
+        internal LocalSshAdminService.ConsoleProof? Proof;
+        private int consumed;
+        public bool Expired => DateTimeOffset.UtcNow >= Issued.AddMinutes(3) || consumed != 0;
+        public bool Verified => !Expired && Proof != null;
+        public string Command => $"sudo /usr/bin/true LMS-{Code:N}";
+
+        internal LocalSshAdminService.ConsoleProof Consume(SecurityRecommendation item, SecurityClient client, string user)
+        {
+            if (Item != item || Client != client || User != user || !Verified || Interlocked.Exchange(ref consumed, 1) != 0)
+                throw new InvalidOperationException("Verify a new SSH console before starting this test.");
+            return Proof!;
+        }
+    }
+
+    public async Task VerifyAsync(ConsoleCheck check, CancellationToken token)
+    {
+        PortalOperationGuard.Demand(PortalOperation.SecurityTrial);
+        check.Proof = null;
+        check.Proof = await ssh.VerifyConsoleAsync(check.User, check.Code, check.Issued, check.Item.Step == SecurityStep.Keys, token);
+    }
+
+    public async Task<SecurityTrial> StartAsync(SecurityRecommendation item, SecurityClient client, string user,
+        ConsoleCheck? check, FirewallListeningPortViewModel[] listeners, string source, Guid[] peers, CancellationToken token)
+    {
+        PortalOperationGuard.Demand(PortalOperation.SecurityTrial);
         await gate.WaitAsync(token);
         try
         {
             if (!IPAddress.TryParse(client.Address, out var ip) || IPAddress.IsLoopback(ip) || client.Opened == DateTimeOffset.MinValue)
                 throw new InvalidOperationException("Connect to this host directly from another device to test access.");
+            var proof = check?.Consume(item, client, user)
+                ?? throw new InvalidOperationException("Verify SSH access before starting this test.");
             if (Active != null || networks.GetActive() != null || (await ufw.GetStatusAsync(token)).ActiveTrial != null)
                 throw new InvalidOperationException("Finish the current access test first.");
             var overview = await ssh.GetOverviewAsync(token);
             if (overview.ActiveTrial != null)
                 throw new InvalidOperationException("Finish the SSH test first.");
-            var verifySsh = item.Step is SecurityStep.Root or SecurityStep.Keys ||
-                (item.Step is SecurityStep.Firewall or SecurityStep.Isolation && overview.IsServiceActive);
-            if (verifySsh && (user == "root" || !overview.Users.Any(u => u.UserName == user)))
-                throw new InvalidOperationException("Select a named administrator account for the SSH check.");
-            if (verifySsh && item.Step is SecurityStep.Firewall or SecurityStep.Isolation)
-                await ssh.VerifyClientLoginAsync(user, ip, since, false, token);
+            if (!overview.IsServiceActive || user == "root" || !overview.Users.Any(u => u.UserName == user))
+                throw new InvalidOperationException("Select a named administrator on an active SSH server.");
+            await ssh.RequireLiveConsoleAsync(proof, token);
             Guid id;
             DateTimeOffset expires;
             TrustedNetworkEntry? original = null;
@@ -118,7 +152,7 @@ public sealed class SecurityTrials(IServiceScopeFactory scopes, LocalSshAdminSer
                     break;
                 case SecurityStep.Root:
                 case SecurityStep.Keys:
-                    var result = await ssh.StartQuickCheckAsync(user, ip, since, item.Step == SecurityStep.Keys, token);
+                    var result = await ssh.StartQuickCheckAsync(proof, token);
                     id = result.Trial!.Id;
                     expires = result.Trial.ExpiresAtUtc;
                     break;
@@ -129,13 +163,14 @@ public sealed class SecurityTrials(IServiceScopeFactory scopes, LocalSshAdminSer
                 default: throw new InvalidOperationException("Choose a change to test.");
             }
 
-            return pending = new(id, item.Step.Value, item.Title, client, DateTimeOffset.UtcNow, expires, verifySsh ? user : null, original);
+            return pending = new(id, item.Step.Value, item.Title, client, DateTimeOffset.UtcNow, expires, user, original) { SshPeer = proof.Address };
         }
         finally { gate.Release(); }
     }
 
     public async Task FinishAsync(Guid id, SecurityClient client, bool keep, CancellationToken token)
     {
+        PortalOperationGuard.Demand(PortalOperation.SecurityTrial);
         await gate.WaitAsync(token);
         try
         {
@@ -147,7 +182,7 @@ public sealed class SecurityTrials(IServiceScopeFactory scopes, LocalSshAdminSer
                 if (trial.VerificationProblem(client, DateTimeOffset.UtcNow) is { } problem)
                     throw new InvalidOperationException(problem);
                 if (trial.SshUser is { } user)
-                    await ssh.VerifyClientLoginAsync(user, IPAddress.Parse(client.Address), trial.Applied,
+                    await ssh.VerifyClientLoginAsync(user, trial.SshPeer!, trial.Applied,
                         trial.Step == SecurityStep.Keys, token);
             }
 

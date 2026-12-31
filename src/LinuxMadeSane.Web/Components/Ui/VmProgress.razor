@@ -1,0 +1,27 @@
+@* Copyright (c) 2026 LMS Developer. See LICENSE.md. *@
+@using LinuxMadeSane.Web.Services.Virtualisation
+<UiPanel Compact="true">
+    <div class="vm-progress">
+        <strong>@(Checking != null ? VirtualSetup.Title : Job?.Action)</strong>
+        @if (Checking == null && Job != null)
+        {
+            var elapsed = DateTimeOffset.UtcNow - Job.Started;
+            <span class="meta-text" role="timer">@elapsed.ToString(@"hh\:mm\:ss") elapsed</span>
+        }
+    </div>
+    <div role="status">@(Checking ?? Job?.Message)</div>
+    <UpdateStatusProgress Label="Virtualisation progress" Active="true" />
+    @if (Installing)
+    {
+        <p class="meta-text">Setup will continue here when the image is ready. If you leave, open Images &amp; ISOs and choose Create VM.</p>
+    }
+    else if (Checking == null)
+    {
+        <p class="meta-text">You can leave this page. Check Settings → Recent changes for the result.</p>
+    }
+</UiPanel>
+@code {
+    [Parameter] public bool Installing { get; set; }
+    [Parameter] public string? Checking { get; set; }
+    [Parameter] public VirtualJob? Job { get; set; }
+}

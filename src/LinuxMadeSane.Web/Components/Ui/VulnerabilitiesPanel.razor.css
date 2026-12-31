@@ -133,12 +133,20 @@
     cursor: pointer;
 }
 
-.vulnerability-group > summary {
+.package-toggle {
+    all: unset;
+    display: flex;
+    width: 100%;
+    box-sizing: border-box;
+    align-items: center;
+    cursor: pointer;
     padding: 0.55rem var(--row-padding);
 }
 
-.vulnerability-group > summary:hover,
-.vulnerability-group[open] > summary {
+.package-toggle > [aria-hidden] { width: var(--disclosure-space); }
+.package-toggle:focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
+.package-toggle:hover,
+.package-toggle[aria-expanded="true"] {
     background: var(--surface-soft-2);
 }
 
@@ -148,7 +156,7 @@
     vertical-align: middle;
 }
 
-.vulnerability-group > :not(summary) {
+.vulnerability-group > :not(.package-toggle) {
     margin: 0.65rem var(--row-padding);
 }
 

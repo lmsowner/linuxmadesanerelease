@@ -10,6 +10,7 @@
 @implements IAsyncDisposable
 @inject IServiceScopeFactory Scopes
 @inject ISavedCredentialAccessContext Access
+@inject IHostAdministrationContext Administration
 @inject NavigationManager Navigation
 @inject RemoteDesktopMenuNames DesktopNames
 
@@ -119,6 +120,9 @@
     private async Task RefreshDesktopNamesAsync()
     {
         var snapshot = desktopEntries;
+        // LAN-only links already have their saved labels. No background DNS
+        // work or replacement of the rendered menu is needed for an empty batch.
+        if (snapshot.Count == 0) return;
         var owner = OwnerUserId;
         using var gate = new SemaphoreSlim(4);
         try
@@ -148,7 +152,8 @@
         if (owner is null) { groups = []; desktopEntries = []; message = "Sign in to view saved hosts."; return; }
         try
         {
-            if (await Access.GetAuthenticatedUserIdAsync(lifetime.Token) != owner)
+            var hasVault = await Access.GetAuthenticatedUserIdAsync(lifetime.Token) == owner;
+            if (!hasVault && (owner != Guid.Empty || await Administration.GetAdministratorIdAsync(lifetime.Token) != Guid.Empty))
             {
                 groups = []; desktopEntries = []; message = "Sign in to view saved hosts."; return;
             }
@@ -158,16 +163,17 @@
             IReadOnlyList<RemoteDesktopConnection> desktops = SelectionOnly ? [] : await scope.ServiceProvider.GetRequiredService<IRemoteDesktopConnectionStore>().ListAsync(owner.Value, lifetime.Token);
             // SFTP endpoints live in the credential vault, not SSH inventory. Cache
             // display metadata only after checking the circuit's current access.
-            var sftp = await scope.ServiceProvider.GetRequiredService<LinuxMadeSaneDbContext>().SavedConnectionCredentials
+            HostItem[] sftp = !hasVault ? [] : await scope.ServiceProvider.GetRequiredService<LinuxMadeSaneDbContext>().SavedConnectionCredentials
                 .AsNoTracking().Where(item => item.Kind == ConnectionCredentialKind.Sftp)
                 .OrderBy(item => item.Name).Select(item => new HostItem(item.Id, item.Name, false, true)).ToArrayAsync(lifetime.Token);
             if (owner != OwnerUserId || lifetime.IsCancellationRequested) return;
-            desktopEntries = desktops;
+            desktopEntries = hasVault ? desktops : [];
             groups = [
                 new("LMS hosts", hosts.Where(h => h.Kind == ManagedHostKind.LmsHost).OrderBy(h => h.Name, StringComparer.OrdinalIgnoreCase).Select(h => new HostItem(h.Id, h.Name, Lms: true)).ToArray()),
                 new("SSH hosts", hosts.Where(h => h.Kind == ManagedHostKind.SshHost).OrderBy(h => h.Name, StringComparer.OrdinalIgnoreCase).Select(h => new HostItem(h.Id, h.Name)).ToArray()),
                 new("SFTP hosts", sftp),
-                new("Remote desktops", desktops.OrderBy(h => h.Name, StringComparer.OrdinalIgnoreCase).Select(h => new HostItem(h.Id, DesktopNames.CachedOrPending(h), true)).ToArray())];
+                new("Remote desktops", desktops.Where(h => hasVault || !h.Options.ManagedLmsDesktop).OrderBy(h => h.Name, StringComparer.OrdinalIgnoreCase).Select(h => new HostItem(h.Id, hasVault ? DesktopNames.CachedOrPending(h) : h.Name, true)).ToArray())];
+            if (!hasVault) groups = groups.Where(group => group.Label != "SFTP hosts").ToArray();
             if (SelectionOnly) groups = groups.Where(group => group.Label != "Remote desktops").ToArray();
             message = "";
         }

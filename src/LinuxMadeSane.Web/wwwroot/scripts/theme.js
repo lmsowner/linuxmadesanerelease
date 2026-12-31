@@ -1138,7 +1138,7 @@ window.lmsAbout = (() => {
     }
 
     function handleDocumentKeydown(event) {
-        if (event.target instanceof HTMLButtonElement && event.target.matches(".about-page [role='tab']") &&
+        if (event.target instanceof HTMLButtonElement && event.target.matches(".about-page [role='tab'], .vm-settings .tab-list > [role='tab']") &&
             !event.altKey && !event.ctrlKey && !event.metaKey && ["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) {
             const tabs = Array.from(event.target.closest("[role='tablist']").querySelectorAll("[role='tab']:enabled"));
             const current = tabs.indexOf(event.target);

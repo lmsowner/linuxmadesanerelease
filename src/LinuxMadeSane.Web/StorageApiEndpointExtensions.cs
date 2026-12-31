@@ -5,6 +5,7 @@ using System.Security.Claims;
 using LinuxMadeSane.Application.Contracts.Storage;
 using LinuxMadeSane.Application.Interfaces;
 using LinuxMadeSane.Core.Models;
+using LinuxMadeSane.Web.Services;
 
 namespace LinuxMadeSane.Web;
 
@@ -205,10 +206,8 @@ public static class StorageApiEndpointExtensions
         return endpoints;
     }
 
-    private static bool HasAdministratorAccess(HttpContext context) =>
-        context.User.Identity?.IsAuthenticated == true ||
-        context.Items.TryGetValue("LmsTrustedNetworkAccess", out var value) &&
-        value is TrustedNetworkAccessResult { IsTrusted: true };
+    internal static bool HasAdministratorAccess(HttpContext context) =>
+        !ManagementAccess.Delegated(context) && (ManagementAccess.Named(context.User) || ManagementAccess.TrustedLan(context) || ManagementAccess.ExplicitSession(context));
 
     private static string ResolveActor(HttpContext context) =>
         context.User.FindFirstValue(ClaimTypes.Email) ??

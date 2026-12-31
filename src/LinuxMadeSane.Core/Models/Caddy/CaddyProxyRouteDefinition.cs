@@ -21,4 +21,8 @@ public sealed record CaddyProxyRouteDefinition(
     int DestinationPort = 0,
     CaddyProxyTargetScheme DestinationScheme = CaddyProxyTargetScheme.Http,
     bool RewriteSecureCookiesForHttp = false,
-    HybridKeyExchangePolicy KeyExchangePolicy = HybridKeyExchangePolicy.SystemDefault);
+    HybridKeyExchangePolicy KeyExchangePolicy = HybridKeyExchangePolicy.SystemDefault)
+{
+    [System.Text.Json.Serialization.JsonIgnore]
+    public DateTimeOffset? ExpectedUpdatedAtUtc { get; init; }
+}

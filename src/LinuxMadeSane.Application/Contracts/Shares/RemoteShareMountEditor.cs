@@ -9,6 +9,8 @@ public sealed class RemoteShareMountEditor
 {
     public Guid? ManagedMountId { get; set; }
 
+    public Guid? SmbCredentialId { get; set; }
+
     [Required]
     public string Target { get; set; } = string.Empty;
 

@@ -1,0 +1,102 @@
+@* Copyright (c) 2026 LMS Developer. See LICENSE.md. *@
+@using LinuxMadeSane.Web.Services.Virtualisation
+@implements IAsyncDisposable
+@inject VirtualSerialConsole Serial
+@inject IJSRuntime JS
+
+<section class="serial" aria-label="Serial console">
+    <header>
+        <strong>Serial console</strong>
+        <span class="meta-text" role="status">@status</span>
+        @if (connected)
+        {
+            <UiCommandButton Label="@(expanded ? "Reduce" : "Expand")" Glyph="UiIconGlyph.Focus" OnClick="Resize" />
+        }
+        <UiCommandButton Label="@(ended ? "Close" : "Disconnect")" OnClick="Close" Glyph="UiIconGlyph.Disconnect" />
+    </header>
+    @if (!ended)
+    {
+        <div class="serial-screen">
+            <div class="terminal-emulator-host @(expanded ? "large" : null)" id="@element"></div>
+        </div>
+        <p class="meta-text">No login prompt? Use <strong>View console</strong> for the installer or desktop. Sign out before disconnecting.</p>
+    }
+</section>
+
+@code {
+    [Parameter, EditorRequired] public Guid Id { get; set; }
+    [Parameter, EditorRequired] public EventCallback Closed { get; set; }
+    private readonly Guid handle = Guid.NewGuid();
+    private string element => $"vm-terminal-{handle:N}";
+    private readonly CancellationTokenSource lifetime = new();
+    private DotNetObjectReference<VmConsole>? reference;
+    private string status = "Connecting…";
+    private bool connected, ended, expanded;
+
+    private async Task Resize()
+    {
+        expanded = !expanded;
+        await JS.InvokeVoidAsync("lmsTerminal.focus", element);
+    }
+
+    protected override async Task OnAfterRenderAsync(bool first)
+    {
+        if (!first) return;
+        reference = DotNetObjectReference.Create(this);
+        try
+        {
+            if (!await JS.InvokeAsync<bool>("lmsTerminal.createTransientTerminal", lifetime.Token, element, element, reference))
+                throw new InvalidOperationException();
+            await Serial.RunAsync(handle, Id, async (chunk, token) =>
+            {
+                if (!connected)
+                {
+                    connected = true;
+                    status = "Connected · 10-minute session";
+                    await InvokeAsync(StateHasChanged);
+                }
+                await JS.InvokeVoidAsync("lmsTerminal.writeTransient", token, element, chunk);
+            }, lifetime.Token);
+            status = "Console closed.";
+        }
+        catch (UnauthorizedAccessException) { status = "This connection does not allow access to the guest console."; }
+        catch (OperationCanceledException) { status = "Session ended. Reopen the console to reconnect."; }
+        catch (Exception) { status = "Could not connect. Check that the machine is running and its serial console is available."; }
+        finally
+        {
+            connected = false;
+            ended = true;
+            await ReleaseTerminal();
+            if (!lifetime.IsCancellationRequested) await InvokeAsync(StateHasChanged);
+        }
+    }
+
+    [JSInvokable]
+    public Task OnTerminalData(string data) => Serial.InputAsync(handle, data);
+
+    // The serial link has no terminal resize protocol. xterm fits the available browser area.
+    [JSInvokable]
+    public void OnTerminalResize(int columns, int rows) { }
+
+    private async Task Close()
+    {
+        lifetime.Cancel();
+        await Closed.InvokeAsync();
+    }
+
+    private async Task ReleaseTerminal()
+    {
+        if (reference == null) return;
+        reference.Dispose();
+        reference = null;
+        try { await JS.InvokeVoidAsync("lmsTerminal.disposeTerminal", element); }
+        catch (Exception ex) when (ex is JSDisconnectedException or TaskCanceledException or ObjectDisposedException) { }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        lifetime.Cancel();
+        await ReleaseTerminal();
+        lifetime.Dispose();
+    }
+}

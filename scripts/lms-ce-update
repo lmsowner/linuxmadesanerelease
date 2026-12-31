@@ -1,0 +1,818 @@
+#!/usr/bin/python3 -I
+# Copyright (c) 2026 LMS Developer. See LICENSE.md.
+"""CE signed, same-schema upgrades. The public CLI accepts only channel and version."""
+import datetime
+import fcntl
+import hashlib
+import http.client
+import json
+import os
+import platform
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+HOST = 'www.linuxmadesane.com'
+BASE = '/releases/community/'
+KEYS = Path('/etc/linuxmadesane/release-keys')
+ROOT = Path('/opt/linuxmadesane/ce')
+CONFIG = Path('/etc/linuxmadesane/ce')
+DATA = Path('/var/lib/linuxmadesane/ce')
+UNIT = 'linux-made-sane.service'
+HELPER = '/usr/local/sbin/lms-ce-update'
+MIB = 1024 * 1024
+RID = {'aarch64': 'linux-arm64', 'arm64': 'linux-arm64', 'x86_64': 'linux-x64', 'armv7l': 'linux-arm', 'armv8l': 'linux-arm'}.get(platform.machine())
+CHANNELS = ('stable', 'preview')
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+DATE_VERSION = re.compile(r'v[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]{2}\.[0-9]{2}')
+
+
+def version_key(version):
+    # Stable and Preview share the same date stamp. Channel, not a suffix, selects the feed.
+    if version == '0.0.0':
+        return (0, 0, 0, 0, 0)
+    require(DATE_VERSION.fullmatch(version), 'Invalid CE version')
+    return tuple(int(part) for part in version[1:].split('.'))
+
+
+def validate_target(channel, version):
+    require(channel in CHANNELS, 'Wrong release channel')
+    version_key(version)
+    require(version != '0.0.0', 'Wrong release channel')
+
+
+def source_tree(version):
+    return 'https://github.com/lmsowner/linuxmadesanerelease/tree/' + version
+
+
+def fetch(path, target, limit):
+    client = http.client.HTTPSConnection(HOST, timeout=30)
+    deadline = time.monotonic() + 900
+    try:
+        client.request('GET', BASE + path, headers={'Accept-Encoding': 'identity'})
+        response = client.getresponse()
+        require(response.status == 200, 'Download failed. Redirects are disabled.')
+        with target.open('xb') as stream:
+            while True:
+                chunk = response.read(256 * 1024)
+                if not chunk:
+                    break
+                require(time.monotonic() < deadline and stream.tell() + len(chunk) <= limit,
+                        'Download exceeded time or size limit')
+                stream.write(chunk)
+    finally:
+        client.close()
+
+
+def trusted(path):
+    for p in (path, *path.parents):
+        info = p.lstat()
+        require(not p.is_symlink() and info.st_uid == 0 and not info.st_mode & 0o022,
+                'Review ownership and permissions on ' + str(p))
+
+
+def channel_keys(channel):
+    require(channel in CHANNELS, 'Invalid channel')
+    folder = KEYS / channel
+    if not folder.exists():
+        return []
+    trusted(folder)
+    keys = sorted(folder.glob('*.pem'))
+    require(len(keys) <= 8, 'Review the public keys for ' + channel)
+    for key in keys:
+        trusted(key)
+        require(key.is_file(), 'Expected a public key file')
+    return keys
+
+
+def public_key(path):
+    data = read_regular(path).encode()
+    require(re.fullmatch(rb'-----BEGIN PUBLIC KEY-----[A-Za-z0-9+/=\r\n]+-----END PUBLIC KEY-----\s*', data),
+            'Expected one public key, without private material')
+    der = subprocess.run(['/usr/bin/openssl', 'rsa', '-pubin', '-pubout', '-outform', 'DER'],
+                         input=data, capture_output=True, timeout=10, check=True).stdout
+    bits = subprocess.run(['/usr/bin/openssl', 'rsa', '-pubin', '-text', '-noout'],
+                          input=data, capture_output=True, timeout=10, check=True).stdout
+    size = re.search(rb'Public-Key: \(([0-9]+) bit\)', bits)
+    require(size and 2048 <= int(size[1]) <= 8192, 'Unsupported RSA public key size')
+    return data, hashlib.sha256(der).hexdigest()
+
+
+def add_key(channel, fingerprint, source):
+    require(channel in CHANNELS and re.fullmatch('[0-9a-f]{64}', fingerprint), 'Expected a channel and SHA-256 pin')
+    data, actual = public_key(source)
+    require(actual == fingerprint, 'Public key does not match the independently approved fingerprint')
+    trusted(KEYS.parent)
+    KEYS.mkdir(mode=0o755, exist_ok=True)
+    trusted(KEYS)
+    lock = os.open(KEYS, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        other = 'stable' if channel == 'preview' else 'preview'
+        require(all(public_key(k)[1] != actual for k in channel_keys(other)), 'Use separate signing keys')
+        keys = channel_keys(channel)
+        if any(public_key(k)[1] == actual for k in keys):
+            return
+        require(len(keys) < 8, 'Review key rotation before adding another key')
+        folder = KEYS / channel
+        folder.mkdir(mode=0o755, exist_ok=True)
+        trusted(folder)
+        with tempfile.NamedTemporaryFile(dir=folder) as tmp:
+            tmp.write(data)
+            tmp.flush()
+            os.fchmod(tmp.fileno(), 0o644)
+            os.fsync(tmp.fileno())
+            os.link(tmp.name, folder / (actual + '.pem'))
+            sync_dir(folder)
+    finally:
+        os.close(lock)
+
+
+def authenticate(channel, path, target, limit):
+    keys = channel_keys(channel)
+    require(keys, 'Missing trusted key or invalid ' + channel + ' signature')
+    signature = target.with_suffix('.sig')
+    fetch(path, target, limit)
+    fetch(path + '.sig', signature, 1024)
+    for key in keys:
+        details = subprocess.run(['/usr/bin/openssl', 'rsa', '-pubin', '-in', key, '-text', '-noout'],
+                                 capture_output=True, timeout=10)
+        bits = re.search(rb'Public-Key: \(([0-9]+) bit\)', details.stdout)
+        if details.returncode or not bits or int(bits[1]) < 2048:
+            continue
+        result = subprocess.run(['/usr/bin/openssl', 'dgst', '-sha256', '-verify', key,
+                                 '-signature', signature, target], capture_output=True, timeout=90)
+        if result.returncode == 0:
+            return
+    raise ValueError('Missing trusted key or invalid ' + channel + ' signature')
+
+
+def extract(archive, destination):
+    """No links, devices, duplicate files, ownership or arbitrary mode bits."""
+    total = 0
+    seen = set()
+    with tarfile.open(archive, 'r|gz') as source:
+        for member in source:
+            name = Path(member.name)
+            total += member.size
+            require(len(seen) < 50000 and 0 <= member.size and total <= 2048 * MIB
+                    and name not in seen and not name.is_absolute() and '..' not in name.parts
+                    and '\\' not in member.name and (member.isdir() or member.isreg())
+                    and member.sparse is None, 'Unsafe or oversized package')
+            seen.add(name)
+            output = destination / name
+            if member.isdir():
+                output.mkdir(parents=True, exist_ok=True)
+            else:
+                output.parent.mkdir(parents=True, exist_ok=True)
+                with source.extractfile(member) as src, output.open('xb') as dst:
+                    shutil.copyfileobj(src, dst, 256 * 1024)
+                output.chmod(0o755 if member.mode & 0o111 else 0o644)
+
+
+def unique_fields(pairs):
+    item = dict(pairs)
+    require(len(item) == len(pairs), 'Duplicate JSON field')
+    return item
+
+
+def prepare(channel, version, work, app, installed, history):
+    validate_target(channel, version)
+    require(RID, 'Unsupported CPU architecture')
+    manifest = work / 'manifest.json'
+    authenticate(channel, channel + '.json', manifest, 64 * 1024)
+    meta = json.loads(manifest.read_bytes(), object_pairs_hook=unique_fields)
+    source = source_tree(version) if channel == 'stable' else None
+    timestamp = datetime.datetime.fromisoformat(meta['publishedUtc'].replace('Z', '+00:00'))
+    require(timestamp.timestamp() <= time.time() + 300 and timestamp.utcoffset() == datetime.timedelta(0)
+            and meta['sourceAvailable'] is (channel == 'stable') and meta.get('sourceUrl') == source
+            and re.fullmatch('[0-9a-f]{32}', meta['buildId']), 'Invalid release metadata')
+    require(meta['minimumUpgradeVersion'] == '0.0.0' or DATE_VERSION.fullmatch(meta['minimumUpgradeVersion']),
+            'Invalid release metadata')
+    version_key(meta['minimumUpgradeVersion'])
+    sequence = meta['sequence']
+    require(meta['product'] == 'Linux Made Sane' and meta['edition'] == 'CE'
+            and meta['channel'] == channel and meta['version'] == version
+            and type(meta['schemaVersion']) is int and meta['schemaVersion'] == 1
+            and type(meta['databaseSchemaVersion']) is int and meta['databaseSchemaVersion'] == 1
+            and type(sequence) is int and sequence > history.get(channel, 0),
+            'Incompatible or replayed release')
+    if installed:
+        require(version_key(meta['minimumUpgradeVersion']) <= version_key(installed) < version_key(version),
+                'Downgrade or unsupported upgrade')
+    assets = {a['runtimeIdentifier']: a for a in meta['artifacts']}
+    require(len(assets) == len(meta['artifacts']) and RID in assets
+            and set(assets) <= {'linux-x64', 'linux-arm64', 'linux-arm'}, 'Wrong package architecture')
+    asset = assets[RID]
+    path = f'{version}/lms-ce-{version}-{RID}.tar.gz'
+    size = asset['size']
+    require(asset['url'] == 'https://' + HOST + BASE + path and type(size) is int
+            and 0 < size <= 1024 * MIB, 'Unexpected package origin or size')
+    require(shutil.disk_usage(work).free > size + 2112 * MIB, 'Insufficient staging space')
+    package = work / 'package.tar.gz'
+    authenticate(channel, path, package, size)
+    digest = hashlib.sha256()
+    with package.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(256 * 1024), b''):
+            digest.update(chunk)
+    require(package.stat().st_size == size and digest.hexdigest() == asset['sha256'],
+            'Package integrity check failed')
+    extract(package, app)
+    build = json.loads(read_regular(app / 'build.json'), object_pairs_hook=unique_fields)
+    require(all(build[field] == meta[field] for field in
+                ('product', 'edition', 'version', 'buildId', 'channel', 'databaseSchemaVersion'))
+            and build['runtimeIdentifier'] == RID and read_regular(app / 'VERSION').strip() == version
+            and (app / 'LinuxMadeSane.Web').is_file()
+            and (app / 'LinuxMadeSane.Web').stat().st_mode & 0o111, 'Package identity mismatch')
+    return sequence
+
+
+def write_json(path, value):
+    temporary = path.with_suffix('.tmp')
+    with temporary.open('w') as out:
+        json.dump(value, out)
+        out.flush()
+        os.fsync(out.fileno())
+    os.replace(temporary, path)
+    sync_dir(path.parent)
+
+
+def sync_dir(directory):
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def switch(target):
+    link = ROOT / '.next'
+    link.unlink(missing_ok=True)
+    link.symlink_to(target)
+    os.replace(link, ROOT / 'current')
+    sync_dir(ROOT)
+
+
+def service(action):
+    subprocess.run(['/usr/bin/systemctl', action, UNIT], check=True, timeout=90,
+                   stdout=subprocess.DEVNULL if action == 'is-active' else None)
+
+
+def health(version, port):
+    for _ in range(30):
+        client = http.client.HTTPConnection('127.0.0.1', port, timeout=2)
+        try:
+            client.request('GET', '/healthz')
+            response = client.getresponse()
+            if response.status == 200:
+                data = json.loads(response.read(4096))
+                if (data.get('status') == 'ok' and data.get('product') == 'linux-made-sane'
+                        and data.get('version', '').lstrip('v') == version.lstrip('v')):
+                    service('is-active')
+                    return
+        except (OSError, ValueError, http.client.HTTPException):
+            pass
+        finally:
+            client.close()
+        time.sleep(1)
+    raise ValueError('CE failed its startup check')
+
+
+def snapshot(destination):
+    # Stop CE first. Copy the entire SQLite family (including WAL), keys and settings together.
+    size = sum(int(subprocess.check_output(['/usr/bin/du', '-skx', path]).split()[0])
+               for path in (DATA, CONFIG)) * 1024
+    require(shutil.disk_usage(destination).free > size + 128 * MIB, 'Insufficient backup space')
+    for path, label in ((DATA, 'data'), (CONFIG, 'config')):
+        subprocess.run(['/bin/cp', '-a', '-x', path, destination / label], check=True)
+
+
+def recover(state):
+    journal = state / 'pending.json'
+    if journal.exists():
+        pending = json.loads(journal.read_bytes())
+        if pending['phase'] == 'healthy':
+            write_json(state / 'sequences.json', pending['sequences'])
+        else:
+            service('stop')
+            switch(Path(pending['previous']))
+            service('start')
+            health(pending['version'], pending['port'])
+            # SIGKILL bypasses the worker's finally block. Only discard the
+            # candidate recorded for this attempt, after verifying recovery.
+            name = pending.get('candidate', '')
+            if re.fullmatch('signed-[a-f0-9]{32}', name):
+                candidate = ROOT / 'releases' / name
+                if candidate.exists() and not candidate.samefile(ROOT / 'current'):
+                    shutil.rmtree(candidate)
+                    sync_dir(candidate.parent)
+            print('Previous release restored. Current data retained.')
+        journal.unlink()
+        sync_dir(state)
+
+
+def read_regular(path):
+    # Service-owned state must not redirect a privileged read or block on a FIFO.
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+        require(stat.S_ISREG(os.fstat(stream.fileno()).st_mode), 'Unexpected settings file')
+        value = stream.read(65537)
+        require(len(value) <= 65536, 'Oversized settings file')
+        return value.decode()
+
+
+def trim(state, current):
+    policy = CONFIG.parent / 'update-retain'
+    retain = int(policy.read_text()) if policy.exists() else 2
+    require(1 <= retain <= 5, 'Retention must be 1–5')
+    backups = sorted(state.glob('backup-*'), reverse=True)
+    protected = {current}
+    for backup in backups:
+        prior = Path(json.loads((backup / 'previous.json').read_bytes())['previous'])
+        if backup in backups[:retain]:
+            protected.add(prior)
+            continue
+        if (prior.parent == ROOT / 'releases' and re.fullmatch('signed-[a-f0-9]{32}', prior.name)
+                and prior not in protected and prior.exists()):
+            shutil.rmtree(prior)
+        shutil.rmtree(backup)
+
+
+def recover_interrupted(state):
+    # Called under the updater lock, outside any active TemporaryDirectory.
+    recover(state)
+    for work in state.glob('staging-*'):
+        shutil.rmtree(work)
+    trim(state, (ROOT / 'current').resolve(strict=True))
+
+
+# No privileged work inside a legacy service-writable installation. Reconstruct
+# rollback code from a Stable-approved archive, never by chowning live binaries.
+ACCOUNT = 'linuxmadesane'
+POLICY = Path('/etc/sudoers.d/linux-made-sane-update')
+LEGACY = r'v?\d{4}(?:\.\d{1,9}){3,4}'
+
+
+def legacy_layout():
+    import pwd
+    uid = pwd.getpwnam(ACCOUNT).pw_uid
+    for path in (ROOT, ROOT / 'releases'):
+        info = path.lstat()
+        require(uid > 0 and stat.S_ISDIR(info.st_mode) and info.st_uid == uid,
+                'Unsupported legacy ownership')
+    old = Path(os.readlink(ROOT / 'current'))
+    match = re.fullmatch('(' + LEGACY + r')-(?:[0-9]{14}|(?:lmsng|access)-[a-f0-9]{8,40})', old.name)
+    # Private deployments can have a root-owned build inside the old writable
+    # releases tree. It is still untrusted. Rebuild rollback from signed bytes.
+    require(match and old.parent == ROOT / 'releases' and stat.S_ISDIR(old.lstat().st_mode)
+            and old.lstat().st_uid in (0, uid) and not (old / 'build.json').exists()
+            and not os.path.lexists(ROOT / '.updates'), 'Unsupported legacy layout')
+    return old, match[1]
+
+
+def rollback_image(work, version, installed, build_id):
+    stem = f'linux-made-sane-ce-{installed}-{RID}'
+    base = f'{version}/legacy/{stem}'
+    receipt = work / 'rollback.json'
+    authenticate('stable', base + '.json', receipt, 4096)
+    info = json.loads(receipt.read_bytes(), object_pairs_hook=unique_fields)
+    size = info['size']
+    require(info['stableBuildId'] == build_id and info['package'] == stem
+            and type(size) is int and 0 < size <= 1024 * MIB
+            and re.fullmatch('[a-f0-9]{40}', info['commit']), 'Unapproved rollback image')
+    require(shutil.disk_usage(work).free > size + 2112 * MIB, 'Insufficient rollback space')
+    package = work / 'rollback.tar.gz'
+    fetch(base + '.tar.gz', package, size)
+    with package.open('rb') as src:
+        require(src.seek(0, 2) == size, 'Incomplete rollback archive')
+        src.seek(0)
+        require(hashlib.file_digest(src, 'sha256').hexdigest() == info['sha256'],
+                'Rollback archive mismatch')
+    extract(package, work / 'original')
+    app = work / 'original' / stem / 'app'
+    require(read_regular(app / 'version.txt').strip() == installed
+            and read_regular(app / 'edition.txt').strip() == 'ce'
+            and read_regular(app / 'source-commit.txt').strip() == info['commit']
+            and not (app / 'build.json').exists() and not (app / 'data').exists()
+            and (app / 'LinuxMadeSane.Web').is_file(), 'Wrong rollback package')
+    return app
+
+
+def exchange(first, second):
+    import ctypes
+    # Linux RENAME_EXCHANGE leaves either the entire original tree or the
+    # entire journalled replacement at the service path, even on interruption.
+    fn = ctypes.CDLL(None, use_errno=True).renameat2
+    if fn(-100, os.fsencode(first), -100, os.fsencode(second), 2):
+        raise OSError(ctypes.get_errno(), 'Atomic legacy transition failed')
+
+
+def as_service(*args, cwd='/'):
+    return subprocess.run(['/usr/sbin/runuser', '-u', ACCOUNT, '--', *args], cwd=cwd,
+                          timeout=300, check=True, stdin=subprocess.DEVNULL)
+
+
+def validate_storage():
+    # SQLite and key material belong to the service. Never parse a service-
+    # supplied database as root. Routine checks must not create a new database.
+    as_service('/usr/bin/python3', '-I', '-c', CHECK_STORAGE, DATA)
+
+
+CHECK_STORAGE = """
+import sqlite3, sys
+from pathlib import Path
+data = Path(sys.argv[1])
+keys = data / 'protection-keys'
+if not any(p.is_file() and not p.is_symlink() and p.stat().st_size
+           for p in keys.glob('key-*.xml')):
+    raise ValueError('Missing protection keys')
+with sqlite3.connect((data / 'linuxmadesane.db').as_uri() + '?mode=ro', uri=True) as db:
+    db.execute('PRAGMA trusted_schema=OFF')
+    if db.execute('PRAGMA integrity_check').fetchone() != ('ok',) or db.execute('PRAGMA foreign_key_check').fetchone():
+        raise ValueError('Database requires repair before conversion')
+    for table in ('security_users', 'protected_secrets', 'managed_hosts', 'trusted_network_entries'):
+        db.execute('SELECT 1 FROM ' + table + ' LIMIT 1')
+"""
+
+
+def copy_service_directory(src, dest, home=False):
+    require(stat.S_ISDIR(src.lstat().st_mode), 'Unexpected link or special file in legacy state')
+    dest.mkdir(parents=True, mode=0o700)
+    shutil.chown(dest, ACCOUNT, ACCOUNT)
+    if home:
+        # Preserve links as links, never dereference service-owned home files.
+        as_service('/bin/cp', '-a', '-x', '--no-preserve=ownership', str(src) + '/.', '.', cwd=dest)
+    else:
+        as_service('/usr/bin/python3', '-I', '-c', COPY_DATA, src, cwd=dest)
+
+
+def verify_previous(old, rollback):
+    # Keep absolute paths usable for old mounts and rollback. Only the data
+    # subdirectories are writable. Never follow links or copy legacy code.
+    for name in ('version.txt', 'edition.txt', 'source-commit.txt', 'appsettings.json'):
+        as_service('/usr/bin/cmp', '-s', old / name, name, cwd=rollback)
+    if '-lmsng-' in old.name or '-access-' in old.name:
+        require(read_regular(rollback / 'source-commit.txt').startswith(old.name.rsplit('-', 1)[1]),
+                'Release directory and source commit disagree')
+
+
+def preserve_data(tree, old, rollback):
+    verify_previous(old, rollback)
+    # Some legacy installers use the installation root as the account's HOME.
+    for child in ROOT.iterdir():
+        if child.name in ('current', 'releases'):
+            continue
+        require(child.name in {'.aspnet', '.cache', '.config', '.dotnet', '.local', '.mg',
+                               '.nuget', '.step', '.ssh', '.pki', '.gnupg'},
+                'Unexpected installation content. Review before conversion.')
+        copy_service_directory(child, tree / child.name, home=True)
+    for path in (ROOT / 'releases').iterdir():
+        if not os.path.lexists(path / 'data'):
+            continue
+        require(re.fullmatch(r'[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,159}', path.name)
+                and stat.S_ISDIR(path.lstat().st_mode)
+                and stat.S_ISDIR((path / 'data').lstat().st_mode), 'Unsafe legacy data path')
+        copy_service_directory(path / 'data', tree / 'releases' / path.name / 'data')
+
+
+COPY_DATA = """
+import os, shutil, stat, sys
+def copy(src, dst):
+    for entry in os.scandir(src):
+        target = os.path.join(dst, entry.name)
+        mode = entry.stat(follow_symlinks=False).st_mode
+        if stat.S_ISDIR(mode):
+            os.mkdir(target, 0o700)
+            copy(entry.path, target)
+        elif stat.S_ISREG(mode):
+            shutil.copyfile(entry.path, target)
+            os.chmod(target, 0o600)
+        else:
+            raise ValueError('Special file in legacy data. Review before conversion.')
+copy(sys.argv[1], '.')
+"""
+
+
+def transition_file():
+    # The original application tree is not trusted to hold recovery state.
+    return ROOT.parent / '.ce-transition.json'
+
+
+def recover_transition():
+    marker = transition_file()
+    trusted(marker)
+    info = json.loads(read_regular(marker))
+    require(re.fullmatch(r'\.ce-stage-[a-z0-9_]{8}', info['work'])
+            and re.fullmatch(r'\.ce-policy-[0-9a-f]{32}', info['policy']), 'Invalid transition record')
+    if ROOT.lstat().st_uid != 0:
+        # Worker stopped before the exchange. Only restart the original unit.
+        old, version = legacy_layout()
+        require(str(old) == info['previous'] and version == info['version'], 'Legacy install changed')
+        service('start')
+        health(version, info['port'])
+    else:
+        trusted(ROOT / 'releases')
+        trusted(ROOT / '.updates')
+        recover(ROOT / '.updates')
+    work = ROOT.parent / info['work']
+    if work.exists():
+        trusted(work)
+        shutil.rmtree(work)
+    POLICY.with_name(info['policy']).unlink(missing_ok=True)
+    marker.unlink()
+    sync_dir(ROOT.parent)
+
+
+def migrate_legacy(channel, version, *, check_only=False):
+    validate_target(channel, version)
+    require(channel in CHANNELS, 'Upgrade legacy CE to Stable or Preview')
+    old, installed = legacy_layout()
+    user = subprocess.check_output(['/usr/bin/systemctl', 'show', UNIT, '-p', 'User', '--value'],
+                                   text=True, timeout=15).strip()
+    require(user == ACCOUNT, 'Custom service identity requires review')
+    port = installation_port()
+    health(installed, port)
+    require(Path(HELPER).samefile(__file__), 'Install the reviewed updater first')
+    trusted(Path(HELPER))
+    validate_storage()
+    trusted(POLICY)
+    original = read_regular(POLICY)
+    legacy = '/usr/local/sbin/linux-made-sane-update'
+    rule = ACCOUNT + ' ALL=(root) NOPASSWD: '
+    replacement = rule + HELPER + ' stable *, ' + HELPER + ' preview *\n'
+    require(original == replacement or original.splitlines() == [rule + legacy, rule + legacy + ' *'],
+            'Custom update policy requires review')
+    with tempfile.TemporaryDirectory(dir=ROOT.parent, prefix='.ce-stage-') as tmp:
+        work = Path(tmp)
+        app = work / 'app'
+        sequence = prepare(channel, version, work, app, '0.0.0', {})
+        check_selection(channel, sequence, work)
+        rollback = rollback_image(work, version, installed, json.loads((app / 'build.json').read_bytes())['buildId'])
+        verify_previous(old, rollback)
+        if check_only:
+            print(json.dumps(dict(verifiedStable=version, verifiedRollback=installed, runtime=RID)))
+            return
+        tree = work / 'tree'
+        releases = tree / 'releases'
+        releases.mkdir(parents=True)
+        state = tree / '.updates'
+        state.mkdir(mode=0o700)
+        target = releases / old.name
+        os.rename(rollback, target)
+        candidate = 'signed-' + uuid.uuid4().hex
+        os.rename(app, releases / candidate)
+        # Do not strand large downloads if the worker is killed after cutover.
+        (work / 'package.tar.gz').unlink()
+        (work / 'rollback.tar.gz').unlink()
+        (tree / 'current').symlink_to(old)
+        pending = dict(previous=str(old), version=installed, port=port, phase='prepared', candidate=candidate)
+        write_json(state / 'pending.json', pending)
+        # Outside the temporary directory: after exchange this holds the entire
+        # old tree. There is deliberately no automatic pruning of this archive.
+        archive = Path(tempfile.mkdtemp(dir=ROOT.parent, prefix='.ce-legacy-'))
+        policy = POLICY.with_name('.ce-policy-' + uuid.uuid4().hex)
+        switched = False
+        stopped = False
+        try:
+            policy.write_text(replacement)
+            policy.chmod(0o440)
+            subprocess.run(['/usr/sbin/visudo', '-cf', policy], check=True)
+            write_json(transition_file(), dict(pending, work=work.name, policy=policy.name))
+            stopped = True
+            service('stop')
+            require(legacy_layout() == (old, installed), 'Legacy install changed')
+            validate_storage()
+            backup = state / ('backup-' + str(time.time_ns()))
+            backup.mkdir(mode=0o700)
+            snapshot(backup)
+            write_json(backup / 'previous.json', pending)
+            preserve_data(tree, old, target)
+            check_selection(channel, sequence, work)
+            require(installation_port() == port, 'Configuration changed')
+            require(read_regular(POLICY) == original, 'Updater policy changed during migration')
+            shutil.copy2(POLICY, archive / 'previous-policy')
+            os.rename(tree, archive / 'tree')
+            exchange(policy, POLICY)
+            try:
+                exchange(ROOT, archive / 'tree')
+            except OSError:
+                exchange(policy, POLICY)
+                raise
+            switched = True
+            sync_dir(ROOT.parent)
+            sync_dir(archive)
+            print('Legacy installation retained at', archive, flush=True)
+            switch(ROOT / 'releases' / candidate)
+            service('start')
+            health(version, port)
+            validate_storage()
+            write_json(ROOT / '.updates/pending.json',
+                       {**pending, 'phase': 'healthy', 'sequences': {channel: sequence}})
+        finally:
+            policy.unlink(missing_ok=True)
+            if switched:
+                recover(ROOT / '.updates')
+            else:
+                if stopped:
+                    service('start')
+                    health(installed, port)
+                # Never prune an exchanged original, even during interruption.
+                if not (archive / 'tree').exists() or (archive / 'tree').lstat().st_uid == 0:
+                    shutil.rmtree(archive)
+            transition_file().unlink(missing_ok=True)
+            sync_dir(ROOT.parent)
+
+
+def installation_port():
+    require(not CONFIG.is_symlink() and not DATA.is_symlink() and (DATA / 'linuxmadesane.db').is_file()
+            and not (DATA / 'linuxmadesane.db').is_symlink() and not (DATA / 'protection-keys').is_symlink(),
+            'Custom storage requires a console update')
+    env = dict(line.split('=', 1) for line in read_regular(CONFIG / 'service.env').splitlines() if '=' in line)
+    require(env.get('ConnectionStrings__LinuxMadeSane') == f'Data Source={DATA}/linuxmadesane.db'
+            and env.get('DataProtection__KeyDirectory') == str(DATA / 'protection-keys')
+            and env.get('ApplicationUpdates__AllowManagedInstallation', 'true').lower() == 'true',
+            'Custom storage or restricted installation. Use console maintenance.')
+    # The startup probe always connects over HTTP to 127.0.0.1. HTTPS is
+    # commonly listed first. Never change any listener or disable TLS checks.
+    for url in env.get('ASPNETCORE_URLS', '').split(';'):
+        match = re.fullmatch(r'http://(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\*|\+):([0-9]{1,5})/?',
+                             url.strip(), re.I)
+        if match and 0 < int(match[1]) <= 65535:
+            return int(match[1])
+    raise ValueError('No HTTP listener for the local health check. Use console maintenance.')
+
+
+def check_selection(channel, sequence, work):
+    checkpoint = DATA / f'update-channel.json.{channel}.checkpoint'
+    if checkpoint.exists():
+        last = json.loads(read_regular(checkpoint), object_pairs_hook=unique_fields)
+        digest = hashlib.sha256((work / 'manifest.json').read_bytes()).hexdigest().upper()
+        require(last['sequence'] < sequence or last['sequence'] == sequence and last['hash'] == digest,
+                'The update changed since it was checked. Please check again.')
+    if channel == 'preview':
+        settings = json.loads(read_regular(DATA / 'update-channel.json'))
+        require(settings.get('channel') == 'preview' and settings.get('previewConfirmed') is True,
+                'Confirm Preview first')
+
+
+def update(state, channel, version):
+    require(not (state / 'pending.json').exists(), 'Run lms-ce-update recover first')
+    validate_target(channel, version)
+    old = (ROOT / 'current').resolve(strict=True)
+    require((ROOT / 'current').is_symlink() and old.parent == ROOT / 'releases', 'Unexpected layout')
+    trusted(old)
+    if (old / 'build.json').exists():
+        build = json.loads((old / 'build.json').read_bytes())
+        require(build['databaseSchemaVersion'] == 1 and build['edition'] == 'CE', 'Incompatible database')
+        validate_target(build['channel'], build['version'])
+        installed = build['version']
+    else:
+        installed = (old / 'version.txt').read_text().strip()
+        require(re.fullmatch(r'v?\d{4}(?:\.\d{1,9}){3,4}', installed), 'Unrecognised legacy build')
+    # Legacy timestamp releases precede the first approved SemVer bridge.
+    baseline = installed if (old / 'build.json').exists() else '0.0.0'
+    port = installation_port()
+    health(installed, port)
+    trim(state, old)
+    ledger = state / 'sequences.json'
+    history = json.loads(ledger.read_bytes()) if ledger.exists() else {}
+    release = ROOT / 'releases' / ('signed-' + uuid.uuid4().hex)
+    journal = state / 'pending.json'
+    for interrupted in state.glob('staging-*'):
+        shutil.rmtree(interrupted)
+    with tempfile.TemporaryDirectory(dir=state, prefix='staging-') as scratch:
+        work = Path(scratch)
+        app = work / 'app'
+        sequence = prepare(channel, version, work, app, baseline, history)
+        check_selection(channel, sequence, work)
+        pending = dict(previous=str(old), version=installed, port=port, phase='prepared', candidate=release.name)
+        write_json(journal, pending)
+        try:
+            service('stop')
+            backup = work / 'snapshot'
+            backup.mkdir(mode=0o700)
+            snapshot(backup)
+            write_json(backup / 'previous.json', pending)
+            os.rename(backup, state / ('backup-' + str(time.time_ns())))
+            os.rename(app, release)
+            sync_dir(release.parent)
+            switch(release)
+            service('start')
+            health(version, port)
+            write_json(journal, {**pending, 'phase': 'healthy', 'sequences': {**history, channel: sequence}})
+        finally:
+            recover(state)
+            trim(state, (ROOT / 'current').resolve())
+
+
+def inspect_install():
+    # Local evidence only. No remote download, state transitions, stop or restart.
+    trusted(ROOT.parent)
+    require(not transition_file().exists() and not (ROOT / '.updates/pending.json').exists(),
+            'An incomplete transition needs review')
+    legacy = ROOT.lstat().st_uid != 0
+    if legacy:
+        _, installed = legacy_layout()
+    else:
+        old = (ROOT / 'current').resolve(strict=True)
+        require(old.parent == ROOT / 'releases', 'Unexpected release directory')
+        trusted(old)
+        installed = (json.loads(read_regular(old / 'build.json'))['version']
+                     if (old / 'build.json').exists() else read_regular(old / 'version.txt').strip())
+        if not re.fullmatch(LEGACY, installed):
+            version_key(installed)
+    port = installation_port()
+    health(installed, port)
+    keys = {channel: [public_key(path)[1] for path in channel_keys(channel)] for channel in CHANNELS}
+    require(not set(keys['stable']).intersection(keys['preview']), 'Shared signing keys require review')
+    rule = ACCOUNT + ' ALL=(root) NOPASSWD: ' + HELPER + ' stable *, ' + HELPER + ' preview *'
+    policy = False
+    if POLICY.exists():
+        trusted(POLICY)
+        policy = read_regular(POLICY).strip() == rule
+    helper = Path(HELPER)
+    if helper.exists():
+        trusted(helper)
+    print(json.dumps(dict(version=installed, runtime=RID, healthPort=port, keys=keys,
+                          signedHelper=helper.is_file() and os.access(helper, os.X_OK), signedPolicy=policy,
+                          needsOwnershipTransition=legacy,
+                          requiredRollback=f'linux-made-sane-ce-{installed}-{RID}.tar.gz' if legacy else None)))
+
+
+def main(args):
+    if len(args) == 3 and args[0] == 'extract':
+        extract(Path(args[1]), Path(args[2]))
+        return
+    require(os.geteuid() == 0, 'Root required')
+    os.environ.clear()
+    os.environ['PATH'] = '/usr/sbin:/usr/bin:/sbin:/bin'
+    os.umask(0o022)
+    if len(args) == 3 and args[0] == 'check-health':
+        health(args[1], int(args[2]))
+        return
+    if args == ['inspect']:
+        inspect_install()
+        return
+    if len(args) == 4 and args[0] == 'add-key':
+        add_key(args[1], args[2], Path(args[3]))
+        return
+    if len(args) == 2 and args[0] == 'check-legacy':
+        trusted(ROOT.parent)
+        directory = os.open(ROOT.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            require(not transition_file().exists(), 'Run recovery first')
+            migrate_legacy('stable', args[1], check_only=True)
+        finally:
+            os.close(directory)
+        return
+    if len(args) == 2:
+        validate_target(*args)
+        subprocess.run(['/usr/bin/systemd-run', '--unit=lms-ce-upgrade', '--collect',
+                        '--property=Type=exec', HELPER, 'worker', *args], check=True)
+        return
+    if len(args) == 4 and args[0] == 'bootstrap':
+        work = Path(args[3])
+        prepare(args[1], args[2], work, work / 'app', None, {})
+        return
+    require(args == ['recover'] or len(args) == 3 and args[0] == 'worker', 'Usage: lms-ce-update channel version')
+    trusted(ROOT.parent)
+    directory = os.open(ROOT.parent, os.O_RDONLY | os.O_DIRECTORY)
+    fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    if transition_file().exists():
+        require(args == ['recover'], 'Run lms-ce-update recover first')
+        recover_transition()
+        return
+    if ROOT.lstat().st_uid != 0:
+        require(args[0] == 'worker', 'No root-controlled recovery journal')
+        migrate_legacy(*args[1:])
+        return
+    trusted(ROOT / 'releases')
+    state = ROOT / '.updates'
+    state.mkdir(mode=0o700, exist_ok=True)
+    trusted(state)
+    with (state / 'lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if args == ['recover']:
+            recover_interrupted(state)
+        else:
+            update(state, *args[1:])
+
+
+if __name__ == '__main__':
+    try:
+        main(sys.argv[1:])
+    except (ValueError, TypeError, KeyError, OSError, subprocess.SubprocessError, tarfile.TarError) as error:
+        sys.exit('CE update failed: ' + str(error))

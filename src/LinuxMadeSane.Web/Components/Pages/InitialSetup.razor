@@ -25,7 +25,7 @@
         <div class="initial-setup-heading">
             <p class="eyebrow">@Branding.Current.Name</p>
             <h1>@(IsSetupRoute ? "Initial setup." : "First access.")</h1>
-            <p>Finish access setup before using LMS: verify your MFA, or explicitly switch off sign-in for your local network.</p>
+            <p>Network access alone no longer grants administration. Verify your LMS account before managing this host.</p>
         </div>
 
         @if (!string.IsNullOrWhiteSpace(Error))
@@ -55,7 +55,7 @@
                     </label>
                     <button class="initial-setup-primary" type="submit">Continue setup</button>
                 </form>
-                <p class="initial-setup-footnote">If the code has expired, use local access recovery from a privileged Linux terminal.</p>
+                <p class="initial-setup-footnote">If you previously used direct network access without an account, run <code>sudo /usr/local/sbin/linux-made-sane-installation-admin console-setup</code> on the host, then reload this page and use the new code. Keep the console open until you have tested sign-in.</p>
             </div>
         }
         else if (setupState is null)
@@ -64,29 +64,15 @@
         }
         else
         {
-            @if (currentNetwork is not null && !currentNetwork.IsAuthenticationEnabled)
-            {
-                <div class="initial-setup-card" role="status">
-                    <h2>Sign-in is switched off for @currentNetwork.Label.</h2>
-                    <p>Devices on <strong>@currentNetwork.AddressOrCidr</strong> can access LMS without signing in. This is a saved network setting, not temporary installer access.</p>
-                    <a class="initial-setup-primary" href="/">Open LMS</a>
-                    <p>You can set up MFA below and add a passkey afterwards to turn sign-in back on.</p>
-                </div>
-            }
-            else if (!setupState.IsComplete && currentNetwork is not null)
+            @if ((setupState.IsComplete || setupState.AwaitingFirstLogin) && HttpContextAccessor.HttpContext?.Items[typeof(ConsoleSetupGrant)] is string)
             {
                 <div class="initial-setup-card">
-                    <h2>Prefer access without sign-in?</h2>
-                    <p>This switches off authentication for <strong>@currentNetwork.Label (@currentNetwork.AddressOrCidr)</strong>. Devices on this network will be able to access and administer LMS without MFA or a passkey. Other network rules stay unchanged.</p>
-                    <form method="post" action="/auth/setup/network-access">
-                        <AntiforgeryToken />
-                        <button class="initial-setup-secondary" type="submit">Switch off sign-in for this network</button>
-                    </form>
-                    <p>You can return to this setup page to set up MFA and a passkey later.</p>
+                    <h2>Recover account access</h2>
+                    <p>Use this temporary console session to restore an LMS account. Test sign-in in a separate browser before closing the console.</p>
+                    <a class="initial-setup-primary" href="/shares/identities?nav-shareidentities-1=remote-access-users">Manage LMS accounts</a>
                 </div>
             }
-
-            @if (setupState.IsComplete)
+            else if (setupState.IsComplete)
             {
                 <div class="initial-setup-card">
                     <h2>Initial setup is complete.</h2>
@@ -219,7 +205,6 @@
 
     private InstallationLoginState? installationState;
     private bool isSetupAuthorized;
-    private TrustedNetworkEntry? currentNetwork;
 
     private string NormalizedReturnUrl => NormalizeReturnUrl(ReturnUrl);
 
@@ -237,7 +222,6 @@
             installationState = await Installation.LoginFormStateAsync();
             return;
         }
-        currentNetwork = await SetupAccess.GetCurrentLocalNetworkAsync(context!);
 
         setupState = await SecuritySettingsService.GetInitialSetupAsync();
         if (setupState.CanVerify)

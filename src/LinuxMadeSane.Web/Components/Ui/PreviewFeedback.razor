@@ -1,0 +1,21 @@
+@* Copyright (c) 2026 LMS Developer. See LICENSE.md. *@
+@if (ApplicationUpdateVersionComparer.IsRelease(Version, CeChannel.Preview))
+{
+    <div class="stack-tight">
+        <div class="toolbar-row">
+            <UiPill Tone="UiPillTone.Warning">Preview</UiPill>
+            <UiCommandButton Label="Send Preview Feedback" OnClick="@(() => reviewing = !reviewing)" />
+        </div>
+        @if (reviewing)
+        {
+            <p class="meta-text">GitHub issues are public. Review this draft and remove any identifying information before posting. <a href="https://github.com/lmsowner/linuxmadesanerelease/security/advisories/new" target="_blank" rel="noopener noreferrer">Report security issues privately</a>.</p>
+            <pre>@CeFeedback.Draft(Version)</pre>
+            <a href="@IssueLink" target="_blank" rel="noopener noreferrer">Edit this draft on GitHub</a>
+        }
+    </div>
+}
+@code {
+    [Parameter, EditorRequired] public string Version { get; set; } = "";
+    private bool reviewing;
+    private string IssueLink => "https://github.com/lmsowner/linuxmadesanerelease/issues/new?body=" + Uri.EscapeDataString(CeFeedback.Draft(Version));
+}

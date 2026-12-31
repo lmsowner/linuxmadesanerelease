@@ -8,15 +8,22 @@
 
 <PageTitle>LMS management connection</PageTitle>
 <div class="page-shell">
-    <UiHeroPanel Title="@(HostId.HasValue ? "Connection settings" : "Use a device registration")" Compact="true" />
+    <UiHeroPanel Title="@(Repair ? "Repair connection" : HostId.HasValue ? "Connection settings" : "Use a device registration")" Compact="true" />
     <section class="surface-card stack-list">
         @if (HostId is Guid id)
         {
+            @if (Repair)
+            {
+                <ManagementConnectionForm @key="id" HostId="id" Repair="true" />
+            }
+            else
+            {
             <HostAccountPairing @key="id" HostId="id" ManagementOrigin="@(Store.Get(false, id)?.Registration.Origin)" />
             <details>
                 <summary>Device registration</summary>
                 <ManagementConnectionForm @key="id" HostId="id" />
             </details>
+            }
         }
         else
         {
@@ -27,5 +34,6 @@
 </div>
 
 @code {
+    [SupplyParameterFromQuery] public bool Repair { get; set; }
     [Parameter] public Guid? HostId { get; set; }
 }

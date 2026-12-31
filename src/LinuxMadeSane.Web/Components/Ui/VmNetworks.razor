@@ -1,0 +1,367 @@
+@* Copyright (c) 2026 LMS Developer. See LICENSE.md. *@
+@using LinuxMadeSane.Web.Services.Virtualisation
+
+<section class="vm-networks">
+    <div class="vm-networks-toolbar">
+        <div>
+            <strong>Virtual networks</strong>
+            <p class="meta-text">Use Host NAT for a private IP and internet access. Bridge to your LAN for an IP from your router.</p>
+        </div>
+        <div class="vm-network-actions">
+            @if (available.Length > 0)
+            {
+                <UiCommandButton Label="Bridge to LAN" Glyph="UiIconGlyph.Connection" OnClick="ShowLan" Disabled="@(Disabled || !Host.Libvirt || editing)" />
+            }
+            <UiCommandButton Label="Create network" Glyph="UiIconGlyph.Plus" OnClick="ShowEditor" Disabled="@(Disabled || !Host.Libvirt || editing)" />
+        </div>
+    </div>
+    @if (editing)
+    {
+        <UiPanel Compact="true" aria-label="Create network">
+            <div class="vm-network-form">
+                <UiSelectField TValue="string" Label="Access" @bind-Value="profile">
+                    <option value="nat">Host NAT · shared internet and DHCP</option>
+                    <option value="internal">Internal LAN · firewall VM or static IPs</option>
+                    <option value="uplink">Bridge to LAN · wired adapter</option>
+                    @if (bridges.Length > 0 || profile == "lan")
+                    {
+                        <option value="lan">Use existing host bridge</option>
+                    }
+                    <option value="private">Private LAN · isolated with DHCP</option>
+                </UiSelectField>
+                @if (profile == "nat")
+                {
+                    <p>LMS assigns addresses from the DHCP range below. Guests share this server’s connection. They can reach one another, the host and your LAN. Other devices need a route or port forward to reach them.</p>
+                    <div class="vm-network-fields">
+                        <UiTextField Label="Network name" @bind-Value="name" @oninput="NameInput" Compact="true" maxlength="48" Placeholder="shared-lab" />
+                        <UiTextField Label="IPv4 subnet" @bind-Value="range" @bind-Value:after="FillAddresses" Compact="true" maxlength="18" Placeholder="192.168.50.0/24" />
+                        <UiTextField Label="Gateway" @bind-Value="gateway" Compact="true" maxlength="15" />
+                        <UiTextField Label="First DHCP address" @bind-Value="first" Compact="true" maxlength="15" />
+                        <UiTextField Label="Last DHCP address" @bind-Value="last" Compact="true" maxlength="15" />
+                    </div>
+                    <p class="meta-text" role="status">@(NetworkPlanner.NatDefaults(range) == null ? "Choose an unused private IPv4 subnet from /16 to /30." : RangeReport(range)) Use addresses outside the DHCP pool for static IPs inside guests.</p>
+                }
+                else if (profile is "internal" or "uplink")
+                {
+                    @if (profile == "internal")
+                    {
+                        <p>Connect the firewall’s LAN adapter and your other VMs to this switch. Set the LAN address and DHCP range inside the firewall. LMS supplies no gateway or DHCP server.</p>
+                    }
+                    else
+                    {
+                        <p>Choose the wired adapter connected to your router. After creating the network, select your VM and choose <strong>Add adapter</strong> beside the network. Enable DHCP in the VM.</p>
+                        <p class="meta-text">Other LAN devices can reach the VM. The host usually cannot. This keeps the host’s own connection in place. If the VM gets no address, check that the switch or hypervisor permits additional MAC addresses.</p>
+                    }
+                    <div class="vm-network-fields">
+                        <UiTextField Label="Network name" @bind-Value="name" @oninput="NameInput" Compact="true" maxlength="48" Placeholder="@(profile == "internal" ? "office-lan" : "lan")" />
+                        @if (profile == "uplink")
+                        {
+                            <UiSelectField TValue="string" Label="Wired adapter" @bind-Value="port" Compact="true">
+                                <option value="">Choose an adapter</option>
+                                @foreach (var nic in available)
+                                {
+                                    <option value="@nic.Name">@nic.Name · @nic.Mac</option>
+                                }
+                            </UiSelectField>
+                        }
+                    </div>
+                    @if (profile == "uplink" && available.Length == 0)
+                    {
+                        <p class="meta-text">No unused wired adapter is up. Reuse an existing physical network or choose an existing LAN bridge.</p>
+                    }
+                }
+                else if (profile == "private")
+                {
+                    <p>LMS reserves one address per adapter and hands it out by DHCP. Up to 32 VMs can talk to each other. No internet, host access or second adapter. For a firewall VM, choose Internal LAN instead.</p>
+                    <div class="vm-network-fields">
+                        <UiTextField Label="Network name" @bind-Value="name" @oninput="NameInput" Compact="true" maxlength="48" Placeholder="private-lab" />
+                        <UiTextField Label="Private subnet (/24)" @bind-Value="range" Compact="true" maxlength="18" Placeholder="192.168.50.0/24" />
+                    </div>
+                    @if (PrivatePool(range) is { } pool)
+                    {
+                        <p class="meta-text">DHCP reservations · @pool · No default gateway</p>
+                    }
+                }
+                else
+                {
+                    <p>Choose an existing wired bridge so machines can join your LAN. They may reach other devices and be reached by them. Your LAN controls access, addresses and DNS.</p>
+                    @if (bridges.Length == 0)
+                    {
+                        <p class="callout info">This host bridge is no longer available. Select Bridge to LAN to use a wired adapter, or Host NAT for a private IP.</p>
+                    }
+                    else
+                    {
+                        <div class="vm-network-fields">
+                            <UiTextField Label="Network name" @bind-Value="name" @oninput="NameInput" Compact="true" maxlength="48" Placeholder="lab-lan" />
+                            <UiComboboxField TValue="string" Label="Existing bridge" @bind-Value="bridge" Compact="true">
+                                <option value="">Choose a bridge</option>
+                                @foreach (var option in bridges)
+                                {
+                                    <option value="@option">@option</option>
+                                }
+                            </UiComboboxField>
+                        </div>
+                    }
+                }
+                <div class="vm-network-actions">
+                    <UiCommandButton Label="Review network" Glyph="UiIconGlyph.Plus" Variant="UiButtonVariant.Primary"
+                                     Disabled="@(Disabled || string.IsNullOrWhiteSpace(name) || (profile == "lan" ? !bridges.Contains(bridge) : profile == "uplink" ? SelectedPort == null : profile != "internal" && string.IsNullOrWhiteSpace(range)))"
+                                     OnClick="RequestAsync" />
+                    <UiCommandButton Label="Cancel" OnClick="@(() => editing = false)" />
+                </div>
+            </div>
+        </UiPanel>
+    }
+    @if (!Host.Libvirt)
+    {
+        <p class="callout info">Connect to libvirt on the Virtual Machines tab to see or create networks.</p>
+    }
+    else
+    {
+        @if (Host.Guests.Any(g => g.Managed))
+        {
+            <UiPanel Compact="true">
+                <div class="vm-network-actions">
+                    <UiSelectField TValue="string" Label="Virtual machine" @bind-Value="choice" Compact="true" Disabled="@Disabled">
+                        <option value="">Select a machine</option>
+                        @foreach (var vm in Host.Guests.Where(g => g.Managed))
+                        {
+                            <option value="@vm.Id.ToString()">@vm.Name · @vm.State</option>
+                        }
+                    </UiSelectField>
+                    @if (Current is { } current)
+                    {
+                        <div>
+                            <strong>@(current.Adapters.Length == 0 ? "No adapter" : "Network adapters")</strong>
+                            @foreach (var card in current.Adapters)
+                            {
+                                <div>
+                                    <strong>@card.Network</strong> · @card.Model · MAC <code>@card.Mac</code>@(card.LinkDown ? " · Link down" : "")
+                                    @if (Host.Networks.FirstOrDefault(n => n.Name == card.Network) is { } link)
+                                    {
+                                        @if (link.Uplink != null) { <span> · via @link.Uplink.Name</span> }
+                                        @if (link.InternalLan) { <span> · Internal LAN</span> }
+                                        @if (link.Reservations.TryGetValue(card.Mac, out var ip)) { <span> · Reserved @ip</span> }
+                                    }
+                                </div>
+                            }
+                            @if (current.Addresses.Length > 0)
+                            {
+                                <div>Guest addresses · @string.Join(", ", current.Addresses)</div>
+                            }
+                            <p class="meta-text">@Hint(current)</p>
+                        </div>
+                    }
+                </div>
+            </UiPanel>
+        }
+        <div class="vm-network-table">
+            <table class="inventory-table inventory-ruled" aria-label="Libvirt networks">
+                <thead><tr><th>Network</th><th>State</th><th>Access</th><th>Adapter or bridge</th><th>Subnet and gateway</th><th>DHCP addresses</th><th>Machines</th><th>Actions</th></tr></thead>
+                <tbody>
+                    @foreach (var network in Host.Networks)
+                    {
+                        <tr @key="network.Name">
+                            <td data-label="Network"><strong>@network.Name</strong></td>
+                            <td data-label="State">@(network.Active ? "Running" : "Stopped")</td>
+                            <td data-label="Access">@(PrivateSwitch.Reserved(network) ? "Private LAN · DHCP" : Mode(network))</td>
+                            <td data-label="Adapter or bridge">
+                                @if (network.Uplink is { } nic)
+                                {
+                                    <strong>@nic.Name</strong><div class="meta-text">@nic.Mac</div>
+                                    @if (!Host.WiredUplinks.Contains(nic)) { <span>Offline or changed</span> }
+                                }
+                                else { @(string.IsNullOrEmpty(network.Bridge) ? "—" : network.Bridge) }
+                            </td>
+                            <td data-label="Subnet">@(network.InternalLan ? "Set inside guests" : network.Subnets.Length > 0 ? string.Join(", ", network.Subnets.Select(Subnet)) : network.Mode == "bridge" ? "Upstream network" : "—")
+                                @if (network.Mode == "nat" && network.Gateways.Length > 0)
+                                {
+                                    <div class="meta-text">Gateway · @string.Join(", ", network.Gateways)</div>
+                                }
+                            </td>
+                            <td data-label="DHCP">@(network.DhcpRanges.Length > 0 ? string.Join(", ", network.DhcpRanges) :
+                                network.InternalLan ? "Firewall VM or static" : PrivateSwitch.Reserved(network) ? PrivatePool(Subnet(network.Subnets.FirstOrDefault() ?? "")) ?? "Reserved per adapter" : network.Mode == "bridge" ? "Upstream network" : "None")</td>
+                            <td data-label="Machines">@Machines(network.Name)</td>
+                            <td data-label="Actions"><div class="vm-network-actions">
+                                @if (NetworkPlanner.DefaultCandidate(network, Host))
+                                {
+                                    <UiCommandButton Label="Start network" Disabled="@Disabled" Glyph="UiIconGlyph.Run"
+                                        OnClick="() => Requested.InvokeAsync(new NetworkRequest(network.Name, network.Bridge, network.Id))" />
+                                }
+                                @if (Current is { } guest && VmAdapterPicker.ActionFor(Host, guest, network) is { } action)
+                                {
+                                    <UiCommandButton Label="@(action.Move ? "Move adapter" : action.Add ? "Add adapter" : "Remove adapter")"
+                                        Disabled="@Disabled" Glyph="UiIconGlyph.Connection" OnClick="() => Requested.InvokeAsync(action)" />
+                                }
+                                @if (network.Managed && Host.GuestInventoryComplete && !Host.Guests.Any(g => g.Networks.Contains(network.Name)))
+                                {
+                                    <UiCommandButton Label="Delete network" Glyph="UiIconGlyph.Delete" Disabled="@Disabled"
+                                        OnClick="() => Requested.InvokeAsync(new DeleteNetworkRequest(network.Id))" />
+                                }
+                            </div></td>
+                        </tr>
+                    }
+                    @if (Host.Networks.Length == 0)
+                    {
+                        <tr><td colspan="8">No virtual networks were reported.</td></tr>
+                    }
+                </tbody>
+            </table>
+        </div>
+    }
+    @if (Host.Guests.Any(g => g.Networks.Length > 1))
+    {
+        <p class="callout warning">A machine has several network connections. It could pass traffic between them.</p>
+    }
+    <details>
+        <summary>Connect a firewall VM</summary>
+        <p>Create an Internal LAN for the firewall and the VMs it protects. Give the firewall a second adapter on a physical network, an existing bridge or shared NAT. Shut down before adding a second adapter.</p>
+        <p>Match the two MAC addresses in the console. Set up LAN addressing and firewall rules before bringing up the WAN. A machine on both networks can pass traffic between them.</p>
+    </details>
+    <details>
+        <summary>Network access and isolation</summary>
+        <p>Host firewall · @Host.Firewall</p>
+        <p>A standard NAT network can still give guests access to this host and your LAN. A network without forwarding may still allow access to the host.</p>
+        <p>For private access, prepare your guests first. Shut them down, then select Move adapter here. This keeps the original network card and its address reservation. Use a guest with console access and DHCP enabled.</p>
+        <p>These profiles are unavailable because LMS cannot verify that IPv4, IPv6 and traffic between machines stay protected after a restart or firewall change.</p>
+        <ul>
+            <li><strong>Internet only</strong> · Allow internet access without access to local devices or other guests.</li>
+            <li><strong>Shared private</strong> · Share a network with selected guests and allow outbound internet access.</li>
+
+            <li><strong>Restricted access</strong> · Allow only approved addresses, ports and directions.</li>
+        </ul>
+    </details>
+    <details>
+        <summary>Check address ranges</summary>
+        @if (suggestion is null)
+        {
+            <p>There is no reliable suggestion. Some routes may be missing or the private ranges may be in use.</p>
+        }
+        else
+        {
+            <p><strong>@suggestion</strong> does not overlap the ranges reported by this host. Check other routers before using it. LMS has not reserved it.</p>
+        }
+        <UiTextField Label="Check a subnet" @bind-Value="subnet" Compact="true" Placeholder="192.168.50.0/24" maxlength="48" />
+        @if (!string.IsNullOrWhiteSpace(subnet))
+        {
+            <p role="status">@RangeReport(subnet.Trim())</p>
+        }
+    </details>
+</section>
+
+@code {
+    [Parameter] public bool Disabled { get; set; }
+    [Parameter, EditorRequired] public HostInventory Host { get; set; } = default!;
+    [Parameter, EditorRequired] public EventCallback<object> Requested { get; set; }
+
+    [Parameter] public string? Machine { get; set; }
+    private string choice = "", gateway = "", first = "", last = "";
+    private GuestInfo? Current => Host.Guests.FirstOrDefault(g => g.Managed && g.Id.ToString() == choice);
+    protected override void OnInitialized()
+    {
+        choice = Machine ?? Host.Guests.FirstOrDefault(g => g.Managed)?.Id.ToString() ?? "";
+    }
+
+    private static string Subnet(string value) =>
+        System.Net.IPNetwork.TryParse(value, out var network) ? network.ToString() : value;
+
+    private static string? PrivatePool(string value)
+    {
+        try
+        {
+            var prefix = PrivateSwitch.Subnet(value);
+            return $"{prefix}.2 – {prefix}.33";
+        }
+        catch (InvalidOperationException) { return null; }
+    }
+
+    private string Hint(GuestInfo guest)
+    {
+        if (!Host.GuestInventoryComplete) return "Refresh the machine inventory before changing adapters.";
+        if (guest.State == "running" && guest.Adapters.Length > 0)
+            return "Shut down to change adapters. Refresh to check for an address from the guest.";
+        if (guest.State is not ("shut off" or "running")) return "Shut down the machine before changing its adapters.";
+        if (!Host.Networks.Any(n => n.Active && (n.InternalLan || n.Mode is "nat" or "bridge" || guest.State == "shut off" && PrivateSwitch.Reserved(n))))
+            return Host.Networks.Any(n => NetworkPlanner.DefaultCandidate(n, Host))
+                ? "Start the default network below, then choose Add adapter. You can also create a network."
+                : "Create a network to connect this machine.";
+        return guest.State == "running" ? "Add the first adapter now. Shut down before adding a second one."
+            : "Changes take effect at the next start. Enable DHCP if the network supplies addresses, or set a static address in the guest.";
+    }
+
+    private WiredUplink[] available = [];
+    private string port = "";
+    private WiredUplink? SelectedPort => available.FirstOrDefault(n => n.Name == port);
+    private bool editing;
+    private string? name, subnet, suggestion;
+    private string bridge = "", profile = "nat", range = "";
+    private string[] bridges = [];
+
+    protected override void OnParametersSet()
+    {
+        available = Host.WiredUplinks.Where(p => !Host.Networks.Any(n => n.Uplink?.Name == p.Name)).ToArray();
+        bridges = Host.Bridges.Where(b => NetworkPlanner.Candidate(b, Host)).ToArray();
+        suggestion = NetworkRanges.Suggest(Host);
+        if (!Host.Libvirt || Host.Networks.Any(n => n.Name == name?.Trim())) editing = false;
+    }
+
+    // Keep the review action in sync while the name field still has focus.
+    private void NameInput(ChangeEventArgs change) => name = change.Value as string;
+
+    private void ShowEditor()
+    {
+        editing = true;
+        name = bridge = "";
+        port = available.Length == 1 ? available[0].Name : "";
+        profile = "nat";
+        range = suggestion ?? "";
+        FillAddresses();
+    }
+
+    private void ShowLan()
+    {
+        ShowEditor();
+        profile = "uplink";
+        name = Host.Networks.Any(n => string.Equals(n.Name, "lan", StringComparison.OrdinalIgnoreCase)) ? "" : "lan";
+    }
+
+    private void FillAddresses()
+    {
+        range = range?.Trim() ?? "";
+        (gateway, first, last) = NetworkPlanner.NatDefaults(range) ?? ("", "", "");
+    }
+
+    private Task RequestAsync() => Requested.InvokeAsync(new NetworkRequest(name?.Trim() ?? "", profile == "lan" ? bridge : "",
+        PrivateRange: profile == "private" ? range?.Trim() : null, NatRange: profile == "nat" ? range?.Trim() : null,
+        Gateway: profile == "nat" ? gateway?.Trim() : null, DhcpStart: profile == "nat" ? first?.Trim() : null,
+        DhcpEnd: profile == "nat" ? last?.Trim() : null,
+        InternalLan: profile == "internal", Uplink: profile == "uplink" ? SelectedPort : null));
+
+    private string Machines(string network)
+    {
+        var names = Host.Guests.Where(g => g.Networks.Contains(network)).Select(g => g.Name).ToArray();
+        return names.Length == 0 ? Host.GuestInventoryComplete ? "None" : "Unknown" : string.Join(", ", names);
+    }
+
+    private static string Mode(NetworkInfo network) => network.InternalLan ? "Internal LAN" :
+        network.Uplink != null ? "Bridged to LAN" : network.Mode.ToLowerInvariant() switch
+    {
+        "bridge" => "LAN bridge",
+        "nat" => "Host NAT · Check LAN access",
+        "no forwarding" or "none" or "isolated" or "" => "No forwarding · Check host access",
+        "route" => "Routed",
+        _ => network.Mode
+    };
+
+    private string RangeReport(string candidate)
+    {
+        if (!System.Net.IPNetwork.TryParse(candidate, out _)) return "Enter a network address and prefix, such as 192.168.50.0/24.";
+        var ranges = Host.Routes.Select(r => ("Host route", r))
+            .Concat(Host.DockerNetworks.Select(r => ("Docker", r)))
+            .Concat(Host.Networks.SelectMany(n => n.Subnets.Select(r => (n.Name, r))));
+        var overlaps = ranges.Where(item => NetworkRanges.Overlaps(candidate, item.Item2))
+            .Take(6).Select(item => $"{item.Item1} · {item.Item2}").ToArray();
+        return overlaps.Length > 0 ? $"Overlaps {string.Join(", ", overlaps)}." :
+            NetworkRanges.Complete(Host) ? "No overlap found on this host." : "Some networks could not be checked.";
+    }
+}

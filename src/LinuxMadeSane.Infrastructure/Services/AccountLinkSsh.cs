@@ -3,13 +3,15 @@
 
 // Copyright (c) 2026 LMS Developer. All rights reserved.
 using LinuxMadeSane.Core.Models;
+using LinuxMadeSane.Core.Enums;
+using Renci.SshNet.Common;
 using LinuxMadeSane.Infrastructure.Services.SshForwards;
 
 namespace LinuxMadeSane.Infrastructure.Services;
 
 public sealed class AccountLinkSshException(string message) : InvalidOperationException(message);
 
-public sealed class AccountLinkSsh(SshForwardStore store)
+public sealed class AccountLinkSsh(SshForwardStore store, ManagedHostSshConnectionFactory connections)
 {
     private const string Command = "/usr/bin/curl -q -fsS --max-time 20 --max-filesize 262144 --noproxy localhost --unix-socket " +
         CloudflareTokenSshSender.SocketPath + " --json @- localhost/account-link";
@@ -18,12 +20,19 @@ public sealed class AccountLinkSsh(SshForwardStore store)
     // connection or enable new sudo rights during a browser launch.
     public static async Task<string?> SendOnConnectedChannelAsync(Renci.SshNet.SshClient client, string json, CancellationToken token)
     {
+        var reply = await ExchangeAsync(client, json, token);
+        return reply.Success ? reply.Body : null;
+    }
+
+    private static async Task<(bool Success, bool Denied, string Body)> ExchangeAsync(
+        Renci.SshNet.SshClient client, string json, CancellationToken token)
+    {
         using var command = client.CreateCommand(client.ConnectionInfo.Username == "root" ? Command : "sudo -n -- " + Command);
         var pending = command.ExecuteAsync(token);
         await using (var input = command.CreateInputStream())
             await input.WriteAsync(System.Text.Encoding.UTF8.GetBytes(json), token);
         await pending;
-        return command.ExitStatus == 0 ? command.Result : null;
+        return (command.ExitStatus == 0, command.Error.Contains("sudo:", StringComparison.OrdinalIgnoreCase), command.Result);
     }
 
     public async Task EnableAsync(ManagedHost destination, ManagedHostSshCredentials credentials, CancellationToken token)
@@ -60,12 +69,35 @@ public sealed class AccountLinkSsh(SshForwardStore store)
 
     public async Task<string> SendAsync(ManagedHost destination, ManagedHostSshCredentials credentials, string request, CancellationToken cancellation)
     {
-        var result = await PrivilegedSshInput.SendAsync(store, destination, credentials, Command, request,
-            (_, _) => Task.FromResult<string?>(null), cancellation);
-        if (result.Code == 255) throw new AccountLinkSshException("SSH could not verify the host or accept this login. Check the host connection or choose another login.");
-        if (result.SudoDenied && result.Code != 0) throw new AccountLinkSshException("SSH connected, but this Linux user lacks permission to link LMS accounts. Choose an authorised login or ask the destination administrator to enable account linking.");
-        if (result.Code != 0) throw new AccountLinkSshException("The destination could not complete the account-link request. Check its LMS service or use the relay.");
-        return result.Reply;
+        // Use the same endpoint trust and key exchange policy as Terminal. Only the
+        // selected personal credentials may authorise an interactive account link.
+        var mode = (string.IsNullOrEmpty(credentials.PrivateKey), string.IsNullOrEmpty(credentials.Password)) switch
+        {
+            (true, false) => AuthenticationType.Password,
+            (false, true) => AuthenticationType.PrivateKey,
+            (false, false) => AuthenticationType.Conditional,
+            _ => throw new AccountLinkSshException("Choose an SSH login with a password or private key.")
+        };
+        try
+        {
+            using var client = connections.CreateSshClient(destination,
+                credentials with { AuthenticationTypeOverride = mode }, TimeSpan.FromSeconds(12));
+            await client.ConnectAsync(cancellation);
+            var result = await ExchangeAsync(client, request, cancellation);
+            if (result.Success) return result.Body.Trim();
+            if (result.Denied)
+                throw new AccountLinkSshException($"SSH connected as {credentials.Username}, but this login cannot link accounts on the destination.");
+            throw new AccountLinkSshException("SSH connected, but the destination could not complete the account link.");
+        }
+        catch (SshAuthenticationException)
+        {
+            throw new AccountLinkSshException($"The destination rejected the SSH login for {credentials.Username}. Choose another login or update the saved credentials.");
+        }
+        catch (Exception error) when (error is SshException or System.Net.Sockets.SocketException or TimeoutException)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            throw new AccountLinkSshException("Could not establish a verified SSH connection. Check the host address and SSH host key before retrying.");
+        }
     }
 }
 

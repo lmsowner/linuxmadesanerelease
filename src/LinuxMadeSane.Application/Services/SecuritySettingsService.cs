@@ -10,6 +10,7 @@ using LinuxMadeSane.Core.Models;
 using LinuxMadeSane.Core.Models.Messaging;
 using Microsoft.Extensions.Configuration;
 using QRCoder;
+using LinuxMadeSane.Core.Security;
 
 namespace LinuxMadeSane.Application.Services;
 
@@ -57,6 +58,7 @@ public sealed class SecuritySettingsService(
         string? lmsLoginUrl = null,
         CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.AccountChange);
         var users = await securityUserStore.ListAsync(cancellationToken);
         var state = BuildInitialSetupViewModel(users);
         if (!state.CanVerify || !state.PendingUserId.HasValue)
@@ -85,6 +87,7 @@ public sealed class SecuritySettingsService(
         string? lmsLoginUrl = null,
         CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.AccountChange);
         var state = await GetInitialSetupAsync(cancellationToken);
         if (!state.CanStart)
         {
@@ -106,6 +109,7 @@ public sealed class SecuritySettingsService(
         string? lmsLoginUrl = null,
         CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.AccountChange);
         var state = await GetInitialSetupAsync(cancellationToken);
         if (!state.CanVerify || !state.PendingUserId.HasValue)
         {
@@ -122,6 +126,7 @@ public sealed class SecuritySettingsService(
         string otpCode,
         CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.AccountChange);
         var users = await securityUserStore.ListAsync(cancellationToken);
         var state = BuildInitialSetupViewModel(users);
         if (!state.CanVerify || state.PendingUserId != userId)
@@ -188,6 +193,7 @@ public sealed class SecuritySettingsService(
         LoginSetupEmailKind emailKind,
         CancellationToken cancellationToken)
     {
+        PortalOperationGuard.Demand(PortalOperation.AccountChange);
         var normalizedEmail = NormalizeEmail(editor.Email);
         var existing = await securityUserStore.FindByEmailAsync(normalizedEmail, cancellationToken);
         if (existing is not null)
@@ -274,6 +280,7 @@ public sealed class SecuritySettingsService(
 
     public async Task SaveUserAsync(SecurityUserAccessEditor editor, CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.AccountChange);
         var user = await GetRequiredUserAsync(editor.Id, cancellationToken);
         var currentLinuxUsername = ResolveLinuxUsername(user);
         var linuxUsername = NormalizeLinuxUsername(editor.LinuxUsername);
@@ -318,6 +325,7 @@ public sealed class SecuritySettingsService(
 
     public async Task SetUserSessionLifetimeAsync(Guid userId, int sessionLifetimeMinutes, CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.AccountChange);
         var user = await GetRequiredUserAsync(userId, cancellationToken);
         await securityUserStore.SaveAsync(user with
         {
@@ -331,6 +339,7 @@ public sealed class SecuritySettingsService(
         string? lmsLoginUrl = null,
         CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.AccountChange);
         var user = await GetRequiredUserAsync(userId, cancellationToken);
 
         if (!string.IsNullOrWhiteSpace(user.OtpSecretReference))
@@ -358,6 +367,7 @@ public sealed class SecuritySettingsService(
 
     public async Task<SecurityUserPasswordResetViewModel> BuildPasswordResetAsync(Guid userId, CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.AccountChange);
         var user = await GetRequiredUserAsync(userId, cancellationToken);
         return new SecurityUserPasswordResetViewModel(
             user.Id,
@@ -368,6 +378,7 @@ public sealed class SecuritySettingsService(
 
     public async Task ResetUserPasswordAsync(Guid userId, string newPassword, CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.AccountChange);
         var user = await GetRequiredUserAsync(userId, cancellationToken);
         var normalizedPassword = newPassword?.Trim() ?? string.Empty;
         if (normalizedPassword.Length < 14)
@@ -389,6 +400,7 @@ public sealed class SecuritySettingsService(
 
     public async Task SetUserEnabledAsync(Guid userId, bool isEnabled, CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.AccountChange);
         var user = await GetRequiredUserAsync(userId, cancellationToken);
 
         await securityUserStore.SaveAsync(user with
@@ -403,6 +415,7 @@ public sealed class SecuritySettingsService(
 
     public async Task DeleteUserAsync(Guid userId, CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.AccountChange);
         var user = await securityUserStore.GetAsync(userId, cancellationToken);
         if (user is null)
         {
@@ -455,6 +468,7 @@ public sealed class SecuritySettingsService(
         SecurityMessagingSettingsEditor editor,
         CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.MessagingChange);
         var existing = await messagingEmailSettingsStore.GetAsync(cancellationToken);
         var provider = editor.IsEnabled ? editor.Provider : MessagingEmailProvider.Disabled;
         var now = DateTimeOffset.UtcNow;
@@ -508,6 +522,7 @@ public sealed class SecuritySettingsService(
         string recipientAddress,
         CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.MessagingChange);
         var result = await emailDeliveryService.SendHtmlAsync(
             recipientAddress,
             "Linux Made Sane email test",
@@ -533,6 +548,7 @@ public sealed class SecuritySettingsService(
 
     public async Task<Guid> SaveTrustedNetworkAsync(TrustedNetworkEntryEditor editor, CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.TrustedNetworkChange);
         if (editor.IsEnabled && editor.IsAuthenticationEnabled) await EnsureUsableLoginAsync(cancellationToken);
 
         var normalizedAddress = editor.AddressOrCidr.Trim();
@@ -571,6 +587,7 @@ public sealed class SecuritySettingsService(
 
     public async Task SetTrustedNetworkEnabledAsync(Guid entryId, bool isEnabled, CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.TrustedNetworkChange);
         var entry = await trustedNetworkStore.GetAsync(entryId, cancellationToken)
             ?? throw new InvalidOperationException("Trusted network entry was not found.");
 
@@ -586,6 +603,7 @@ public sealed class SecuritySettingsService(
 
     public async Task SetTrustedNetworkTrustedAccessEnabledAsync(Guid entryId, bool isEnabled, CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.TrustedNetworkChange);
         var entry = await trustedNetworkStore.GetAsync(entryId, cancellationToken)
             ?? throw new InvalidOperationException("Trusted network entry was not found.");
 
@@ -598,6 +616,7 @@ public sealed class SecuritySettingsService(
 
     public async Task SetTrustedNetworkAuthenticationEnabledAsync(Guid entryId, bool isEnabled, CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.TrustedNetworkChange);
         if (isEnabled) await EnsureUsableLoginAsync(cancellationToken);
 
         var entry = await trustedNetworkStore.GetAsync(entryId, cancellationToken)
@@ -616,6 +635,7 @@ public sealed class SecuritySettingsService(
         NetworkAccessDeniedResponseMode mode,
         CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.TrustedNetworkChange);
         var entry = await trustedNetworkStore.GetAsync(entryId, cancellationToken)
             ?? throw new InvalidOperationException("Trusted network entry was not found.");
 
@@ -628,6 +648,7 @@ public sealed class SecuritySettingsService(
 
     public async Task DeleteTrustedNetworkAsync(Guid entryId, CancellationToken cancellationToken = default)
     {
+        PortalOperationGuard.Demand(PortalOperation.TrustedNetworkChange);
         var entry = await trustedNetworkStore.GetAsync(entryId, cancellationToken);
         if (entry is null)
         {

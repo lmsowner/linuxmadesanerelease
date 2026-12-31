@@ -11,13 +11,15 @@
 @using LinuxMadeSane.Core.Abstractions
 @using LinuxMadeSane.Core.Models.Monitoring
 @inject ILocalSystemMonitorService SystemMonitor
+@inject LinuxMadeSane.Web.Services.OverviewSampler Sampler
 @inject ILocalDriveUsageService DriveUsageService
 @inject ILocalSystemMaintenanceService SystemMaintenance
-@inject IConfigurationSummaryService ConfigurationSummaryService
+@inject IServiceScopeFactory SummaryScopes
 @inject IJSRuntime JSRuntime
 @inject NavigationManager Navigation
 @inject LinuxMadeSane.Web.Services.OverviewRefreshPreference RefreshPreference
 
+<lms-overview-visibility hidden @ref="visibilityHost"></lms-overview-visibility>
 <PageTitle>@(IsOverview ? "Overview" : "System Info") | Linux Made Sane</PageTitle>
 
 <div class="page-shell system-analysis-page @(IsOverview ? "overview-page" : string.Empty)">
@@ -182,7 +184,7 @@
 
                                 @if (IsOverview)
                                 {
-                                    <ListeningAddressesPanel RefreshToken="@snapshot.CapturedAtUtc" />
+                                    <ListeningAddressesPanel RefreshToken="@addressRefresh" />
                                     <ConnectedUsersPanel />
                                 }
 
@@ -191,7 +193,7 @@
                                         <h2>Top CPU processes</h2>
                                         <span>Measured across the polling interval</span>
                                     </div>
-                                    @ProcessTable(GetCpuProcesses(10), showIo: false, showPorts: false, showActions: false)
+                                    @ProcessTable(LocalSystemMonitorSnapshot.TopCpu(snapshot.Processes), showIo: false, showPorts: false, showActions: false)
                                 </section>
                             </div>
                         </ChildContent>
@@ -663,6 +665,7 @@
 
     private LocalSystemMonitorSnapshot? snapshot;
     private LmsConfigurationSummarySnapshot? configurationSnapshot;
+    private readonly CancellationTokenSource summaryLifetime = new();
     private CancellationTokenSource? pollingCancellation;
     private CancellationTokenSource? driveUsageCancellation;
     private Task? pollingTask;
@@ -766,8 +769,14 @@
             isRefreshing = true;
             errorMessage = string.Empty;
             var options = GetCaptureOptions();
-            var reading = await SystemMonitor.CaptureAsync(options, cancellationToken);
-            if (options == GetCaptureOptions()) snapshot = reading;
+            var request = options == LocalSystemMonitorCaptureOptions.Processes
+                ? options : options with { TopCpuOnly = true };
+            var reading = await SystemMonitor.CaptureAsync(request, cancellationToken);
+            if (options == GetCaptureOptions())
+            {
+                snapshot = reading;
+                addressRefresh = reading.CapturedAtUtc;
+            }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -795,6 +804,8 @@
         await RestartPollingAsync();
         StateHasChanged();
     });
+
+    private DateTimeOffset addressRefresh;
 
     private async Task RefreshManuallyAsync()
     {
@@ -832,7 +843,7 @@
 
     private async Task RefreshConfigurationAsync()
     {
-        if (isConfigurationLoading)
+        if (isDisposed || isConfigurationLoading)
         {
             return;
         }
@@ -842,7 +853,16 @@
         configurationCopyMessage = string.Empty;
         try
         {
-            configurationSnapshot = await ConfigurationSummaryService.GetSummariesAsync();
+            // A provider may still be awaiting Linux commands when the circuit
+            // closes. Keep its scoped stores alive until that operation unwinds.
+            var token = summaryLifetime.Token;
+            await using var scope = SummaryScopes.CreateAsyncScope();
+            var service = scope.ServiceProvider.GetRequiredService<IConfigurationSummaryService>();
+            var result = await service.GetSummariesAsync(token);
+            if (!token.IsCancellationRequested) configurationSnapshot = result;
+        }
+        catch (OperationCanceledException) when (isDisposed)
+        {
         }
         catch (Exception exception)
         {
@@ -861,7 +881,8 @@
             return;
         }
 
-        var text = ConfigurationSummaryService.RenderPlainText(configurationSnapshot);
+        await using var scope = SummaryScopes.CreateAsyncScope();
+        var text = scope.ServiceProvider.GetRequiredService<IConfigurationSummaryService>().RenderPlainText(configurationSnapshot);
         var copied = await JSRuntime.InvokeAsync<bool>("lmsClipboard.writeText", text);
         configurationCopyFailed = !copied;
         configurationCopyMessage = copied
@@ -1055,10 +1076,36 @@
                 ? "Linux PID 1 cannot be ended from LMS"
                 : $"End {process.Name} (PID {process.ProcessId})";
 
+    private bool hidden;
+    private DotNetObjectReference<SystemAnalysis>? visibilityTarget;
+    private ElementReference visibilityHost;
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender || isDisposed) return;
+        try
+        {
+            await using var module = await JSRuntime.InvokeAsync<IJSObjectReference>("import", "./scripts/overview-visibility.js");
+            if (isDisposed) return;
+            visibilityTarget = DotNetObjectReference.Create(this);
+            await module.InvokeVoidAsync("watch", visibilityHost, visibilityTarget);
+        }
+        catch (JSDisconnectedException) { }
+        catch (JSException) { /* Keep the circuit-only fallback if scripts are unavailable. */ }
+    }
+
+    [JSInvokable]
+    public async Task SetOverviewHidden(bool value)
+    {
+        if (isDisposed || hidden == value) return;
+        hidden = value;
+        if (hasInitializedPolling) await RestartPollingAsync();
+    }
+
     private void StartPolling()
     {
         var interval = GetPollInterval();
-        if (!interval.HasValue || isDisposed)
+        if (!interval.HasValue || isDisposed || hidden || !RefreshPreference.Connected || activeTab == "configuration")
         {
             return;
         }
@@ -1093,12 +1140,24 @@
 
     private async Task PollAsync(TimeSpan interval, CancellationToken cancellationToken)
     {
-        using var timer = new PeriodicTimer(interval);
+        var mode = GetCaptureOptions();
+        using var lease = Sampler.Subscribe(mode, (int)interval.TotalSeconds);
         try
         {
-            while (await timer.WaitForNextTickAsync(cancellationToken))
+            await foreach (var reading in lease.Reader.ReadAllAsync(cancellationToken))
             {
-                await RefreshSnapshotAsync(cancellationToken);
+                if (isDisposed || cancellationToken.IsCancellationRequested || mode != GetCaptureOptions()) return;
+                if (reading is null) errorMessage = "System sample unavailable. Retrying on the next update.";
+                else
+                {
+                    if (snapshot is not null && reading.CapturedAtUtc < snapshot.CapturedAtUtc) continue;
+                    snapshot = reading;
+                    // Socket enumeration is independent of the live CPU meters.
+                    if (reading.CapturedAtUtc - addressRefresh >= TimeSpan.FromSeconds(30))
+                        addressRefresh = reading.CapturedAtUtc;
+                    errorMessage = string.Empty;
+                }
+                await InvokeAsync(StateHasChanged);
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -1119,12 +1178,6 @@
         : snapshot is null
             ? $"{UpdateCycleLabel} · Waiting for first sample"
             : $"{UpdateCycleLabel} · Updated {snapshot.CapturedAtUtc.ToLocalTime():HH:mm:ss} · interval {FormatInterval(snapshot.SampleDurationSeconds)}";
-
-    private IEnumerable<LocalProcessMetric> GetCpuProcesses(int count) =>
-        snapshot?.Processes
-            .OrderByDescending(process => process.CpuPercent ?? -1)
-            .ThenByDescending(process => process.ResidentMemoryBytes)
-            .Take(count) ?? [];
 
     private IEnumerable<LocalProcessMetric> FilteredProcesses
     {
@@ -1408,6 +1461,8 @@
     {
         RefreshPreference.Changed -= HandleRefreshPreferenceChangedAsync;
         isDisposed = true;
+        summaryLifetime.Cancel();
+        summaryLifetime.Dispose();
         driveUsageCancellation?.Cancel();
         pollingCancellation?.Cancel();
         if (pollingTask is not null)
@@ -1422,6 +1477,7 @@
         }
 
         pollingCancellation?.Dispose();
+        visibilityTarget?.Dispose();
     }
 
     private sealed record DriveBreadcrumb(string Label, string Path, bool IsLast);

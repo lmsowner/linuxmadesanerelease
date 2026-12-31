@@ -70,6 +70,8 @@ internal sealed class ManagedSshHostTrust(string directory, string host, int por
         }
     }
 
+    internal bool IsRecorded(byte[] key) => MatchesRecordedKey(Entries(), key, Convert.ToBase64String(key));
+
     internal void Verify(byte[] key)
     {
         var encoded = Convert.ToBase64String(key);
